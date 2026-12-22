@@ -1,0 +1,19 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          { "text": "The buyer wants a flat. I should ask for the budget.", "thought": true },
+          { "text": "Happy to help you find a home! " },
+          { "text": "What is your budget?" }
+        ]
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": { "promptTokenCount": 60, "candidatesTokenCount": 14, "totalTokenCount": 74 },
+  "modelVersion": "sample-model",
+  "responseId": "sample-response"
+}
