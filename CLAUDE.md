@@ -26,6 +26,12 @@ A Rust AI agent that follows up real estate leads for small agencies. It chats w
 - A 503 or a timeout is retried up to 3 times. If the model is still busy (503), FALLBACK_MODEL is tried once.
 - Tests use saved JSON in tests/fixtures. cargo test must never call the real API.
 
+## Agent loop
+- src/agent.rs runs the loop: at most 5 AI calls per buyer message, then a polite message.
+- Tool inputs from the AI are always checked. Mistakes go back to the AI as {"error": "..."}.
+- The AI's full response is sent back unchanged, because Gemini needs its thought signatures.
+- If an AI call fails, that buyer message is removed from the history so it can be sent again.
+
 ## Rules
 - Build only the step I ask for, then stop.
 - Use fake data only. Never add real names or phone numbers.

@@ -1,5 +1,7 @@
+use serde::Serialize;
+
 /// One real estate project. Prices are in lakh rupees (85 = Rs 85 lakh).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Project {
     pub name: String,
     pub area: String,

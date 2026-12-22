@@ -1,21 +1,14 @@
+mod agent;
 mod llm;
-#[allow(dead_code)] // The agent starts using search_projects in step 3.
 mod projects;
 
 use std::error::Error;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-use llm::{ChatModel, Gemini};
-
-const SYSTEM_INSTRUCTION: &str = "\
-You are a polite real estate assistant for a small agency in India. \
-Reply in 2-3 short sentences. \
-Ask only one question at a time. \
-You want to learn the buyer's budget, preferred area and BHK. \
-Never invent projects or prices. You have no project list yet, so if asked \
-about specific projects or prices, say you will need to check. \
-Never ask about caste or religion.";
+use agent::Agent;
+use llm::Gemini;
+use projects::fake_projects;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -30,22 +23,33 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     load_env()?;
-    let model = Gemini::from_env()?;
+    let mut agent = Agent::new(Gemini::from_env()?, fake_projects());
 
-    print!("Buyer: ");
-    io::stdout().flush()?;
-    let mut message = String::new();
-    io::stdin().read_line(&mut message)?;
-    let message = message.trim();
+    println!("Type a buyer message, or \"exit\" to stop.");
 
-    if message.is_empty() {
-        return Err("Please type a message.".into());
+    loop {
+        print!("Buyer: ");
+        io::stdout().flush()?;
+
+        let mut line = String::new();
+        let bytes_read = io::stdin().read_line(&mut line)?;
+        let message = line.trim();
+
+        // Zero bytes means the input was closed, e.g. with Ctrl+D.
+        if bytes_read == 0 || message.eq_ignore_ascii_case("exit") {
+            println!("Goodbye!");
+            return Ok(());
+        }
+        if message.is_empty() {
+            continue;
+        }
+
+        match agent.handle(message).await {
+            Ok(reply) => println!("AI: {reply}"),
+            // Keep the chat open, so the message can be sent again.
+            Err(error) => eprintln!("Error: {error}"),
+        }
     }
-
-    let reply = model.reply(SYSTEM_INSTRUCTION, message).await?;
-    println!("AI: {reply}");
-
-    Ok(())
 }
 
 fn load_env() -> Result<(), Box<dyn Error>> {

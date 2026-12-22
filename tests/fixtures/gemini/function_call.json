@@ -1,0 +1,22 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "functionCall": {
+              "id": "call-1",
+              "name": "search_projects",
+              "args": { "area": "Baner", "bhk": 2, "max_price_lakh": 90 }
+            },
+            "thoughtSignature": "sample-signature=="
+          }
+        ]
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "modelVersion": "sample-model"
+}

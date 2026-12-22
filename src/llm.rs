@@ -1,5 +1,5 @@
 //! Everything that talks to the AI model. The rest of the app only uses
-//! `ChatModel` and `LlmError`, so another provider can be added here later.
+//! `ChatModel` and the plain types below, so another provider can be added later.
 
 use std::fmt;
 use std::time::Duration;
@@ -20,7 +20,54 @@ const MAX_EXTRA_WAIT_MS: u64 = 500;
 
 /// What the app needs from any AI model.
 pub trait ChatModel {
-    async fn reply(&self, system: &str, message: &str) -> Result<String, LlmError>;
+    async fn reply(
+        &self,
+        system: &str,
+        tools: &[Tool],
+        history: &[Message],
+    ) -> Result<Reply, LlmError>;
+}
+
+/// One entry in the chat history.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    User(String),
+    /// The AI's full response exactly as it arrived. Only this file looks inside.
+    Assistant(Value),
+    ToolResults(Vec<ToolResult>),
+}
+
+/// A tool the AI may ask us to run.
+pub struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// The inputs, described as JSON Schema.
+    pub parameters: Value,
+}
+
+/// The AI asking us to run a tool.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+/// Our answer to a `ToolCall`, with the same id and name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolResult {
+    pub id: Option<String>,
+    pub name: String,
+    pub output: Value,
+}
+
+/// What the AI sent back: text for the buyer, tool calls, or both.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub raw: Value,
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// Everything that can go wrong when asking the model for a reply.
@@ -123,7 +170,7 @@ impl Gemini {
     }
 
     /// Sends one request to one model, with no retries.
-    async fn send(&self, model: &str, body: &Value) -> Result<String, LlmError> {
+    async fn send(&self, model: &str, body: &Value) -> Result<Reply, LlmError> {
         let response = self
             .client
             .post(format!("{GEMINI_URL}/{model}:generateContent"))
@@ -140,8 +187,13 @@ impl Gemini {
 }
 
 impl ChatModel for Gemini {
-    async fn reply(&self, system: &str, message: &str) -> Result<String, LlmError> {
-        let body = request_body(system, message);
+    async fn reply(
+        &self,
+        system: &str,
+        tools: &[Tool],
+        history: &[Message],
+    ) -> Result<Reply, LlmError> {
+        let body = request_body(system, tools, history);
 
         with_retries(
             &self.model,
@@ -157,12 +209,12 @@ impl ChatModel for Gemini {
 /// at the end, tries `fallback` once.
 ///
 /// `send` and `sleep` are passed in so tests can use fakes: no network, no waiting.
-async fn with_retries(
+async fn with_retries<T>(
     model: &str,
     fallback: Option<&str>,
-    send: impl AsyncFn(&str) -> Result<String, LlmError>,
+    send: impl AsyncFn(&str) -> Result<T, LlmError>,
     sleep: impl AsyncFn(Duration),
-) -> Result<String, LlmError> {
+) -> Result<T, LlmError> {
     let mut result = send(model).await;
 
     for wait in RETRY_WAITS {
@@ -203,11 +255,40 @@ fn required(name: &'static str, value: Option<String>) -> Result<String, LlmErro
     }
 }
 
-fn request_body(system: &str, message: &str) -> Value {
+fn request_body(system: &str, tools: &[Tool], history: &[Message]) -> Value {
+    let functions: Vec<Value> = tools
+        .iter()
+        .map(
+            |t| json!({ "name": t.name, "description": t.description, "parameters": t.parameters }),
+        )
+        .collect();
+    let contents: Vec<Value> = history.iter().map(message_json).collect();
+
     json!({
         "systemInstruction": { "parts": [{ "text": system }] },
-        "contents": [{ "role": "user", "parts": [{ "text": message }] }]
+        "tools": [{ "functionDeclarations": functions }],
+        "contents": contents
     })
+}
+
+fn message_json(message: &Message) -> Value {
+    match message {
+        Message::User(text) => json!({ "role": "user", "parts": [{ "text": text }] }),
+        // Sent back untouched: Gemini rejects tool calls without their thoughtSignature.
+        Message::Assistant(raw) => raw.clone(),
+        Message::ToolResults(results) => {
+            let parts: Vec<Value> = results.iter().map(tool_result_json).collect();
+            json!({ "role": "user", "parts": parts })
+        }
+    }
+}
+
+fn tool_result_json(result: &ToolResult) -> Value {
+    let mut response = json!({ "name": result.name, "response": result.output });
+    if let Some(id) = &result.id {
+        response["id"] = json!(id);
+    }
+    json!({ "functionResponse": response })
 }
 
 // The parts of Gemini's JSON that we use. Serde ignores all other fields.
@@ -223,7 +304,8 @@ struct GeminiResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Candidate {
-    content: Option<Content>,
+    /// Kept as raw JSON so we can send it back unchanged.
+    content: Option<Value>,
     finish_reason: Option<String>,
 }
 
@@ -234,12 +316,14 @@ struct Content {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Part {
     #[serde(default)]
     text: String,
     /// True when this part is the model's private thinking, not its answer.
     #[serde(default)]
     thought: bool,
+    function_call: Option<ToolCall>,
 }
 
 #[derive(Deserialize)]
@@ -249,34 +333,41 @@ struct PromptFeedback {
 }
 
 /// Kept separate from the network call so tests can pass in saved JSON.
-fn parse_response(status: u16, body: &str) -> Result<String, LlmError> {
+fn parse_response(status: u16, body: &str) -> Result<Reply, LlmError> {
     if !(200..300).contains(&status) {
         return Err(parse_error(status, body));
     }
 
-    let response: GeminiResponse = serde_json::from_str(body)
-        .map_err(|_| LlmError::Other("could not read the AI's reply".to_string()))?;
+    let unreadable = |_| LlmError::Other("could not read the AI's reply".to_string());
+    let response: GeminiResponse = serde_json::from_str(body).map_err(unreadable)?;
 
     let blocked = response.prompt_feedback.and_then(|f| f.block_reason);
     let Some(candidate) = response.candidates.into_iter().next() else {
         return Err(LlmError::NoReply(blocked.unwrap_or("unknown".to_string())));
     };
 
-    let text: String = candidate
-        .content
-        .map(|c| c.parts)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| !p.thought)
-        .map(|p| p.text)
-        .collect();
+    let raw = candidate.content.unwrap_or_else(|| json!({}));
+    let content = Content::deserialize(&raw).map_err(unreadable)?;
 
-    if text.trim().is_empty() {
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+    for part in content.parts {
+        if !part.thought {
+            text.push_str(&part.text);
+        }
+        tool_calls.extend(part.function_call);
+    }
+
+    if text.trim().is_empty() && tool_calls.is_empty() {
         let reason = candidate.finish_reason.unwrap_or("unknown".to_string());
         return Err(LlmError::NoReply(reason));
     }
 
-    Ok(text.trim().to_string())
+    Ok(Reply {
+        raw,
+        text: text.trim().to_string(),
+        tool_calls,
+    })
 }
 
 fn parse_error(status: u16, body: &str) -> LlmError {
@@ -306,6 +397,7 @@ mod tests {
     use std::cell::RefCell;
 
     const SUCCESS: &str = include_str!("../tests/fixtures/gemini/success.json");
+    const FUNCTION_CALL: &str = include_str!("../tests/fixtures/gemini/function_call.json");
     const BLOCKED: &str = include_str!("../tests/fixtures/gemini/blocked.json");
     const WRONG_KEY: &str = include_str!("../tests/fixtures/gemini/wrong_key.json");
     const RATE_LIMIT: &str = include_str!("../tests/fixtures/gemini/rate_limit.json");
@@ -314,9 +406,44 @@ mod tests {
 
     #[test]
     fn reads_the_reply_and_skips_thinking() {
+        let reply = parse_response(200, SUCCESS).unwrap();
+
         assert_eq!(
-            parse_response(200, SUCCESS),
-            Ok("Happy to help you find a home! What is your budget?".to_string())
+            reply.text,
+            "Happy to help you find a home! What is your budget?"
+        );
+        assert!(reply.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn reads_a_tool_call_and_sends_the_response_back_unchanged() {
+        let reply = parse_response(200, FUNCTION_CALL).unwrap();
+        let call = reply.tool_calls[0].clone();
+        assert_eq!(call.name, "search_projects");
+        assert_eq!(call.args["max_price_lakh"], 90);
+
+        let history = [
+            Message::User("2 BHK in Baner under 90 lakh".to_string()),
+            Message::Assistant(reply.raw),
+            Message::ToolResults(vec![ToolResult {
+                id: call.id,
+                name: call.name,
+                output: json!({ "matches": [] }),
+            }]),
+        ];
+        let body = request_body("Be polite", &[], &history);
+
+        let original: Value = serde_json::from_str(FUNCTION_CALL).unwrap();
+        assert_eq!(body["contents"][1], original["candidates"][0]["content"]);
+        assert_eq!(
+            body["contents"][1]["parts"][0]["thoughtSignature"],
+            "sample-signature=="
+        );
+        assert_eq!(
+            body["contents"][2],
+            json!({ "role": "user", "parts": [{ "functionResponse": {
+                "id": "call-1", "name": "search_projects", "response": { "matches": [] }
+            } }] })
         );
     }
 
@@ -371,8 +498,23 @@ mod tests {
     }
 
     #[test]
-    fn request_has_the_system_instruction_and_message() {
-        let body = request_body("Be polite", "I need a 2 BHK");
+    fn request_has_the_system_instruction_tools_and_message() {
+        let tool = Tool {
+            name: "search_projects",
+            description: "Find projects",
+            parameters: json!({ "type": "object" }),
+        };
+        let history = [Message::User("I need a 2 BHK".to_string())];
+        let body = request_body("Be polite", &[tool], &history);
+
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0],
+            json!({
+                "name": "search_projects",
+                "description": "Find projects",
+                "parameters": { "type": "object" }
+            })
+        );
 
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "Be polite");
         assert_eq!(body["contents"][0]["role"], "user");
@@ -384,6 +526,11 @@ mod tests {
             status: 400,
             message: "Invalid JSON payload received.".to_string(),
         }
+    }
+
+    /// The saved error, typed to fit the String answers `run_fake` uses.
+    fn saved_error(status: u16, body: &str) -> Result<String, LlmError> {
+        parse_response(status, body).map(|reply| reply.text)
     }
 
     fn hello() -> Result<String, LlmError> {
@@ -469,10 +616,10 @@ mod tests {
     #[tokio::test]
     async fn does_not_retry_other_errors() {
         for (status, body) in [(400, WRONG_KEY), (400, BAD_REQUEST), (429, RATE_LIMIT)] {
-            let answers = vec![parse_response(status, body)];
+            let answers = vec![saved_error(status, body)];
             let (result, calls, waits) = run_fake(Some("backup"), answers).await;
 
-            assert_eq!(result, parse_response(status, body));
+            assert_eq!(result, saved_error(status, body));
             assert_eq!(calls, ["main"]);
             assert!(waits.is_empty());
         }
