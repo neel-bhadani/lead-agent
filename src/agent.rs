@@ -1,51 +1,66 @@
-//! The agent loop: ask the AI, run the tool it wants, send back the result,
+//! The agent loop: ask the AI, run the tools it wants, send back the results,
 //! and repeat until it answers the buyer in plain text.
 
-use serde_json::{Value, json};
+use chrono::NaiveDateTime;
 
-use crate::llm::{ChatModel, LlmError, Message, Tool, ToolCall, ToolResult};
-use crate::projects::{Project, search_projects};
+use crate::llm::{ChatModel, LlmError, Message};
+use crate::store::LeadStore;
+use crate::tools::{self, Toolbox, long_date};
 
 /// The most AI calls allowed for one buyer message.
 const MAX_AI_CALLS: usize = 5;
-const MAX_BHK: u64 = 10;
-/// 100 crore. A bigger number usually means the AI sent rupees instead of lakh.
-const MAX_BUDGET_LAKH: u64 = 10_000;
 
-const LIMIT_MESSAGE: &str = "Sorry, I'm having trouble finding that right now. \
-Could you please tell me again what you are looking for?";
+const LIMIT_MESSAGE: &str = "Sorry, I'm having trouble with that right now. \
+Could you please tell me again what you need?";
 
 const SYSTEM_INSTRUCTION: &str = "\
 You are a polite real estate assistant for a small agency in India. \
-Reply in 2-3 short sentences. \
-Ask only one question at a time.
+Reply in 2-3 short sentences of plain text, with no markdown, lists or symbols \
+like ** or #. Ask only one question at a time.
 
-Before you call search_projects, the buyer must have told you their area, BHK \
-and maximum budget. If any of these is missing, ask for one missing detail at a \
-time. Never guess or assume a missing detail. \
+Requirements: Call get_lead at the start of the chat and don't ask again for \
+details that are already saved. Whenever the buyer gives or changes their area, \
+BHK or budget, call save_requirements. You can call several tools at once. \
+Before you call search_projects, the area, BHK and maximum budget must all come \
+from the buyer or their saved details. If any is missing, ask for one missing \
+detail at a time. Never guess or assume one. \
 Budgets are in lakh rupees, and 1 crore is 100 lakh. \
 If the buyer changes a requirement, search again.
 
-Only suggest projects returned by search_projects in this chat, with their exact \
+Projects: Only suggest projects returned by search_projects, with their exact \
 names and prices. Never invent projects, prices or other details. \
+When there is a match, offer a site visit instead of asking about other options. \
 If nothing matches, say so honestly and ask if the buyer can change the budget \
-or area. \
-If the tool returns an error, correct the inputs or ask the buyer.
+or area.
 
-You cannot book visits or contact a salesperson yet, so do not promise to. \
+Site visits: Visits are from 10:00 to 18:00, from tomorrow onwards. \
+Before booking, repeat the project, date and time and wait for the buyer to say \
+yes in their next message. Only then call book_site_visit. \
+Never say a visit is booked unless book_site_visit succeeded.
+
+Salesperson: Call alert_human after every successful booking, and when the buyer \
+asks for a person, wants to negotiate the price, is upset, wants to change a \
+visit, or asks something the tools can't answer, such as loans or legal papers. \
+Alert once per reason. Never answer such questions yourself; say a salesperson \
+will help. Only say a salesperson has been told if alert_human succeeded.
+
+If a tool returns an error, correct the inputs or ask the buyer. \
 Never ask about caste or religion, or use them to judge a buyer.";
 
-pub struct Agent<M> {
+pub struct Agent<M, S> {
     model: M,
-    projects: Vec<Project>,
+    toolbox: Toolbox<S>,
+    /// Returns the current India time. Tests pass in a fixed time.
+    clock: fn() -> NaiveDateTime,
     history: Vec<Message>,
 }
 
-impl<M: ChatModel> Agent<M> {
-    pub fn new(model: M, projects: Vec<Project>) -> Self {
+impl<M: ChatModel, S: LeadStore> Agent<M, S> {
+    pub fn new(model: M, toolbox: Toolbox<S>, clock: fn() -> NaiveDateTime) -> Self {
         Self {
             model,
-            projects,
+            toolbox,
+            clock,
             history: Vec::new(),
         }
     }
@@ -64,6 +79,7 @@ impl<M: ChatModel> Agent<M> {
             }
             Err(error) => {
                 // Forget this message, so the buyer can simply send it again.
+                // Anything a tool already saved stays saved.
                 self.history.truncate(start);
                 Err(error)
             }
@@ -72,13 +88,12 @@ impl<M: ChatModel> Agent<M> {
 
     /// Returns None if the AI still wants tools after MAX_AI_CALLS.
     async fn run_loop(&mut self) -> Result<Option<String>, LlmError> {
-        let tools = [search_projects_tool()];
+        let now = (self.clock)();
+        let system = system_instruction(now);
+        let tools = tools::definitions();
 
         for _ in 0..MAX_AI_CALLS {
-            let reply = self
-                .model
-                .reply(SYSTEM_INSTRUCTION, &tools, &self.history)
-                .await?;
+            let reply = self.model.reply(&system, &tools, &self.history).await?;
             self.history.push(Message::Assistant(reply.raw));
 
             if reply.tool_calls.is_empty() {
@@ -88,7 +103,7 @@ impl<M: ChatModel> Agent<M> {
             let results = reply
                 .tool_calls
                 .into_iter()
-                .map(|call| run_tool(call, &self.projects))
+                .map(|call| self.toolbox.run(call, now))
                 .collect();
             self.history.push(Message::ToolResults(results));
         }
@@ -97,132 +112,40 @@ impl<M: ChatModel> Agent<M> {
     }
 }
 
-/// Describes the tool to the AI. The AI never runs it, it only asks us to.
-fn search_projects_tool() -> Tool {
-    Tool {
-        name: "search_projects",
-        description: "Find projects in one area with an exact BHK, at or below a maximum price. \
-            Use only after the buyer has given their area, BHK and budget.",
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "area": { "type": "string", "description": "Area name, e.g. Baner" },
-                "bhk": { "type": "integer", "description": "Number of bedrooms, e.g. 2" },
-                "max_price_lakh": {
-                    "type": "integer",
-                    "description": "Maximum budget in lakh rupees, e.g. 90. 1 crore is 100."
-                }
-            },
-            "required": ["area", "bhk", "max_price_lakh"]
-        }),
-    }
-}
-
-/// Runs the tool the AI asked for. A mistake by the AI becomes an error it can
-/// read and fix, not a crash.
-fn run_tool(call: ToolCall, projects: &[Project]) -> ToolResult {
-    let result = match call.name.as_str() {
-        "search_projects" => SearchInput::parse(&call.args)
-            .map(|input| search_projects(projects, &input.area, input.bhk, input.max_price_lakh)),
-        name => Err(format!(
-            "Unknown tool '{name}'. The only tool is search_projects."
-        )),
-    };
-
-    println!("{}", log_line(&call, &result));
-
-    let output = match result {
-        Ok(matches) => json!({ "matches": matches }),
-        Err(message) => json!({ "error": message }),
-    };
-
-    ToolResult {
-        id: call.id,
-        name: call.name,
-        output,
-    }
-}
-
-fn log_line(call: &ToolCall, result: &Result<Vec<Project>, String>) -> String {
-    let args = ["area", "bhk", "max_price_lakh"]
-        .map(|name| match &call.args[name] {
-            Value::Null => "?".to_string(),
-            Value::String(text) => text.clone(),
-            other => other.to_string(),
-        })
-        .join(", ");
-
-    let outcome = match result {
-        Ok(matches) if matches.len() == 1 => "1 match".to_string(),
-        Ok(matches) => format!("{} matches", matches.len()),
-        Err(message) => format!("error: {message}"),
-    };
-
-    format!("[tool] {}({args}) -> {outcome}", call.name)
-}
-
-/// Tool inputs that have been checked.
-struct SearchInput {
-    area: String,
-    bhk: u8,
-    max_price_lakh: u32,
-}
-
-impl SearchInput {
-    fn parse(args: &Value) -> Result<Self, String> {
-        let area = args["area"].as_str().unwrap_or_default().trim();
-        if area.is_empty() {
-            return Err("area must be a non-empty area name.".to_string());
-        }
-
-        let bhk = whole_number(&args["bhk"])
-            .filter(|n| (1..=MAX_BHK).contains(n))
-            .ok_or(format!("bhk must be a whole number from 1 to {MAX_BHK}."))?;
-
-        let max_price_lakh = whole_number(&args["max_price_lakh"])
-            .filter(|n| (1..=MAX_BUDGET_LAKH).contains(n))
-            .ok_or(format!(
-                "max_price_lakh must be a whole number from 1 to {MAX_BUDGET_LAKH}, \
-                 in lakh rupees (1 crore = 100 lakh)."
-            ))?;
-
-        Ok(Self {
-            area: area.to_string(),
-            // Safe: both numbers were range-checked above.
-            bhk: bhk as u8,
-            max_price_lakh: max_price_lakh as u32,
-        })
-    }
-}
-
-/// Accepts 2 and also 2.0, because JSON does not separate whole numbers from decimals.
-fn whole_number(value: &Value) -> Option<u64> {
-    value.as_u64().or_else(|| {
-        value
-            .as_f64()
-            .filter(|n| *n >= 0.0 && n.fract() == 0.0)
-            .map(|n| n as u64)
-    })
+/// Adds the date and time, because the AI has no clock of its own.
+fn system_instruction(now: NaiveDateTime) -> String {
+    format!(
+        "{SYSTEM_INSTRUCTION}\n\nToday is {} ({}) and the time is {} in India (Asia/Kolkata, UTC+5:30).",
+        long_date(now.date()),
+        now.date(),
+        now.format("%H:%M")
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::Reply;
+    use crate::llm::{Reply, Tool, ToolCall, ToolResult};
     use crate::projects::fake_projects;
+    use crate::store::{FAKE_LEAD_ID, Lead, MemoryStore, Requirements};
+    use chrono::NaiveDate;
+    use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
     type FakeReply = Result<Reply, LlmError>;
+    type TestAgent = Agent<FakeAi, MemoryStore>;
 
     /// A pretend AI: gives prepared replies in order and records what it was sent.
     struct FakeAi {
         replies: RefCell<VecDeque<FakeReply>>,
         seen: RefCell<Vec<Vec<Message>>>,
+        systems: RefCell<Vec<String>>,
     }
 
     impl ChatModel for FakeAi {
-        async fn reply(&self, _: &str, _: &[Tool], history: &[Message]) -> FakeReply {
+        async fn reply(&self, system: &str, _: &[Tool], history: &[Message]) -> FakeReply {
+            self.systems.borrow_mut().push(system.to_string());
             self.seen.borrow_mut().push(history.to_vec());
             self.replies
                 .borrow_mut()
@@ -231,12 +154,22 @@ mod tests {
         }
     }
 
-    fn agent(replies: Vec<FakeReply>) -> Agent<FakeAi> {
+    /// In tests it is always Tuesday, 22 December 2026, 14:30.
+    fn fixed_time() -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(2026, 12, 22)
+            .unwrap()
+            .and_hms_opt(14, 30, 0)
+            .unwrap()
+    }
+
+    fn agent(replies: Vec<FakeReply>) -> TestAgent {
         let model = FakeAi {
             replies: RefCell::new(replies.into()),
             seen: RefCell::default(),
+            systems: RefCell::default(),
         };
-        Agent::new(model, fake_projects())
+        let toolbox = Toolbox::new(MemoryStore::with_fake_lead(), FAKE_LEAD_ID, fake_projects());
+        Agent::new(model, toolbox, fixed_time)
     }
 
     fn says(text: &str) -> FakeReply {
@@ -247,48 +180,72 @@ mod tests {
         })
     }
 
-    fn call(args: Value) -> ToolCall {
-        ToolCall {
-            id: Some("call-1".to_string()),
-            name: "search_projects".to_string(),
-            args,
-        }
-    }
-
-    fn searches(args: Value) -> FakeReply {
+    fn calls(name: &str, args: Value) -> FakeReply {
         Ok(Reply {
-            raw: raw_search(),
+            raw: raw_call(),
             text: String::new(),
-            tool_calls: vec![call(args)],
+            tool_calls: vec![ToolCall {
+                id: Some("call-1".to_string()),
+                name: name.to_string(),
+                args,
+            }],
         })
     }
 
-    fn raw_search() -> Value {
+    fn raw_call() -> Value {
         json!({ "thoughtSignature": "sample-signature" })
     }
 
-    /// The tool output the AI was shown at the end of its nth call (from 0).
-    fn tool_output(agent: &Agent<FakeAi>, nth: usize) -> Value {
-        match agent.model.seen.borrow()[nth].last() {
+    fn searches() -> FakeReply {
+        let args = json!({ "area": "Baner", "bhk": 2, "max_price_lakh": 90 });
+        calls("search_projects", args)
+    }
+
+    fn books(project: &str, date: &str, time: &str) -> FakeReply {
+        let args = json!({ "project_name": project, "date": date, "time": time });
+        calls("book_site_visit", args)
+    }
+
+    fn alerts(reason: &str) -> FakeReply {
+        let args = json!({ "reason": reason, "summary": "Please call the buyer." });
+        calls("alert_human", args)
+    }
+
+    /// Sends one buyer message. The fake AI makes these tool calls, then says "Done."
+    async fn run_tools(mut tool_calls: Vec<FakeReply>) -> TestAgent {
+        tool_calls.push(says("Done."));
+        let mut agent = agent(tool_calls);
+        assert_eq!(agent.handle("Hi").await, Ok("Done.".to_string()));
+        agent
+    }
+
+    /// What the AI was told after its nth tool call (from 0).
+    fn output(agent: &TestAgent, nth: usize) -> Value {
+        match agent.model.seen.borrow()[nth + 1].last() {
             Some(Message::ToolResults(results)) => results[0].output.clone(),
             other => panic!("expected tool results, got {other:?}"),
         }
     }
 
+    fn error(agent: &TestAgent, nth: usize) -> String {
+        let output = output(agent, nth);
+        output["error"].as_str().expect("expected an error").into()
+    }
+
+    fn lead(agent: &TestAgent) -> Lead {
+        agent.toolbox.store.find(FAKE_LEAD_ID).unwrap()
+    }
+
+    // The loop
+
     #[tokio::test]
     async fn normal_search_sends_the_match_back_to_the_ai() {
-        let mut agent = agent(vec![
-            searches(json!({ "area": "Baner", "bhk": 2, "max_price_lakh": 90 })),
-            says("Demo Green Heights is Rs 85 lakh."),
-        ]);
+        let agent = run_tools(vec![searches()]).await;
 
-        let answer = agent.handle("2 BHK in Baner under 90 lakh").await;
-
-        assert_eq!(answer, Ok("Demo Green Heights is Rs 85 lakh.".to_string()));
         // The AI's own response goes back unchanged, then the matching tool result.
         let expected = [
-            Message::User("2 BHK in Baner under 90 lakh".to_string()),
-            Message::Assistant(raw_search()),
+            Message::User("Hi".to_string()),
+            Message::Assistant(raw_call()),
             Message::ToolResults(vec![ToolResult {
                 id: Some("call-1".to_string()),
                 name: "search_projects".to_string(),
@@ -302,41 +259,34 @@ mod tests {
 
     #[tokio::test]
     async fn no_match_sends_an_empty_list() {
-        let mut agent = agent(vec![
-            searches(json!({ "area": "Wakad", "bhk": 3, "max_price_lakh": 90 })),
-            says("Nothing matches. Can you change the budget or area?"),
-        ]);
+        let args = json!({ "area": "Wakad", "bhk": 3, "max_price_lakh": 90 });
+        let agent = run_tools(vec![calls("search_projects", args)]).await;
 
-        agent.handle("3 BHK in Wakad under 90 lakh").await.unwrap();
-
-        assert_eq!(tool_output(&agent, 1), json!({ "matches": [] }));
+        assert_eq!(output(&agent, 0), json!({ "matches": [] }));
     }
 
     #[tokio::test]
     async fn wrong_inputs_go_back_as_an_error_the_ai_can_fix() {
-        let mut agent = agent(vec![
-            searches(json!({ "area": "Baner", "bhk": "two", "max_price_lakh": 90 })),
-            searches(json!({ "area": "Baner", "bhk": 2, "max_price_lakh": 90 })),
-            says("Found one."),
-        ]);
+        let wrong = json!({ "area": "Baner", "bhk": "two", "max_price_lakh": 90 });
+        let agent = run_tools(vec![calls("search_projects", wrong), searches()]).await;
 
-        let answer = agent.handle("two BHK in Baner, 90 lakh").await;
-
-        assert_eq!(answer, Ok("Found one.".to_string()));
+        assert_eq!(error(&agent, 0), "bhk must be a whole number from 1 to 10.");
         assert_eq!(
-            tool_output(&agent, 1),
-            json!({ "error": "bhk must be a whole number from 1 to 10." })
-        );
-        assert_eq!(
-            tool_output(&agent, 2)["matches"][0]["name"],
+            output(&agent, 1)["matches"][0]["name"],
             "Demo Green Heights"
         );
     }
 
     #[tokio::test]
+    async fn unknown_tools_are_rejected() {
+        let agent = run_tools(vec![calls("delete_everything", json!({}))]).await;
+
+        assert!(error(&agent, 0).contains("no tool called"));
+    }
+
+    #[tokio::test]
     async fn stops_politely_after_five_ai_calls() {
-        let search = || searches(json!({ "area": "Baner", "bhk": 2, "max_price_lakh": 90 }));
-        let mut agent = agent((0..5).map(|_| search()).collect());
+        let mut agent = agent((0..5).map(|_| searches()).collect());
 
         let answer = agent.handle("2 BHK in Baner").await;
 
@@ -362,11 +312,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_ai_error_leaves_the_earlier_chat_usable() {
-        let mut agent = agent(vec![
-            says("Hello!"),
-            searches(json!({ "area": "Baner", "bhk": 2, "max_price_lakh": 90 })),
-            Err(LlmError::Busy),
-        ]);
+        let mut agent = agent(vec![says("Hello!"), searches(), Err(LlmError::Busy)]);
 
         agent.handle("Hi").await.unwrap();
         let answer = agent.handle("2 BHK in Baner, 90 lakh").await;
@@ -375,47 +321,221 @@ mod tests {
         assert_eq!(agent.history.len(), 2); // only "Hi" and "Hello!"
     }
 
-    #[test]
-    fn bad_inputs_are_rejected() {
-        let bad = [
-            json!({}),
-            json!({ "area": " ", "bhk": 2, "max_price_lakh": 90 }),
-            json!({ "area": "Baner", "max_price_lakh": 90 }),
-            json!({ "area": "Baner", "bhk": 0, "max_price_lakh": 90 }),
-            json!({ "area": "Baner", "bhk": 2.5, "max_price_lakh": 90 }),
-            json!({ "area": "Baner", "bhk": 2 }),
-            json!({ "area": "Baner", "bhk": 2, "max_price_lakh": -90 }),
-            json!({ "area": "Baner", "bhk": 2, "max_price_lakh": 9_000_000 }),
-        ];
+    #[tokio::test]
+    async fn the_ai_is_told_todays_date_in_india() {
+        let agent = run_tools(vec![]).await;
 
-        for args in bad {
-            assert!(SearchInput::parse(&args).is_err(), "accepted {args}");
-        }
-        let good = json!({ "area": "Baner", "bhk": 2.0, "max_price_lakh": 90 });
-        assert!(SearchInput::parse(&good).is_ok());
+        let system = &agent.model.systems.borrow()[0];
+        assert!(system.contains("Tuesday, 22 December 2026 (2026-12-22)"));
+        assert!(system.contains("14:30 in India"));
     }
 
-    #[test]
-    fn unknown_tools_are_rejected() {
-        let mut unknown = call(json!({}));
-        unknown.name = "delete_everything".to_string();
+    // get_lead and save_requirements
 
-        let result = run_tool(unknown, &fake_projects());
+    #[tokio::test]
+    async fn get_lead_returns_the_name_and_saved_details() {
+        let agent = run_tools(vec![
+            calls("save_requirements", json!({ "bhk": 2 })),
+            calls("get_lead", json!({})),
+        ])
+        .await;
 
-        assert!(result.output["error"].is_string());
-    }
-
-    #[test]
-    fn log_line_shows_inputs_and_result() {
-        let call = call(json!({ "area": "Baner", "bhk": 2, "max_price_lakh": 90 }));
-        let start = "[tool] search_projects(Baner, 2, 90) ->";
-        let one = fake_projects()[..1].to_vec();
-
-        assert_eq!(log_line(&call, &Ok(one)), format!("{start} 1 match"));
-        assert_eq!(log_line(&call, &Ok(vec![])), format!("{start} 0 matches"));
         assert_eq!(
-            log_line(&call, &Err("bad".to_string())),
-            format!("{start} error: bad")
+            output(&agent, 1),
+            json!({
+                "name": "Test Buyer",
+                "requirements": { "area": null, "bhk": 2, "max_price_lakh": null },
+                "booked_visits": []
+            })
         );
+    }
+
+    #[tokio::test]
+    async fn save_requirements_keeps_details_that_are_not_sent() {
+        let agent = run_tools(vec![
+            calls("save_requirements", json!({ "area": "Baner", "bhk": 2 })),
+            calls(
+                "save_requirements",
+                json!({ "bhk": 3, "max_price_lakh": 130 }),
+            ),
+        ])
+        .await;
+
+        let expected = Requirements {
+            area: Some("Baner".to_string()),
+            bhk: Some(3),
+            max_price_lakh: Some(130),
+        };
+        assert_eq!(lead(&agent).requirements, expected);
+    }
+
+    #[tokio::test]
+    async fn save_requirements_saves_nothing_if_a_field_is_wrong_or_all_are_missing() {
+        let agent = run_tools(vec![
+            calls("save_requirements", json!({ "area": "Baner", "bhk": 0 })),
+            calls("save_requirements", json!({})),
+        ])
+        .await;
+
+        assert!(error(&agent, 0).contains("bhk"));
+        assert!(error(&agent, 1).contains("at least one"));
+        assert_eq!(lead(&agent).requirements, Requirements::default());
+    }
+
+    #[tokio::test]
+    async fn the_ai_cannot_switch_to_another_lead() {
+        let mut agent = agent(vec![
+            calls("save_requirements", json!({ "lead_id": 2, "bhk": 4 })),
+            says("Done."),
+        ]);
+        let other = Lead {
+            id: 2,
+            name: "Other Test Buyer".to_string(),
+            ..lead(&agent)
+        };
+        agent.toolbox.store.save(other.clone());
+
+        agent.handle("Hi").await.unwrap();
+
+        assert_eq!(agent.toolbox.store.find(2), Some(other));
+        assert_eq!(lead(&agent).requirements.bhk, Some(4));
+        for tool in tools::definitions() {
+            let inputs = tool.parameters.unwrap_or_default().to_string();
+            assert!(!inputs.contains("lead"), "{} mentions a lead", tool.name);
+        }
+    }
+
+    // book_site_visit
+
+    #[tokio::test]
+    async fn books_a_visit() {
+        let agent = run_tools(vec![books("demo green heights", "2026-12-23", "16:30")]).await;
+
+        assert_eq!(
+            output(&agent, 0)["booked"],
+            json!({
+                "project_name": "Demo Green Heights",
+                "date": "Wednesday, 23 December 2026",
+                "time": "16:30"
+            })
+        );
+        assert_eq!(lead(&agent).visits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refuses_past_dates_today_and_unreadable_dates() {
+        let agent = run_tools(vec![
+            books("Demo Green Heights", "2026-12-21", "16:30"),
+            books("Demo Green Heights", "2026-12-22", "16:30"),
+            books("Demo Green Heights", "tomorrow", "16:30"),
+        ])
+        .await;
+
+        assert!(error(&agent, 0).contains("after today"));
+        assert!(error(&agent, 1).contains("after today"));
+        assert!(error(&agent, 2).contains("YYYY-MM-DD"));
+        assert!(lead(&agent).visits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refuses_wrong_times() {
+        let agent = run_tools(vec![
+            books("Demo Green Heights", "2026-12-23", "09:59"),
+            books("Demo Green Heights", "2026-12-23", "18:01"),
+            books("Demo Green Heights", "2026-12-23", "evening"),
+        ])
+        .await;
+
+        assert!(error(&agent, 0).contains("between 10:00 and 18:00"));
+        assert!(error(&agent, 1).contains("between 10:00 and 18:00"));
+        assert!(error(&agent, 2).contains("HH:MM"));
+        assert!(lead(&agent).visits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn accepts_the_first_and_last_visit_times() {
+        let agent = run_tools(vec![
+            books("Demo Green Heights", "2026-12-23", "10:00"),
+            books("Demo Lake View", "2026-12-23", "18:00"),
+        ])
+        .await;
+
+        assert_eq!(lead(&agent).visits.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn refuses_an_unknown_project() {
+        let agent = run_tools(vec![books("Dream Palace", "2026-12-23", "16:30")]).await;
+
+        assert!(error(&agent, 0).contains("no project called 'Dream Palace'"));
+        assert!(lead(&agent).visits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refuses_a_duplicate_booking() {
+        let agent = run_tools(vec![
+            books("Demo Green Heights", "2026-12-23", "16:30"),
+            books("Demo Green Heights", "2026-12-23", "16:30"),
+            books("Demo Green Heights", "2026-12-24", "11:00"),
+        ])
+        .await;
+
+        assert!(error(&agent, 1).contains("already has a visit"));
+        assert!(error(&agent, 2).contains("already has a visit"));
+        assert_eq!(lead(&agent).visits.len(), 1);
+    }
+
+    // alert_human
+
+    #[tokio::test]
+    async fn alerts_once_per_reason() {
+        let agent = run_tools(vec![
+            alerts("negotiate_price"),
+            alerts("negotiate_price"),
+            alerts("loan_question"),
+        ])
+        .await;
+
+        assert_eq!(
+            output(&agent, 1)["status"],
+            "The salesperson was already told about this."
+        );
+        let reasons: Vec<_> = lead(&agent).alerts.into_iter().map(|a| a.reason).collect();
+        assert_eq!(reasons, ["negotiate_price", "loan_question"]);
+    }
+
+    #[tokio::test]
+    async fn alerts_once_for_each_booking() {
+        let agent = run_tools(vec![
+            alerts("visit_booked"), // nothing is booked yet
+            books("Demo Green Heights", "2026-12-23", "16:30"),
+            alerts("visit_booked"),
+            alerts("visit_booked"), // the same booking again
+        ])
+        .await;
+        assert!(error(&agent, 0).contains("No visit is booked"));
+        assert_eq!(lead(&agent).alerts.len(), 1);
+
+        let agent = run_tools(vec![
+            books("Demo Green Heights", "2026-12-23", "16:30"),
+            alerts("visit_booked"),
+            books("Demo Lake View", "2026-12-24", "11:00"),
+            alerts("visit_booked"),
+        ])
+        .await;
+        assert_eq!(lead(&agent).alerts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn alert_needs_a_known_reason_and_a_summary() {
+        let agent = run_tools(vec![
+            alerts("bored"),
+            calls("alert_human", json!({ "reason": "upset", "summary": " " })),
+        ])
+        .await;
+
+        assert!(error(&agent, 0).contains("reason must be one of"));
+        assert!(error(&agent, 1).contains("summary"));
+        assert!(lead(&agent).alerts.is_empty());
     }
 }

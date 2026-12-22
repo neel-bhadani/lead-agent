@@ -41,8 +41,8 @@ pub enum Message {
 pub struct Tool {
     pub name: &'static str,
     pub description: &'static str,
-    /// The inputs, described as JSON Schema.
-    pub parameters: Value,
+    /// The inputs, described as JSON Schema. None if the tool takes no inputs.
+    pub parameters: Option<Value>,
 }
 
 /// The AI asking us to run a tool.
@@ -256,12 +256,7 @@ fn required(name: &'static str, value: Option<String>) -> Result<String, LlmErro
 }
 
 fn request_body(system: &str, tools: &[Tool], history: &[Message]) -> Value {
-    let functions: Vec<Value> = tools
-        .iter()
-        .map(
-            |t| json!({ "name": t.name, "description": t.description, "parameters": t.parameters }),
-        )
-        .collect();
+    let functions: Vec<Value> = tools.iter().map(tool_json).collect();
     let contents: Vec<Value> = history.iter().map(message_json).collect();
 
     json!({
@@ -269,6 +264,14 @@ fn request_body(system: &str, tools: &[Tool], history: &[Message]) -> Value {
         "tools": [{ "functionDeclarations": functions }],
         "contents": contents
     })
+}
+
+fn tool_json(tool: &Tool) -> Value {
+    let mut function = json!({ "name": tool.name, "description": tool.description });
+    if let Some(parameters) = &tool.parameters {
+        function["parameters"] = parameters.clone();
+    }
+    function
 }
 
 fn message_json(message: &Message) -> Value {
@@ -502,7 +505,7 @@ mod tests {
         let tool = Tool {
             name: "search_projects",
             description: "Find projects",
-            parameters: json!({ "type": "object" }),
+            parameters: Some(json!({ "type": "object" })),
         };
         let history = [Message::User("I need a 2 BHK".to_string())];
         let body = request_body("Be polite", &[tool], &history);
