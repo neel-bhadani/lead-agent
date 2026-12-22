@@ -34,6 +34,8 @@ pub enum Message {
     User(String),
     /// The AI's full response exactly as it arrived. Only this file looks inside.
     Assistant(Value),
+    /// An earlier AI reply loaded from the database, where only the text is kept.
+    AssistantText(String),
     ToolResults(Vec<ToolResult>),
 }
 
@@ -279,6 +281,7 @@ fn message_json(message: &Message) -> Value {
         Message::User(text) => json!({ "role": "user", "parts": [{ "text": text }] }),
         // Sent back untouched: Gemini rejects tool calls without their thoughtSignature.
         Message::Assistant(raw) => raw.clone(),
+        Message::AssistantText(text) => json!({ "role": "model", "parts": [{ "text": text }] }),
         Message::ToolResults(results) => {
             let parts: Vec<Value> = results.iter().map(tool_result_json).collect();
             json!({ "role": "user", "parts": parts })
@@ -507,7 +510,10 @@ mod tests {
             description: "Find projects",
             parameters: Some(json!({ "type": "object" })),
         };
-        let history = [Message::User("I need a 2 BHK".to_string())];
+        let history = [
+            Message::User("I need a 2 BHK".to_string()),
+            Message::AssistantText("Which area?".to_string()),
+        ];
         let body = request_body("Be polite", &[tool], &history);
 
         assert_eq!(
@@ -522,6 +528,10 @@ mod tests {
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "Be polite");
         assert_eq!(body["contents"][0]["role"], "user");
         assert_eq!(body["contents"][0]["parts"][0]["text"], "I need a 2 BHK");
+        assert_eq!(
+            body["contents"][1],
+            json!({ "role": "model", "parts": [{ "text": "Which area?" }] })
+        );
     }
 
     fn bad_request() -> LlmError {

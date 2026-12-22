@@ -8,7 +8,7 @@ A Rust AI agent that follows up real estate leads for small agencies. It chats w
 - search_projects: find projects that match the buyer's needs
 - save_requirements: save area, BHK and budget (any can be missing)
 - book_site_visit: book a visit to a real project, from tomorrow onwards, 10:00 to 18:00
-- alert_human: tell a salesperson (prints [ALERT] for now)
+- alert_human: tell a salesperson (saved, and prints [ALERT] for now)
 
 There is no send_message tool: the AI's reply is the message.
 
@@ -32,14 +32,25 @@ There is no send_message tool: the AI's reply is the message.
 - Tool inputs from the AI are always checked. Mistakes go back to the AI as {"error": "..."}.
 - The AI's full response is sent back unchanged, because Gemini needs its thought signatures.
 - The AI is told the date and time in India with every buyer message.
-- If an AI call fails, that buyer message is removed from the history so it can be sent again.
+- Every AI call gets the lead's saved data from the database, as it was when the buyer message arrived. So if the AI fails after a tool saved something, the next reply still knows.
+- If an AI call fails, that buyer message is left out of the AI's history so it can be sent again. It stays in the messages table.
+- On start, the last 20 messages are loaded as plain text.
 
 ## Tools and data
 - src/tools.rs has the tools and their checks. Every call prints a [tool] line.
-- src/store.rs has the LeadStore trait. MemoryStore keeps one fake lead until the database in step 5.
+- src/store.rs has the LeadStore trait and plain types. src/sqlite.rs is the only file with SQL.
 - The lead id comes from our code. Never add a lead id to a tool's inputs.
 - A lead can have one upcoming visit per project. Changes go to a salesperson.
-- alert_human uses a fixed list of reasons and alerts once per reason, except visit_booked, which alerts once per booking.
+- alert_human uses a fixed list of reasons and alerts once per reason.
+- visit_booked alerts are sent by Rust code, in the same transaction as the visit. The AI must not send them.
+
+## Database
+- SQLite with sqlx. DATABASE_URL is in .env; the default is sqlite://lead-agent.db.
+- Migrations are in migrations/ and run on start. Never edit one that has already run; add a new file.
+- SqliteStore::seed adds the fake lead and projects on start. It must stay safe to run twice.
+- All dates and times are India time.
+- Tests use a temporary database, never lead-agent.db.
+- `cargo run` starts the chat. `cargo run -- report` prints leads, visits and alerts.
 
 ## Rules
 - Build only the step I ask for, then stop.

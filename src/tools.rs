@@ -5,8 +5,7 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{Value, json};
 
 use crate::llm::{Tool, ToolCall, ToolResult};
-use crate::projects::{Project, search_projects};
-use crate::store::{Alert, Lead, LeadStore, Visit};
+use crate::store::{Alert, Lead, LeadStore, Requirements, StoreError, Visit};
 
 const MAX_BHK: u64 = 10;
 /// 100 crore. A bigger number usually means the AI sent rupees instead of lakh.
@@ -14,10 +13,10 @@ const MAX_BUDGET_LAKH: u64 = 10_000;
 const FIRST_VISIT: NaiveTime = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
 const LAST_VISIT: NaiveTime = NaiveTime::from_hms_opt(18, 0, 0).unwrap();
 
+/// Sent by our code with every booking, never by the AI.
 const VISIT_BOOKED: &str = "visit_booked";
 /// A fixed list, so "once per reason" still works when the AI words things differently.
-const ALERT_REASONS: [&str; 8] = [
-    VISIT_BOOKED,
+const ALERT_REASONS: [&str; 7] = [
     "wants_person",
     "negotiate_price",
     "upset",
@@ -36,28 +35,19 @@ struct Success {
 /// Runs tools for one lead. Our code picks the lead; no tool accepts a lead id.
 pub struct Toolbox<S> {
     pub store: S,
-    lead_id: u32,
-    projects: Vec<Project>,
+    pub lead_id: u32,
 }
 
 impl<S: LeadStore> Toolbox<S> {
-    pub fn new(store: S, lead_id: u32, projects: Vec<Project>) -> Self {
-        Self {
-            store,
-            lead_id,
-            projects,
-        }
-    }
-
     /// Runs the tool the AI asked for. A mistake by the AI becomes an error it
     /// can read and fix, not a crash.
-    pub fn run(&mut self, call: ToolCall, now: NaiveDateTime) -> ToolResult {
+    pub async fn run(&self, call: ToolCall, now: NaiveDateTime) -> ToolResult {
         let result = match call.name.as_str() {
-            "get_lead" => self.get_lead(),
-            "search_projects" => self.search(&call.args),
-            "save_requirements" => self.save_requirements(&call.args),
-            "book_site_visit" => self.book_site_visit(&call.args, now.date()),
-            "alert_human" => self.alert_human(&call.args),
+            "get_lead" => self.get_lead().await,
+            "search_projects" => self.search(&call.args).await,
+            "save_requirements" => self.save_requirements(&call.args).await,
+            "book_site_visit" => self.book_site_visit(&call.args, now).await,
+            "alert_human" => self.alert_human(&call.args, now).await,
             name => Err(format!("There is no tool called '{name}'.")),
         };
 
@@ -73,32 +63,32 @@ impl<S: LeadStore> Toolbox<S> {
         }
     }
 
-    fn lead(&self) -> Result<Lead, String> {
+    pub async fn lead(&self) -> Result<Lead, StoreError> {
         self.store
-            .find(self.lead_id)
-            .ok_or("The lead could not be loaded.".to_string())
+            .lead(self.lead_id)
+            .await?
+            .ok_or(StoreError("the lead was not found".to_string()))
     }
 
-    fn get_lead(&self) -> Result<Success, String> {
-        let lead = self.lead()?;
-        let visits: Vec<Value> = lead.visits.iter().map(visit_json).collect();
+    async fn get_lead(&self) -> Result<Success, String> {
+        let lead = self.lead().await.map_err(database_error)?;
 
         Ok(Success {
             note: lead.name.clone(),
-            output: json!({
-                "name": lead.name,
-                "requirements": lead.requirements,
-                "booked_visits": visits
-            }),
+            output: lead_json(&lead),
         })
     }
 
-    fn search(&self, args: &Value) -> Result<Success, String> {
+    async fn search(&self, args: &Value) -> Result<Success, String> {
         let area = parse_area(&args["area"])?;
         let bhk = parse_bhk(&args["bhk"])?;
         let max_price_lakh = parse_budget(&args["max_price_lakh"])?;
 
-        let matches = search_projects(&self.projects, &area, bhk, max_price_lakh);
+        let matches = self
+            .store
+            .search_projects(&area, bhk, max_price_lakh)
+            .await
+            .map_err(database_error)?;
         let note = match matches.len() {
             1 => "1 match".to_string(),
             count => format!("{count} matches"),
@@ -110,7 +100,7 @@ impl<S: LeadStore> Toolbox<S> {
         })
     }
 
-    fn save_requirements(&mut self, args: &Value) -> Result<Success, String> {
+    async fn save_requirements(&self, args: &Value) -> Result<Success, String> {
         // Check everything first, so one wrong field means nothing is saved.
         let area = optional(&args["area"], parse_area)?;
         let bhk = optional(&args["bhk"], parse_bhk)?;
@@ -120,29 +110,32 @@ impl<S: LeadStore> Toolbox<S> {
             return Err("Give at least one of area, bhk or max_price_lakh.".to_string());
         }
 
-        let mut lead = self.lead()?;
-        let saved = &mut lead.requirements;
         // A new value replaces the old one. A missing value keeps the old one.
-        saved.area = area.or(saved.area.take());
-        saved.bhk = bhk.or(saved.bhk);
-        saved.max_price_lakh = max_price_lakh.or(saved.max_price_lakh);
-
-        let output = json!({ "saved_requirements": lead.requirements });
-        self.store.save(lead);
+        let old = self.lead().await.map_err(database_error)?.requirements;
+        let wants = Requirements {
+            area: area.or(old.area),
+            bhk: bhk.or(old.bhk),
+            max_price_lakh: max_price_lakh.or(old.max_price_lakh),
+        };
+        self.store
+            .save_requirements(self.lead_id, &wants)
+            .await
+            .map_err(database_error)?;
 
         Ok(Success {
             note: "saved".to_string(),
-            output,
+            output: json!({ "saved_requirements": wants }),
         })
     }
 
-    fn book_site_visit(&mut self, args: &Value, today: NaiveDate) -> Result<Success, String> {
+    async fn book_site_visit(&self, args: &Value, now: NaiveDateTime) -> Result<Success, String> {
+        let today = now.date();
         let wanted = args["project_name"].as_str().unwrap_or_default().trim();
-        let project_name = self
-            .projects
-            .iter()
-            .find(|p| p.name.to_lowercase() == wanted.to_lowercase())
-            .map(|p| p.name.clone())
+        let project = self
+            .store
+            .find_project(wanted)
+            .await
+            .map_err(database_error)?
             .ok_or(format!(
                 "There is no project called '{wanted}'. Use an exact name from search_projects."
             ))?;
@@ -163,44 +156,55 @@ impl<S: LeadStore> Toolbox<S> {
             return Err("time must be between 10:00 and 18:00.".to_string());
         }
 
-        let mut lead = self.lead()?;
         // Visits that already happened don't count, so the buyer can go again.
+        let lead = self.lead().await.map_err(database_error)?;
         let existing = lead
             .visits
             .iter()
-            .find(|v| v.project_name == project_name && v.date >= today);
+            .find(|v| v.project_name == project.name && v.date >= today);
         if let Some(visit) = existing {
             return Err(format!(
-                "Not booked again: this buyer already has a visit to {project_name} on {} at {}. \
+                "Not booked again: this buyer already has a visit: {}. \
                  To change it, use alert_human with reason change_visit.",
-                long_date(visit.date),
-                visit.time.format("%H:%M")
+                visit_text(visit)
             ));
         }
 
         let visit = Visit {
-            project_name,
+            project_name: project.name,
             date,
             time,
         };
-        let output = json!({
-            "booked": visit_json(&visit),
-            "next_step": "Call alert_human with reason visit_booked."
-        });
-        lead.visits.push(visit);
-        self.store.save(lead);
+        let alert = Alert {
+            reason: VISIT_BOOKED.to_string(),
+            summary: visit_text(&visit),
+            created_at: now,
+        };
+        let booked = self
+            .store
+            .book_visit(self.lead_id, &visit, &alert)
+            .await
+            .map_err(database_error)?;
+        if !booked {
+            // The check above normally catches this. The database rule is the safety net.
+            return Err("Not booked again: this visit is already booked.".to_string());
+        }
+        println!("{}", alert_line(&lead.name, &alert));
 
         Ok(Success {
             note: "booked".to_string(),
-            output,
+            output: json!({
+                "booked": visit_json(&visit),
+                "status": "The salesperson has been told about this visit."
+            }),
         })
     }
 
-    fn alert_human(&mut self, args: &Value) -> Result<Success, String> {
+    async fn alert_human(&self, args: &Value, now: NaiveDateTime) -> Result<Success, String> {
         let reason = args["reason"].as_str().unwrap_or_default();
         if !ALERT_REASONS.contains(&reason) {
             return Err(format!(
-                "reason must be one of: {}.",
+                "reason must be one of: {}. Bookings are alerted automatically.",
                 ALERT_REASONS.join(", ")
             ));
         }
@@ -209,18 +213,8 @@ impl<S: LeadStore> Toolbox<S> {
             return Err("summary must say what the salesperson needs to know.".to_string());
         }
 
-        let mut lead = self.lead()?;
-        let already_sent = lead.alerts.iter().filter(|a| a.reason == reason).count();
-        // Once per reason, except bookings: the salesperson must hear about each one.
-        let allowed = if reason == VISIT_BOOKED {
-            lead.visits.len()
-        } else {
-            1
-        };
-        if allowed == 0 {
-            return Err("No visit is booked yet, so there is nothing to alert.".to_string());
-        }
-        if already_sent >= allowed {
+        let lead = self.lead().await.map_err(database_error)?;
+        if lead.alerts.iter().any(|a| a.reason == reason) {
             return Ok(Success {
                 note: "already alerted".to_string(),
                 output: json!({ "status": "The salesperson was already told about this." }),
@@ -230,16 +224,38 @@ impl<S: LeadStore> Toolbox<S> {
         let alert = Alert {
             reason: reason.to_string(),
             summary,
+            created_at: now,
         };
+        self.store
+            .add_alert(self.lead_id, &alert)
+            .await
+            .map_err(database_error)?;
         println!("{}", alert_line(&lead.name, &alert));
-        lead.alerts.push(alert);
-        self.store.save(lead);
 
         Ok(Success {
             note: "alerted".to_string(),
             output: json!({ "status": "The salesperson has been told." }),
         })
     }
+}
+
+/// Shows us the real problem, but gives the AI only a simple message.
+fn database_error(error: StoreError) -> String {
+    eprintln!("{error}");
+    "The database is not working right now, so this was not done.".to_string()
+}
+
+/// Everything saved about the lead, for the AI to read.
+pub fn lead_json(lead: &Lead) -> Value {
+    let visits: Vec<Value> = lead.visits.iter().map(visit_json).collect();
+    let alerts: Vec<&str> = lead.alerts.iter().map(|a| a.reason.as_str()).collect();
+
+    json!({
+        "name": lead.name,
+        "requirements": lead.requirements,
+        "booked_visits": visits,
+        "alerts_sent": alerts
+    })
 }
 
 /// Describes the tools to the AI. The AI never runs them, it only asks us to.
@@ -254,7 +270,7 @@ pub fn definitions() -> Vec<Tool> {
     vec![
         Tool {
             name: "get_lead",
-            description: "Get the current buyer's name, saved requirements and booked visits.",
+            description: "Get the current buyer's name, saved requirements, visits and alerts.",
             parameters: None,
         },
         Tool {
@@ -351,8 +367,17 @@ fn alert_line(lead_name: &str, alert: &Alert) -> String {
 }
 
 /// Puts text on one line, so a message can't fake an extra [ALERT] or [tool] line.
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn visit_text(visit: &Visit) -> String {
+    format!(
+        "{} on {} at {}",
+        visit.project_name,
+        long_date(visit.date),
+        visit.time.format("%H:%M")
+    )
 }
 
 fn visit_json(visit: &Visit) -> Value {
@@ -458,6 +483,7 @@ mod tests {
         let alert = Alert {
             reason: "upset".to_string(),
             summary: "Waited too long.".to_string(),
+            created_at: "2026-12-22T14:30:00".parse().unwrap(),
         };
         assert_eq!(
             alert_line("Test Buyer", &alert),

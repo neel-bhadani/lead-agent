@@ -1,6 +1,8 @@
 mod agent;
 mod llm;
 mod projects;
+mod report;
+mod sqlite;
 mod store;
 mod tools;
 
@@ -12,9 +14,11 @@ use chrono::{FixedOffset, NaiveDateTime, Utc};
 
 use agent::Agent;
 use llm::Gemini;
-use projects::fake_projects;
-use store::{FAKE_LEAD_ID, MemoryStore};
+use sqlite::SqliteStore;
+use store::{FAKE_LEAD_ID, LeadStore};
 use tools::Toolbox;
+
+const DEFAULT_DATABASE_URL: &str = "sqlite://lead-agent.db";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -29,8 +33,39 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     load_env()?;
-    let toolbox = Toolbox::new(MemoryStore::with_fake_lead(), FAKE_LEAD_ID, fake_projects());
-    let mut agent = Agent::new(Gemini::from_env()?, toolbox, india_now);
+
+    // args() starts with the program's own name, so skip it.
+    let command = std::env::args().nth(1);
+    match command.as_deref() {
+        None => chat().await,
+        Some("report") => {
+            let leads = open_database().await?.all_leads().await?;
+            println!("{}", report::report(&leads));
+            Ok(())
+        }
+        Some(_) => Err("Unknown command. Use: cargo run, or cargo run -- report".into()),
+    }
+}
+
+async fn open_database() -> Result<SqliteStore, Box<dyn Error>> {
+    let url = std::env::var("DATABASE_URL").unwrap_or_default();
+    let url = match url.trim() {
+        "" => DEFAULT_DATABASE_URL,
+        url => url,
+    };
+    Ok(SqliteStore::open(url).await?)
+}
+
+async fn chat() -> Result<(), Box<dyn Error>> {
+    let model = Gemini::from_env()?;
+    let store = open_database().await?;
+    store.seed().await?;
+
+    let toolbox = Toolbox {
+        store,
+        lead_id: FAKE_LEAD_ID,
+    };
+    let mut agent = Agent::load(model, toolbox, india_now).await?;
 
     println!("Type a buyer message, or \"exit\" to stop.");
 
