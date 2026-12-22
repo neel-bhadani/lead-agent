@@ -1,24 +1,34 @@
 # Project brief
 
 ## Goal
-A Rust AI agent that follows up real estate leads for small agencies. It chats with buyers, learns their budget, area and BHK, suggests matching projects, books site visits, and alerts a salesperson when a buyer is serious.
+A Rust AI agent that handles buyer enquiries for builders and construction companies that sell their own residential projects. It chats with buyers, learns their budget, area and BHK, suggests the builder's matching projects, books site visits, and alerts the builder's sales team when a buyer is serious or needs a person.
+
+## Scope
+- Buyer enquiries only: questions, project search, site visits and alerts to the sales team.
+- It does not manage construction work.
+- The customer is a builder, not a general property agency.
 
 ## Tools the agent has
 - get_lead: the current lead's name, saved requirements and booked visits
 - search_projects: find projects that match the buyer's needs
 - save_requirements: save area, BHK and budget (any can be missing)
 - book_site_visit: book a visit to a real project, from tomorrow onwards, 10:00 to 18:00
-- alert_human: tell a salesperson (saved, and prints [ALERT] for now)
+- alert_human: tell the builder's sales team (saved, and prints [ALERT] for now)
 
 There is no send_message tool: the AI's reply is the message.
 
 ## Build order
-1. search_projects with fake data
-2. Connect the AI model
-3. The agent loop
-4. The other tools
-5. Save data to a database
-6. WhatsApp
+1. search_projects with fake data (done)
+2. Connect the AI model (done)
+3. The agent loop (done)
+4. The other tools (done)
+5. Save data to a database (done)
+6. WhatsApp, for one test builder (next)
+
+## Later, not now
+Do not build any of this until I ask.
+- Many builders in one app. Each builder will have separate projects, leads, staff and WhatsApp number, and must never see another builder's data.
+- More project details: possession date, RERA number, floor plans, brochures and payment plans.
 
 ## AI model
 - We use the Google Gemini API free tier for testing, with fake data only. Google may use free tier messages to improve its products, so never send real buyer details.
@@ -59,5 +69,6 @@ There is no send_message tool: the AI's reply is the message.
 - Limit the number of steps in the agent loop.
 - Never ask about caste or religion, or use them to judge a lead.
 - Never invent projects or prices. Only use results from search_projects.
+- Only share project details stored in the database. Never guess a missing one, such as a possession date or RERA number.
 - Write tests for each step.
 - I know PHP/Laravel but I am new to Rust. Explain new code simply and compare it to PHP.
