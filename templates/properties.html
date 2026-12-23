@@ -6,11 +6,14 @@
   <h1>Properties</h1>
   <div class="head-links">
     <a class="button outline" href="/dashboard/properties/features">Custom features</a>
-    <a class="button" href="/dashboard/properties/new">Add property</a>
+    {% if !read_only %}<a class="button" href="/dashboard/properties/new">Add property</a>{% endif %}
   </div>
 </div>
 {% if saved %}<p class="saved" role="status">Saved</p>{% endif %}
-{% if rows.is_empty() %}
+{% if read_only %}<p class="hint">These properties are copied from your CRM. Please change them there. <a href="/dashboard/connection">Sync now or see the connection</a></p>{% endif %}
+{% if rows.is_empty() && read_only %}
+<div class="empty"><h3>No properties yet</h3><p>Nothing was copied from your CRM yet. Look at the Connection page.</p></div>
+{% else if rows.is_empty() %}
 <div class="empty"><h3>No properties yet</h3><p>Add your first property, so the assistant can suggest it to buyers.</p></div>
 {% else %}
 <table>

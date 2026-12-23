@@ -1,0 +1,984 @@
+//! The store that the whole app uses. In Built-in mode it is just our own database. In
+//! Connected mode it also keeps the builder's CRM up to date. Nobody else needs to know
+//! which mode is on: the agent and the tools only see `LeadStore` and `Booking`.
+//!
+//! Every change is first saved in our own database, together with a line in the queue.
+//! So a CRM that is down, or a crash of our app, can never lose a change.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{NaiveDateTime, TimeDelta};
+use tokio::sync::Mutex;
+
+use crate::crm::{Change, Connection, Crm, CrmError, Job, QueueItem, build_request};
+use crate::projects::{Availability, CustomField, Project, Search};
+use crate::settings::Settings;
+use crate::sqlite::SqliteStore;
+use crate::store::{
+    Answer, Booking, ChatMessage, Contact, Lead, LeadStore, NewAlert, NewMessage, PropertyStore,
+    Requirements, SessionStore, SettingsStore, StoreError, Visit, VisitState,
+};
+
+/// How often the CRM's properties are copied.
+const SYNC_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How often we look for changes that are due.
+const SEND_EVERY: Duration = Duration::from_secs(5);
+/// The wait after the first failed try. It doubles each time, up to an hour.
+const FIRST_WAIT_SECONDS: i64 = 30;
+const MAX_WAIT_SECONDS: i64 = 60 * 60;
+
+/// What the Connection page needs.
+pub trait ConnectionStore: Send + Sync {
+    /// If CRM_API_KEY is set. The key itself never leaves crm.rs.
+    fn has_key(&self) -> bool;
+    fn connection(&self) -> impl Future<Output = Result<Connection, StoreError>> + Send;
+    fn save_connection(
+        &self,
+        connection: &Connection,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Reads the properties without saving anything. Returns a note for the page.
+    fn test_connection(
+        &self,
+        connection: &Connection,
+    ) -> impl Future<Output = Result<Result<String, CrmError>, StoreError>> + Send;
+    /// Copies the properties now and sends everything that waits. The result is in
+    /// `connection()` and `queue()`.
+    fn sync_now(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Like `sync_now`, but failed changes get another chance too.
+    fn try_again(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
+    fn queue(&self) -> impl Future<Output = Result<Vec<QueueItem>, StoreError>> + Send;
+}
+
+/// Cheap to clone: every clone shares the same database and queue.
+#[derive(Clone)]
+pub struct Connector {
+    local: SqliteStore,
+    crm: Crm,
+    clock: fn() -> NaiveDateTime,
+    /// Held while one change is sent, so that two tasks never send the same one.
+    sending: Arc<Mutex<()>>,
+}
+
+impl Connector {
+    pub fn new(local: SqliteStore, crm: Crm, clock: fn() -> NaiveDateTime) -> Self {
+        Self {
+            local,
+            crm,
+            clock,
+            sending: Arc::default(),
+        }
+    }
+
+    /// Runs next to the web server for as long as it runs.
+    pub async fn work(self) {
+        let mut next_sync = Instant::now();
+        loop {
+            if Instant::now() >= next_sync {
+                if let Err(error) = self.sync().await {
+                    eprintln!("Could not copy the CRM's properties. {error}");
+                }
+                next_sync = Instant::now() + SYNC_EVERY;
+            }
+            if let Err(error) = self.send_waiting(None, None).await {
+                eprintln!("Could not send changes to the CRM. {error}");
+            }
+            tokio::time::sleep(SEND_EVERY).await;
+        }
+    }
+
+    /// Copies the CRM's properties, in Connected mode.
+    async fn sync(&self) -> Result<(), StoreError> {
+        let connection = self.local.connection().await?;
+        if !connection.connected {
+            return Ok(());
+        }
+        let source = connection.source();
+        let fields = self.local.custom_fields().await?;
+        match self.crm.properties(&connection, &fields).await {
+            Ok(listing) => {
+                self.local.save_copies(source, &listing.properties).await?;
+                let now = (self.clock)();
+                self.local
+                    .save_sync(source, Some(now), &listing.note())
+                    .await?;
+                if !connection.sync_ok {
+                    // The CRM is back, so don't wait any longer.
+                    self.local.wake_queue(None).await?;
+                }
+                println!("[crm] {}", listing.note());
+            }
+            Err(error) => {
+                eprintln!("[crm] Properties were not copied. {error}");
+                let note = error.to_string();
+                self.local.save_sync(source, None, &note).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads one property from the CRM and updates our copy.
+    async fn check_property(
+        &self,
+        connection: &Connection,
+        project_id: u32,
+    ) -> Result<Result<Availability, CrmError>, StoreError> {
+        let source = connection.source();
+        let Some(crm_id) = self.local.project_crm_id(source, project_id).await? else {
+            return Ok(Ok(Availability::Hidden));
+        };
+        let fields = self.local.custom_fields().await?;
+        let project = match self.crm.property(connection, &fields, &crm_id).await {
+            Ok(project) => project,
+            Err(error) => return Ok(Err(error)),
+        };
+        self.local
+            .update_copy(source, project_id, project.as_ref())
+            .await?;
+        Ok(Ok(project.map_or(Availability::Hidden, |p| p.status)))
+    }
+
+    /// Sends the changes that are due, for one lead or for all, until the queue is empty
+    /// or the CRM has a problem. `checked` is a property that is known to be available.
+    async fn send_waiting(
+        &self,
+        lead_id: Option<u32>,
+        checked: Option<u32>,
+    ) -> Result<(), StoreError> {
+        loop {
+            let _sending = self.sending.lock().await;
+            let connection = self.local.connection().await?;
+            if !connection.connected {
+                return Ok(());
+            }
+            let Some(job) = self.local.take_job((self.clock)(), lead_id).await? else {
+                return Ok(());
+            };
+            let line = format!("[crm] Lead {}: {}", job.lead_id, job.change.name());
+            let error = match self.send(&connection, job.clone(), checked).await? {
+                Ok(()) => {
+                    println!("{line} -> sent");
+                    continue;
+                }
+                Err(error) => error,
+            };
+            eprintln!("{line} -> {error}");
+
+            let note = error.to_string();
+            if let (Change::Visit { visit_id, .. }, CrmError::Refused) = (&job.change, error) {
+                self.local.visit_refused(&job, *visit_id).await?;
+            } else if error.is_temporary() {
+                // After an unclear answer the same request must be repeated, until the
+                // CRM gives a clear one.
+                let start_again = job.request.is_none() && !error.may_have_saved();
+                let until = (self.clock)() + wait_after(job.attempts);
+                self.local
+                    .job_postponed(&job, until, &note, start_again)
+                    .await?;
+                return Ok(());
+            } else {
+                let start_again = !error.may_have_saved();
+                self.local.job_failed(&job, &note, start_again).await?;
+            }
+        }
+    }
+
+    async fn send(
+        &self,
+        connection: &Connection,
+        mut job: Job,
+        checked: Option<u32>,
+    ) -> Result<Result<(), CrmError>, StoreError> {
+        let request = match job.request.clone() {
+            Some(request) => request,
+            None => {
+                if let Change::Visit { project_id, .. } = job.change
+                    && checked != Some(project_id)
+                {
+                    match self.check_property(connection, project_id).await? {
+                        Ok(Availability::Available) => {}
+                        Ok(_) => return Ok(Err(CrmError::Refused)),
+                        // Reading saved nothing in the CRM.
+                        Err(error) if error.may_have_saved() => return Ok(Err(CrmError::Down)),
+                        Err(error) => return Ok(Err(error)),
+                    }
+                }
+                let request = match build_request(&connection.mapping, &job.change) {
+                    Ok(request) => request,
+                    Err(error) => return Ok(Err(error)),
+                };
+                job.request = Some(request.clone());
+                self.local.save_request(&job).await?;
+                request
+            }
+        };
+
+        let crm_id = match self.crm.send(connection, &request, &job.request_id).await {
+            Ok(crm_id) => crm_id,
+            Err(error) => return Ok(Err(error)),
+        };
+        if matches!(job.change, Change::Lead { crm_id: None, .. }) && crm_id.is_none() {
+            return Ok(Err(CrmError::Unreadable));
+        }
+        self.local.job_sent(&job, crm_id.as_deref()).await?;
+        Ok(Ok(()))
+    }
+
+    /// Tries to get a saved visit into the CRM right now, while the buyer waits.
+    async fn confirm_visit(
+        &self,
+        lead_id: u32,
+        visit_id: u32,
+        project_id: u32,
+    ) -> Result<VisitState, StoreError> {
+        self.local.wake_queue(Some(lead_id)).await?;
+        self.send_waiting(Some(lead_id), Some(project_id)).await?;
+        self.local.visit_state(visit_id).await
+    }
+}
+
+/// 30 seconds, then 1, 2, 4 ... minutes, up to an hour. The random part stops many
+/// changes from all coming back at the same moment.
+fn wait_after(attempts: u32) -> TimeDelta {
+    let doublings = attempts.saturating_sub(1).min(10);
+    let wait = (FIRST_WAIT_SECONDS << doublings).min(MAX_WAIT_SECONDS);
+    TimeDelta::seconds(wait + fastrand::i64(0..=wait / 10))
+}
+
+impl ConnectionStore for Connector {
+    fn has_key(&self) -> bool {
+        self.crm.has_key()
+    }
+
+    async fn connection(&self) -> Result<Connection, StoreError> {
+        self.local.connection().await
+    }
+
+    async fn save_connection(&self, connection: &Connection) -> Result<(), StoreError> {
+        // Not while a change is being sent with the old address.
+        let _sending = self.sending.lock().await;
+        self.local.save_connection(connection).await
+    }
+
+    async fn test_connection(
+        &self,
+        connection: &Connection,
+    ) -> Result<Result<String, CrmError>, StoreError> {
+        let fields = self.local.custom_fields().await?;
+        let listing = self.crm.properties(connection, &fields).await;
+        Ok(listing.map(|listing| listing.note()))
+    }
+
+    async fn sync_now(&self) -> Result<(), StoreError> {
+        self.sync().await?;
+        if self.local.connection().await?.sync_ok {
+            self.local.wake_queue(None).await?;
+            // The page doesn't wait for a long queue. The worker sends the rest.
+            let sending = self.send_waiting(None, None);
+            if let Ok(result) = tokio::time::timeout(Duration::from_secs(15), sending).await {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn try_again(&self) -> Result<(), StoreError> {
+        self.local.retry_failed().await?;
+        self.sync_now().await
+    }
+
+    async fn queue(&self) -> Result<Vec<QueueItem>, StoreError> {
+        self.local.queue_items().await
+    }
+}
+
+/// Everything except `book_visit` goes straight to our own database, which also fills
+/// the queue in Connected mode.
+impl LeadStore for Connector {
+    async fn book_visit(
+        &self,
+        lead_id: u32,
+        visit: &Visit,
+        alert: &NewAlert,
+    ) -> Result<Booking, StoreError> {
+        let connection = self.local.connection().await?;
+        if !connection.connected {
+            return self.local.book_visit(lead_id, visit, alert).await;
+        }
+
+        // Our copy may be some minutes old, so ask the CRM again.
+        let reachable = match self.check_property(&connection, visit.project_id).await? {
+            Ok(Availability::Available) => true,
+            Ok(_) => return Ok(Booking::NotAvailable),
+            Err(error) => {
+                eprintln!("[crm] Lead {lead_id}: could not check the property. {error}");
+                false
+            }
+        };
+        let saved = self.local.request_visit(lead_id, visit, alert).await?;
+        let Some(visit_id) = saved else {
+            return Ok(Booking::AlreadyBooked);
+        };
+        if !reachable {
+            return Ok(Booking::Requested);
+        }
+        // From here the visit is saved, so a problem means "requested", not "failed".
+        let state = self.confirm_visit(lead_id, visit_id, visit.project_id);
+        Ok(match state.await {
+            Ok(VisitState::Booked) => Booking::Booked,
+            Ok(VisitState::Refused) => Booking::Refused,
+            Ok(VisitState::Requested) => Booking::Requested,
+            Err(error) => {
+                eprintln!("{error}");
+                Booking::Requested
+            }
+        })
+    }
+
+    async fn lead(&self, lead_id: u32) -> Result<Option<Lead>, StoreError> {
+        self.local.lead(lead_id).await
+    }
+
+    async fn all_leads(&self) -> Result<Vec<Lead>, StoreError> {
+        self.local.all_leads().await
+    }
+
+    async fn save_requirements(&self, id: u32, wants: &Requirements) -> Result<(), StoreError> {
+        self.local.save_requirements(id, wants).await
+    }
+
+    async fn save_answer(&self, lead_id: u32, answer: &Answer) -> Result<(), StoreError> {
+        self.local.save_answer(lead_id, answer).await
+    }
+
+    async fn save_contact(&self, lead_id: u32, contact: &Contact) -> Result<(), StoreError> {
+        self.local.save_contact(lead_id, contact).await
+    }
+
+    async fn all_projects(&self) -> Result<Vec<Project>, StoreError> {
+        self.local.all_projects().await
+    }
+
+    async fn search_projects(&self, search: &Search) -> Result<Vec<Project>, StoreError> {
+        self.local.search_projects(search).await
+    }
+
+    async fn find_project(&self, name: &str) -> Result<Option<Project>, StoreError> {
+        self.local.find_project(name).await
+    }
+
+    async fn save_search_result(&self, lead_id: u32, found: bool) -> Result<u32, StoreError> {
+        self.local.save_search_result(lead_id, found).await
+    }
+
+    async fn list_start(
+        &self,
+        lead_id: u32,
+        more: bool,
+        page: u32,
+        total: u32,
+    ) -> Result<u32, StoreError> {
+        self.local.list_start(lead_id, more, page, total).await
+    }
+
+    async fn custom_fields(&self) -> Result<Vec<CustomField>, StoreError> {
+        self.local.custom_fields().await
+    }
+
+    async fn propose_visit(
+        &self,
+        lead_id: u32,
+        visit: &Visit,
+        now: NaiveDateTime,
+    ) -> Result<(), StoreError> {
+        self.local.propose_visit(lead_id, visit, now).await
+    }
+
+    async fn add_alert(&self, lead_id: u32, alert: &NewAlert) -> Result<(), StoreError> {
+        self.local.add_alert(lead_id, alert).await
+    }
+
+    async fn add_message(&self, lead_id: u32, message: &NewMessage) -> Result<u32, StoreError> {
+        self.local.add_message(lead_id, message).await
+    }
+
+    async fn mark_alert_done(&self, alert_id: u32, now: NaiveDateTime) -> Result<bool, StoreError> {
+        self.local.mark_alert_done(alert_id, now).await
+    }
+
+    async fn find_message(
+        &self,
+        lead_id: u32,
+        client_id: &str,
+    ) -> Result<Option<(ChatMessage, Option<ChatMessage>)>, StoreError> {
+        self.local.find_message(lead_id, client_id).await
+    }
+
+    async fn recent_messages(
+        &self,
+        lead_id: u32,
+        limit: u32,
+    ) -> Result<Vec<ChatMessage>, StoreError> {
+        self.local.recent_messages(lead_id, limit).await
+    }
+}
+
+impl SettingsStore for Connector {
+    async fn settings(&self) -> Result<Settings, StoreError> {
+        self.local.settings().await
+    }
+
+    async fn save_settings(&self, settings: &Settings) -> Result<(), StoreError> {
+        self.local.save_settings(settings).await
+    }
+}
+
+impl PropertyStore for Connector {
+    async fn properties_are_read_only(&self) -> Result<bool, StoreError> {
+        Ok(self.local.connection().await?.connected)
+    }
+
+    async fn save_project(&self, id: Option<u32>, project: &Project) -> Result<bool, StoreError> {
+        if self.properties_are_read_only().await? {
+            let message = "properties can only be changed in the CRM";
+            return Err(StoreError(message.to_string()));
+        }
+        self.local.save_project(id, project).await
+    }
+
+    async fn save_field(&self, id: Option<u32>, field: &CustomField) -> Result<bool, StoreError> {
+        self.local.save_field(id, field).await
+    }
+}
+
+impl SessionStore for Connector {
+    async fn lead_for_session(&self, token_hash: &str) -> Result<Option<u32>, StoreError> {
+        self.local.lead_for_session(token_hash).await
+    }
+
+    async fn start_session(&self, token_hash: &str, now: NaiveDateTime) -> Result<u32, StoreError> {
+        self.local.start_session(token_hash, now).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_crm::testing::{DOWN, FINE, KEY, LOSES_ANSWERS, Running, connection};
+    use crate::llm::ToolCall;
+    use crate::projects::Kind;
+    use crate::sqlite::testing::{open_in, temp_dir};
+    use crate::store::Sender;
+    use crate::tools::{Toolbox, lead_json};
+    use serde_json::{Value, json};
+    use std::cell::Cell;
+    use tempfile::TempDir;
+
+    thread_local! {
+        /// Minutes since the start of the test. Each test has its own thread.
+        static MINUTES: Cell<i64> = const { Cell::new(0) };
+    }
+
+    fn clock() -> NaiveDateTime {
+        let start: NaiveDateTime = "2026-12-22T14:30:00".parse().unwrap();
+        start + TimeDelta::minutes(MINUTES.get())
+    }
+
+    fn wait(minutes: i64) {
+        MINUTES.set(MINUTES.get() + minutes);
+    }
+
+    /// Our app connected to a running fake CRM, with its properties copied.
+    struct World {
+        store: Connector,
+        crm: Running,
+        _dir: TempDir,
+    }
+
+    async fn world() -> World {
+        let dir = temp_dir();
+        let crm = Running::start(&dir, 0).await;
+        let store = store_in(&dir, KEY).await;
+        connect(&store, &crm.url).await;
+        store.sync().await.unwrap();
+        World {
+            store,
+            crm,
+            _dir: dir,
+        }
+    }
+
+    async fn store_in(dir: &TempDir, key: &str) -> Connector {
+        Connector::new(open_in(dir).await, Crm::new(Some(key)).unwrap(), clock)
+    }
+
+    async fn connect(store: &Connector, url: &str) {
+        let fields = store.custom_fields().await.unwrap();
+        let connection = connection(url, &fields);
+        store.save_connection(&connection).await.unwrap();
+    }
+
+    async fn call(store: &Connector, tool: &str, args: Value) -> Value {
+        let toolbox = Toolbox {
+            store: store.clone(),
+            lead_id: 1,
+        };
+        let call = ToolCall {
+            id: None,
+            name: tool.to_string(),
+            args,
+        };
+        toolbox.run(call, clock(), "Yes").await.0.output
+    }
+
+    /// Everything up to the buyer's yes for a visit to Fake Lotus Heights.
+    async fn propose(store: &Connector) {
+        let contact = json!({ "name": "Asha Test", "phone": "9800000000" });
+        call(store, "save_contact", contact).await;
+        let visit =
+            json!({ "project_name": "Fake Lotus Heights", "date": "2026-12-23", "time": "16:30" });
+        let output = call(store, "propose_site_visit", visit).await;
+        assert!(output["pending_visit"].is_object(), "{output}");
+        for sender in [Sender::Ai, Sender::Buyer] {
+            let message = NewMessage {
+                sender,
+                text: "Test".to_string(),
+                sent_at: clock(),
+                client_id: None,
+                reply_to: None,
+                cards: vec![],
+            };
+            store.add_message(1, &message).await.unwrap();
+        }
+    }
+
+    async fn book(store: &Connector) -> Value {
+        call(store, "book_site_visit", json!({})).await
+    }
+
+    async fn lead(store: &Connector) -> Lead {
+        store.lead(1).await.unwrap().unwrap()
+    }
+
+    async fn send(store: &Connector) {
+        store.send_waiting(None, None).await.unwrap();
+    }
+
+    async fn project(store: &Connector, name: &str) -> Project {
+        store.find_project(name).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn properties_are_copied_with_the_mapped_names() {
+        let world = world().await;
+        let store = &world.store;
+
+        let flat = project(store, "Fake Lotus Heights").await;
+        assert_eq!((flat.kind, flat.bhk), (Kind::Flat, Some(2)));
+        assert_eq!(flat.price_rupees, 8_845_000); // exact, not rounded to lakh
+        assert_eq!(flat.area, "Baner");
+        assert_eq!(flat.size_sqft, Some(1080));
+        assert_eq!(flat.possession_date, "2027-08-31".parse().ok());
+        assert_eq!(flat.status, Availability::Available);
+        // The garden is null in the CRM, so it stays unknown.
+        let features = |p: &Project| -> Vec<String> {
+            let features = p.features.iter();
+            features
+                .map(|f| format!("{}: {}", f.field.name, f.value))
+                .collect()
+        };
+        assert_eq!(features(&flat), ["Parking spaces: 1"]);
+        let villa = project(store, "Fake Peacock Villa").await;
+        assert_eq!(features(&villa), ["Parking spaces: 2", "Garden: Yes"]);
+
+        let shop = project(store, "Fake Corner Shop").await;
+        assert_eq!((shop.status, shop.bhk), (Availability::Sold, None));
+        let office = project(store, "Fake Cloud Office").await;
+        assert_eq!(office.status, Availability::Hidden);
+
+        // Our own properties are away in Connected mode, and come back unchanged.
+        assert_eq!(store.all_projects().await.unwrap().len(), 6);
+        let mut connection = store.connection().await.unwrap();
+        assert_eq!(connection.last_sync_at, Some(clock()));
+        connection.connected = false;
+        store.save_connection(&connection).await.unwrap();
+        assert_eq!(store.all_projects().await.unwrap().len(), 10);
+        assert_eq!(store.find_project("Fake Lotus Heights").await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn searches_and_lists_work_with_copied_properties() {
+        let world = world().await;
+        let store = &world.store;
+        let search = async |budget: &str| {
+            let wants = json!({ "area": "Baner", "bhk": 2, "budget": budget });
+            call(store, "search_projects", wants).await
+        };
+
+        // The price is 8845000, so exactly this budget is a match.
+        let found = search("8845000").await;
+        assert_eq!(found["matches"][0]["price"], "₹88.45 lakh");
+        let none = search("88.44 lakh").await;
+        assert_eq!(none["matches"], json!([]));
+        let closest = none["closest_options"].as_array().unwrap();
+        assert_eq!(closest.len(), 1);
+        assert_eq!(closest[0]["name"], "Fake Lotus Heights");
+        let expected = json!(["₹1,000 above your budget"]);
+        assert_eq!(closest[0]["differences"], expected);
+
+        // The shop is Sold and the office is Hidden in the CRM.
+        let list = call(store, "list_properties", json!({})).await;
+        assert_eq!(list["total_available"], 4);
+        assert_eq!(list["types"], json!(["Flat", "Villa", "Plot"]));
+        assert_eq!(list["areas"], json!(["Baner", "Talegaon"]));
+        let text = list.to_string();
+        for name in ["Corner Shop", "Cloud Office", "Demo", "Hinjewadi"] {
+            assert!(!text.contains(name), "{name} is listed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_booking_puts_the_lead_visit_and_alert_in_the_crm() {
+        let world = world().await;
+        let (store, crm) = (&world.store, &world.crm);
+        let wants = json!({ "type": "Flat", "area": "Baner", "bhk": 2, "budget": "90 lakh" });
+        call(store, "save_requirements", wants).await;
+        propose(store).await;
+
+        let output = book(store).await;
+
+        assert_eq!(output["booked"]["project_name"], "Fake Lotus Heights");
+        assert_eq!(lead(store).await.visits[0].state, VisitState::Booked);
+        let contact = "SELECT full_name || ' ' || mobile || ' ' || wants || ' ' ||
+            wants_locality || ' ' || wants_flat_type || ' ' || max_cost FROM contacts";
+        let expected = "Asha Test +919800000000 Flat Baner 2 9000000";
+        assert_eq!(crm.value(contact).await, expected);
+        let visit = "SELECT title || ' ' || on_date || ' ' || at_time
+            FROM bookings JOIN units USING (unit_id)";
+        let expected = "Fake Lotus Heights 2026-12-23 16:30";
+        assert_eq!(crm.value(visit).await, expected);
+        let subject = crm.value("SELECT subject FROM notices").await;
+        assert_eq!(subject, "visit_booked");
+
+        // A later change updates the same contact.
+        call(store, "save_contact", json!({ "name": "Asha Renamed" })).await;
+        send(store).await;
+        assert_eq!(crm.count("contacts").await, 1);
+        let name = crm.value("SELECT full_name FROM contacts").await;
+        assert_eq!(name, "Asha Renamed");
+        assert_eq!(store.queue().await, Ok(vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_property_sold_in_the_crm_just_before_booking_is_not_booked() {
+        let world = world().await;
+        let (store, crm) = (&world.store, &world.crm);
+        propose(store).await;
+        crm.run_sql("UPDATE units SET stage = 'closed' WHERE unit_id = 501")
+            .await;
+
+        let output = book(store).await;
+
+        let error = output["error"].as_str().unwrap();
+        assert!(error.contains("has just been sold"), "{error}");
+        let lead = lead(store).await;
+        assert!(lead.visits.is_empty() && lead.alerts.is_empty());
+        assert_eq!(crm.count("bookings").await, 0);
+        // Our copy knows it now, without waiting for the next sync.
+        let flat = project(store, "Fake Lotus Heights").await;
+        assert_eq!(flat.status, Availability::Sold);
+    }
+
+    #[tokio::test]
+    async fn a_property_deleted_in_the_crm_becomes_hidden() {
+        let world = world().await;
+        let (store, crm) = (&world.store, &world.crm);
+        propose(store).await;
+        crm.run_sql("DELETE FROM units WHERE unit_id IN (501, 502)")
+            .await;
+
+        let output = book(store).await;
+        store.sync().await.unwrap();
+
+        let error = output["error"].as_str().unwrap();
+        assert!(error.contains("not available any more"), "{error}");
+        let court = project(store, "Fake Banyan Court").await;
+        assert_eq!(court.status, Availability::Hidden);
+    }
+
+    #[tokio::test]
+    async fn crm_down_means_requested_and_later_booked() {
+        let world = world().await;
+        let (store, crm) = (&world.store, &world.crm);
+        propose(store).await;
+        crm.set(DOWN);
+
+        let output = book(store).await;
+
+        assert!(output["requested"].is_object() && output["booked"].is_null());
+        let status = output["status"].as_str().unwrap();
+        assert!(status.contains("NOT booked") && status.contains("team will confirm"));
+        let waiting = lead(store).await;
+        assert_eq!(waiting.visits[0].state, VisitState::Requested);
+        assert_eq!(waiting.alerts[0].reason, "visit_requested");
+        let json = lead_json(&waiting, clock());
+        assert_eq!(json["booked_visits"], json!([]));
+        assert_eq!(json["requested_visits"].as_array().unwrap().len(), 1);
+
+        // The waits get longer, and nothing is lost.
+        let mut last = TimeDelta::zero();
+        for _ in 0..4 {
+            send(store).await;
+            let queue = store.queue().await.unwrap();
+            assert_eq!(queue.len(), 3); // lead, visit and alert
+            assert!(queue.iter().all(|item| !item.failed));
+            let error = queue[0].last_error.as_deref().unwrap();
+            assert!(error.contains("busy (503)"));
+            let next = queue[0].next_try_at.unwrap() - clock();
+            assert!(next > last);
+            last = next;
+            wait(next.num_minutes() + 1);
+        }
+
+        crm.set(FINE);
+        store.mark_alert_done(1, clock()).await.unwrap();
+        send(store).await;
+
+        let booked = lead(store).await;
+        assert_eq!(booked.visits[0].state, VisitState::Booked);
+        // The alert opens again, so the team can tell the buyer.
+        assert_eq!(booked.alerts[0].reason, "visit_booked");
+        assert_eq!(booked.alerts[0].done_at, None);
+        assert_eq!(store.queue().await, Ok(vec![]));
+        for table in ["contacts", "bookings", "notices"] {
+            assert_eq!(crm.count(table).await, 1, "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_duplicates_if_the_crm_saved_a_change_but_its_answer_was_lost() {
+        let world = world().await;
+        let (store, crm) = (&world.store, &world.crm);
+        propose(store).await;
+        crm.set(LOSES_ANSWERS);
+        assert!(book(store).await["requested"].is_object());
+
+        // The buyer gives a new name while it is unclear if the CRM has the lead.
+        call(store, "save_contact", json!({ "name": "Asha Renamed" })).await;
+        for round in 0..12 {
+            // Every second try works, so each kind of change loses an answer once.
+            crm.set(if round % 2 == 0 { LOSES_ANSWERS } else { FINE });
+            wait(120);
+            store.wake_queue_for_test().await;
+            store.send_one_round().await;
+        }
+
+        assert_eq!(store.queue().await, Ok(vec![]));
+        for table in ["contacts", "bookings", "notices"] {
+            assert_eq!(crm.count(table).await, 1, "{table}");
+        }
+        let name = crm.value("SELECT full_name FROM contacts").await;
+        assert_eq!(name, "Asha Renamed");
+        assert_eq!(lead(store).await.visits[0].state, VisitState::Booked);
+    }
+
+    impl Connector {
+        async fn wake_queue_for_test(&self) {
+            self.local.wake_queue(None).await.unwrap();
+        }
+
+        async fn send_one_round(&self) {
+            self.send_waiting(None, None).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_property_sold_while_the_visit_waits_is_refused() {
+        let world = world().await;
+        let (store, crm) = (&world.store, &world.crm);
+        propose(store).await;
+        crm.set(DOWN);
+        book(store).await;
+
+        crm.run_sql("UPDATE units SET stage = 'closed' WHERE unit_id = 501")
+            .await;
+        crm.set(FINE);
+        wait(5);
+        send(store).await;
+
+        let lead = lead(store).await;
+        assert_eq!(lead.visits[0].state, VisitState::Refused);
+        assert_eq!(lead.alerts[0].reason, "visit_refused");
+        assert_eq!(crm.count("bookings").await, 0);
+        assert_eq!(store.queue().await, Ok(vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_crm_that_starts_later_gets_the_newest_details_once() {
+        let dir = temp_dir();
+        let store = store_in(&dir, KEY).await;
+        // Finds a free port, where nothing listens yet.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        connect(&store, &format!("http://127.0.0.1:{port}/api")).await;
+        call(&store, "save_contact", json!({ "name": "First Name" })).await;
+        send(&store).await;
+        let queue = store.queue().await.unwrap();
+        let error = queue[0].last_error.as_deref().unwrap();
+        assert_eq!(error, "The CRM can't be reached.");
+        call(&store, "save_contact", json!({ "name": "Second Name" })).await;
+        assert_eq!(store.queue().await.unwrap().len(), 1);
+
+        let crm = Running::start(&dir, port).await;
+        wait(5);
+        send(&store).await;
+
+        assert_eq!(crm.count("contacts").await, 1);
+        let name = crm.value("SELECT full_name FROM contacts").await;
+        assert_eq!(name, "Second Name");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_or_missing_key_changes_nothing_and_is_never_shown() {
+        for key in ["not-the-right-key", ""] {
+            let dir = temp_dir();
+            let crm = Running::start(&dir, 0).await;
+            let store = store_in(&dir, key).await;
+            connect(&store, &crm.url).await;
+            store.sync().await.unwrap();
+            call(&store, "save_contact", json!({ "name": "Asha Test" })).await;
+            send(&store).await;
+
+            let connection = store.connection().await.unwrap();
+            assert!(!connection.sync_ok && connection.last_sync_at.is_none());
+            assert!(connection.sync_note.contains("CRM_API_KEY"));
+            assert_eq!(store.all_projects().await, Ok(vec![]));
+            // It is sent once the key is right.
+            let queue = store.queue().await.unwrap();
+            assert!(!queue[0].failed && queue.len() == 1);
+            assert_eq!(crm.count("contacts").await, 0);
+            let everything = format!("{connection:?} {queue:?}");
+            assert!(!everything.contains("not-the-right-key"));
+
+            let store = store_in(&dir, KEY).await;
+            wait(5);
+            send(&store).await;
+            assert_eq!(crm.count("contacts").await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_mapping_fails_and_works_after_it_is_corrected() {
+        let world = world().await;
+        let (store, crm) = (&world.store, &world.crm);
+        let good = store.connection().await.unwrap();
+        let mut wrong = good.clone();
+        let names = &mut wrong.mapping.names;
+        names.insert("lead_name".to_string(), "customer".to_string());
+        names.insert("type".to_string(), "no_such_field".to_string());
+        store.save_connection(&wrong).await.unwrap();
+
+        store.sync().await.unwrap();
+        call(store, "save_contact", json!({ "name": "Asha Test" })).await;
+        send(store).await;
+
+        // Nothing could be read, so the old copies stay.
+        assert!(!store.connection().await.unwrap().sync_ok);
+        assert_eq!(store.all_projects().await.unwrap().len(), 6);
+        let queue = store.queue().await.unwrap();
+        assert!(queue[0].failed);
+        let error = queue[0].last_error.as_deref().unwrap();
+        assert!(error.contains("Check the field mapping"));
+        send(store).await; // failed ones are not sent again by themselves
+
+        store.save_connection(&good).await.unwrap();
+        store.try_again().await.unwrap();
+        assert_eq!(store.queue().await, Ok(vec![]));
+        assert_eq!(crm.count("contacts").await, 1);
+    }
+
+    #[tokio::test]
+    async fn built_in_mode_sends_nothing() {
+        let dir = temp_dir();
+        let crm = Running::start(&dir, 0).await;
+        let store = store_in(&dir, KEY).await;
+        let visit =
+            json!({ "project_name": "Demo Green Heights", "date": "2026-12-23", "time": "16:30" });
+        call(
+            &store,
+            "save_contact",
+            json!({ "name": "Asha Test", "phone": "9800000000" }),
+        )
+        .await;
+        call(&store, "propose_site_visit", visit).await;
+        for sender in [Sender::Ai, Sender::Buyer] {
+            let message = NewMessage {
+                sender,
+                text: "Test".to_string(),
+                sent_at: clock(),
+                client_id: None,
+                reply_to: None,
+                cards: vec![],
+            };
+            store.add_message(1, &message).await.unwrap();
+        }
+
+        assert!(book(&store).await["booked"].is_object());
+        store.sync().await.unwrap();
+        send(&store).await;
+
+        assert_eq!(lead(&store).await.alerts[0].reason, "visit_booked");
+        assert_eq!(store.queue().await, Ok(vec![]));
+        assert_eq!(store.properties_are_read_only().await, Ok(false));
+        // Connecting later doesn't send old changes, only new ones.
+        connect(&store, &crm.url).await;
+        send(&store).await;
+        assert_eq!(crm.count("contacts").await, 0);
+    }
+
+    #[tokio::test]
+    async fn redirects_are_not_followed() {
+        use axum::{Router, response::Redirect, routing::any};
+        let world = world().await;
+        let target = format!("{}/units", world.crm.url);
+        let app = Router::new().fallback(any(async move || Redirect::temporary(&target)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut connection = world.store.connection().await.unwrap();
+        connection.url = url;
+
+        let result = world.store.test_connection(&connection).await.unwrap();
+
+        assert_eq!(result, Err(CrmError::Redirect));
+    }
+
+    #[tokio::test]
+    async fn copies_cannot_be_changed_here() {
+        let world = world().await;
+        let mut flat = project(&world.store, "Fake Lotus Heights").await;
+        flat.price_rupees = 1;
+
+        assert!(
+            world
+                .store
+                .save_project(Some(flat.id), &flat)
+                .await
+                .is_err()
+        );
+        assert!(world.store.save_project(None, &flat).await.is_err());
+
+        let flat = project(&world.store, "Fake Lotus Heights").await;
+        assert_eq!(flat.price_rupees, 8_845_000);
+    }
+
+    #[test]
+    fn waits_double_up_to_an_hour() {
+        let seconds = |attempts| wait_after(attempts).num_seconds();
+        assert!((30..=33).contains(&seconds(1)));
+        assert!((60..=66).contains(&seconds(2)));
+        assert!((240..=264).contains(&seconds(4)));
+        assert!((3600..=3960).contains(&seconds(500)));
+    }
+}

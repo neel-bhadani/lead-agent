@@ -5,6 +5,8 @@ use std::fmt;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
+use crate::cards::price_text;
+
 /// The type of a property.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
@@ -72,7 +74,10 @@ impl Availability {
     }
 }
 
-/// One property. Prices are in lakh rupees (85 = Rs 85 lakh). None means the
+/// Rupees in one lakh.
+pub const LAKH: u64 = 100_000;
+
+/// One property. None means the
 /// builder has not filled it in, so nobody may guess it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Project {
@@ -82,7 +87,7 @@ pub struct Project {
     pub area: String,
     pub kind: Kind,
     pub bhk: Option<u8>,
-    pub price_lakh: u32,
+    pub price_rupees: u64,
     pub size_sqft: Option<u32>,
     pub possession_date: Option<NaiveDate>,
     pub features: Vec<Feature>,
@@ -170,7 +175,8 @@ pub struct Search {
     pub kind: Option<Kind>,
     pub area: String,
     pub bhk: Option<u8>,
-    pub max_price_lakh: u32,
+    /// In rupees.
+    pub max_price: u64,
     pub features: Vec<FeatureWish>,
 }
 
@@ -198,16 +204,112 @@ impl Search {
     pub fn matches(&self, project: &Project) -> bool {
         project.status == Availability::Available
             && same(&project.area, &self.area)
-            && project.price_lakh <= self.max_price_lakh
+            && project.price_rupees <= self.max_price
             && self.kind.is_none_or(|kind| project.kind == kind)
             && self.bhk.is_none_or(|bhk| project.bhk == Some(bhk))
             // A missing detail is not a match: we can't promise it.
-            && self.features.iter().all(|wish| {
-                project
-                    .features
-                    .iter()
-                    .any(|f| f.field.id == wish.field_id && wish.wish.accepts(&f.value))
+            && self.features.iter().all(|wish| wish.is_met_by(project))
+    }
+
+    /// Up to three available properties to offer when nothing matches. A property of
+    /// another type, more than 15% over the budget or with another BHK is only used if
+    /// there is nothing better, in that order. `fields` are the builder's own fields.
+    pub fn closest(&self, all: Vec<Project>, fields: &[CustomField]) -> Vec<Closest> {
+        let limit = self.max_price + self.max_price * 15 / 100;
+        let compromise = |project: &Project| {
+            (
+                self.is_other_type(project),
+                project.price_rupees > limit,
+                self.is_other_bhk(project),
+            )
+        };
+        let mut found = all;
+        found.retain(|project| project.status == Availability::Available);
+        let Some(smallest) = found.iter().map(compromise).min() else {
+            return vec![];
+        };
+        found.retain(|project| compromise(project) == smallest);
+        found.sort_by_key(|project| {
+            let unmet = self.features.iter().filter(|w| !w.is_met_by(project));
+            (
+                self.bhk.unwrap_or(0).abs_diff(project.bhk.unwrap_or(0)),
+                !same(&project.area, &self.area),
+                project.price_rupees.saturating_sub(self.max_price),
+                unmet.count(),
+                project.price_rupees.abs_diff(self.max_price),
+            )
+        });
+        found.truncate(3);
+        found
+            .into_iter()
+            .map(|project| Closest {
+                differences: self.differences(&project, fields),
+                project,
             })
+            .collect()
+    }
+
+    /// Without a type, a buyer who gave a BHK wants a flat or a villa.
+    fn is_other_type(&self, project: &Project) -> bool {
+        match self.kind {
+            Some(kind) => project.kind != kind,
+            None => !project.kind.has_bhk(),
+        }
+    }
+
+    fn is_other_bhk(&self, project: &Project) -> bool {
+        self.bhk.is_some() && project.bhk != self.bhk
+    }
+
+    /// Everything about `project` that is not what the buyer asked for.
+    fn differences(&self, project: &Project, fields: &[CustomField]) -> Vec<String> {
+        let mut texts = vec![];
+        if self.is_other_type(project) {
+            let wanted = self.kind.map_or("Flat or Villa", |kind| kind.name());
+            texts.push(format!("{}, not {wanted}", project.kind.name()));
+        }
+        if let Some(wanted) = self.bhk.filter(|_| self.is_other_bhk(project)) {
+            texts.push(match project.bhk {
+                Some(bhk) => format!("{bhk} BHK, not {wanted} BHK"),
+                None => "BHK not known".to_string(),
+            });
+        }
+        // Without the wanted area, because that is the AI's text.
+        if !same(&project.area, &self.area) {
+            texts.push(format!("In another area: {}", project.area));
+        }
+        if project.price_rupees > self.max_price {
+            let above = price_text(project.price_rupees - self.max_price);
+            texts.push(format!("{above} above your budget"));
+        }
+        for wish in self.features.iter().filter(|w| !w.is_met_by(project)) {
+            let value = project
+                .features
+                .iter()
+                .find(|f| f.field.id == wish.field_id);
+            let name = fields.iter().find(|field| field.id == wish.field_id);
+            texts.extend(match (value, name) {
+                (Some(f), _) => Some(format!("{}: {}", f.field.name, f.value)),
+                (None, Some(field)) => Some(format!("{}: not known", field.name)),
+                (None, None) => None,
+            });
+        }
+        texts
+    }
+}
+
+/// An available property that is not an exact match.
+#[derive(Debug, PartialEq)]
+pub struct Closest {
+    pub project: Project,
+    /// For the buyer, such as "In another area: Wakad". Never empty.
+    pub differences: Vec<String>,
+}
+
+impl FeatureWish {
+    fn is_met_by(&self, project: &Project) -> bool {
+        let mut features = project.features.iter();
+        features.any(|f| f.field.id == self.field_id && self.wish.accepts(&f.value))
     }
 }
 
@@ -229,26 +331,39 @@ impl Wish {
     }
 }
 
+/// Properties to offer instead of a sold one.
+pub struct Similar {
+    pub projects: Vec<Project>,
+    /// True if nothing with the same BHK fits, so these have another one.
+    pub different_bhk: bool,
+}
+
 /// Up to three available properties of the same type as `sold`: the same area first,
-/// then the same BHK, then the closest price. Without a budget from the buyer they may
-/// cost up to a quarter more than the sold one.
-pub fn similar(sold: &Project, all: Vec<Project>, budget_lakh: Option<u32>) -> Vec<Project> {
-    let max_price = budget_lakh.unwrap_or(sold.price_lakh + sold.price_lakh / 4);
+/// then the closest price. Another BHK only counts if nothing with the same BHK fits.
+/// Without a budget from the buyer they may cost up to a quarter more than the sold one.
+pub fn similar(sold: &Project, all: Vec<Project>, budget: Option<u64>) -> Similar {
+    let max_price = budget.unwrap_or(sold.price_rupees + sold.price_rupees / 4);
     let mut found = all;
     found.retain(|project| {
         project.status == Availability::Available
             && project.kind == sold.kind
-            && project.price_lakh <= max_price
+            && project.price_rupees <= max_price
     });
+    let different_bhk = !found.is_empty() && found.iter().all(|p| p.bhk != sold.bhk);
+    if !different_bhk {
+        found.retain(|project| project.bhk == sold.bhk);
+    }
     found.sort_by_key(|project| {
         (
             !same(&project.area, &sold.area),
-            project.bhk != sold.bhk,
-            project.price_lakh.abs_diff(sold.price_lakh),
+            project.price_rupees.abs_diff(sold.price_rupees),
         )
     });
     found.truncate(3);
-    found
+    Similar {
+        projects: found,
+        different_bhk,
+    }
 }
 
 /// Compares names in any letter case.
@@ -370,7 +485,7 @@ pub fn more_fake_projects(fields: &[CustomField]) -> Vec<Project> {
     ]
 }
 
-fn fake(name: &str, kind: Kind, area: &str, bhk: Option<u8>, price_lakh: u32) -> Project {
+fn fake(name: &str, kind: Kind, area: &str, bhk: Option<u8>, price_lakh: u64) -> Project {
     Project {
         id: 0, // the database gives the real one
         name: name.to_string(),
@@ -378,7 +493,7 @@ fn fake(name: &str, kind: Kind, area: &str, bhk: Option<u8>, price_lakh: u32) ->
         area: area.to_string(),
         kind,
         bhk,
-        price_lakh,
+        price_rupees: price_lakh * LAKH,
         size_sqft: None,
         possession_date: None,
         features: vec![],
@@ -429,19 +544,94 @@ mod tests {
         all.extend(more_fake_projects(&[]));
         let sold = all[1].clone(); // Demo Sky Towers: Baner, 3 BHK, 125 lakh
         all[1].status = Availability::Sold;
-        let names = |budget| -> Vec<String> {
+        let names = |budget| {
             let found = similar(&sold, all.clone(), budget);
-            found.into_iter().map(|project| project.name).collect()
+            let names: Vec<_> = found.projects.into_iter().map(|p| p.name).collect();
+            (names.join(", "), found.different_bhk)
         };
 
-        // The same area first, then the same BHK, then the closest price.
-        let expected = [
-            "Demo Green Heights",
-            "Demo Riverside Flats",
-            "Demo Sunrise Homes",
-        ];
-        assert_eq!(names(None), expected);
-        assert_eq!(names(Some(80)), ["Demo Lake View", "Demo Palm Court"]);
-        assert!(names(Some(10)).is_empty());
+        // The same BHK wins over the same area.
+        assert_eq!(names(None), ("Demo Riverside Flats".to_string(), false));
+        // Nothing with 3 BHK fits this budget: the same area first, then the closest price.
+        let others = "Demo Green Heights, Demo Sunrise Homes, Demo Lake View";
+        assert_eq!(names(Some(100 * LAKH)), (others.to_string(), true));
+        assert_eq!(names(Some(10 * LAKH)), (String::new(), false));
+    }
+
+    #[test]
+    fn the_closest_ones_say_how_they_differ() {
+        let fields: Vec<CustomField> = (1..)
+            .zip(FAKE_FIELDS)
+            .map(|(id, (name, kind, searchable))| CustomField {
+                id,
+                name: name.to_string(),
+                kind,
+                searchable,
+                active: true,
+            })
+            .collect();
+        let mut all = first_fake_projects();
+        all.extend(more_fake_projects(&fields));
+        let search = |kind, area: &str, bhk, lakh: u64| Search {
+            kind,
+            area: area.to_string(),
+            bhk,
+            max_price: lakh * LAKH,
+            features: vec![],
+        };
+        let closest = |search: &Search| -> Vec<String> {
+            let found = search.closest(all.clone(), &fields).into_iter();
+            found
+                .map(|c| format!("{} | {}", c.project.name, c.differences.join(" | ")))
+                .collect()
+        };
+
+        // The same type and BHK, up to 15% more, and the same area first.
+        assert_eq!(
+            closest(&search(None, "Baner", Some(2), 80)),
+            [
+                "Demo Green Heights | ₹5 lakh above your budget",
+                "Demo Lake View | In another area: Wakad",
+                "Demo Sunrise Homes | In another area: Kharadi | ₹12 lakh above your budget",
+            ]
+        );
+        // No 3 BHK costs up to 103.5 lakh, so another BHK is offered.
+        assert_eq!(
+            closest(&search(Some(Kind::Flat), "Wakad", Some(3), 90)),
+            [
+                "Demo Lake View | 2 BHK, not 3 BHK",
+                "Demo Green Heights | 2 BHK, not 3 BHK | In another area: Baner",
+                "Demo Sunrise Homes | 2 BHK, not 3 BHK | In another area: Kharadi | ₹2 lakh above your budget",
+            ]
+        );
+        // The only villa costs much more, but another type is worse.
+        assert_eq!(
+            closest(&search(Some(Kind::Villa), "Baner", Some(4), 200)),
+            ["Demo Orchard Villa | ₹75 lakh above your budget"]
+        );
+        // A missing feature is said to be unknown, not missing.
+        let mut garden = search(Some(Kind::Flat), "Baner", Some(2), 85);
+        garden.features = vec![FeatureWish {
+            field_id: 5,
+            wish: Wish::YesNo(true),
+        }];
+        assert_eq!(
+            closest(&garden)[0],
+            "Demo Green Heights | Garden: not known"
+        );
+
+        for project in &mut all {
+            project.status = match project.kind {
+                Kind::Plot => Availability::Available,
+                Kind::Flat => Availability::Sold,
+                _ => Availability::Hidden,
+            };
+        }
+        let left = search(None, "Baner", Some(2), 90).closest(all.clone(), &fields);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].differences[0], "Plot, not Flat or Villa");
+        all.retain(|project| project.kind != Kind::Plot);
+        let left = search(None, "Baner", Some(2), 90).closest(all, &fields);
+        assert_eq!(left, []);
     }
 }

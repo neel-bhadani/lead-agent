@@ -4,6 +4,11 @@
 {% block content %}
 <h1>Overview</h1>
 {% call ui::visit_warning(visits_to_check, true) %}{% endcall %}
+{% if waiting + failed > 0 %}
+<div class="errors" role="alert"><strong>Not in the CRM yet: {{ waiting }} waiting, {{ failed }} failed.</strong>
+  <p>They are saved here. Waiting ones are sent again automatically. <a href="/dashboard/connection">See the details</a></p>
+</div>
+{% endif %}
 <div class="numbers">
   <a href="/dashboard/leads"><strong>{{ new_today }}</strong> New leads today</a>
   <a href="/dashboard/visits"><strong>{{ upcoming_visits }}</strong> Upcoming visits</a>

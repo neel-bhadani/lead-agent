@@ -276,7 +276,11 @@ pub mod testing {
             "save" => vec![("save_requirements", json!({ "area": "Secret Area" }))],
             "search" => vec![(
                 "search_projects",
-                json!({ "area": "Baner", "bhk": 2, "max_price_lakh": 90 }),
+                json!({ "area": "Baner", "bhk": 2, "budget": "90 lakh" }),
+            )],
+            "no match" => vec![(
+                "search_projects",
+                json!({ "area": "<b>Wakad</b>", "bhk": 2, "budget": "80 lakh" }),
             )],
             "contact" => vec![(
                 "save_contact",

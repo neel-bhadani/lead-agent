@@ -18,11 +18,12 @@ use serde_json::json;
 
 use crate::agent::AgentReply;
 use crate::chat::{ChatError, ChatService, RecentTimes, lock};
+use crate::connector::ConnectionStore;
 use crate::dashboard::{self, Dashboard};
 use crate::llm::ChatModel;
 use crate::store::{LeadStore, PropertyStore, Sender, SessionStore, SettingsStore, StoreError};
 use crate::token;
-use crate::{properties_page, settings_page};
+use crate::{connection_page, properties_page, settings_page};
 
 /// The `__Host-` start makes browsers insist on HTTPS and this exact website.
 const CHAT_COOKIE: &str = "__Host-chat";
@@ -45,10 +46,13 @@ frame-ancestors 'none'";
 pub trait WebModel: ChatModel + Clone + 'static {}
 impl<T: ChatModel + Clone + 'static> WebModel for T {}
 pub trait WebStore:
-    LeadStore + SettingsStore + PropertyStore + SessionStore + Clone + 'static
+    LeadStore + SettingsStore + PropertyStore + SessionStore + ConnectionStore + Clone + 'static
 {
 }
-impl<T: LeadStore + SettingsStore + PropertyStore + SessionStore + Clone + 'static> WebStore for T {}
+impl<T> WebStore for T where
+    T: LeadStore + SettingsStore + PropertyStore + SessionStore + ConnectionStore + Clone + 'static
+{
+}
 
 /// Everything the pages need. Shared by all requests, unlike in PHP.
 pub struct App<M, S> {
@@ -124,6 +128,18 @@ where
                 post(properties_page::update_feature::<M, S>),
             )
             .route(
+                "/dashboard/connection",
+                get(connection_page::show::<M, S>).post(connection_page::save::<M, S>),
+            )
+            .route(
+                "/dashboard/connection/sync",
+                post(connection_page::sync_now::<M, S>),
+            )
+            .route(
+                "/dashboard/connection/retry",
+                post(connection_page::try_again::<M, S>),
+            )
+            .route(
                 "/dashboard/settings",
                 get(settings_page::show::<M, S>)
                     .post(settings_page::save::<M, S>)
@@ -189,7 +205,7 @@ async fn brand_css<M: WebModel, S: WebStore>(State(app): State<Arc<App<M, S>>>) 
 
 /// CSRF protection for every form and button. Browsers say in this header where a
 /// request came from, and a page can't fake it. Dashboard forms also have a token.
-async fn refuse_other_websites(request: Request, next: Next) -> Response {
+pub async fn refuse_other_websites(request: Request, next: Next) -> Response {
     let from = request.headers().get("sec-fetch-site");
     let from_us = from.is_none_or(|from| from == "same-origin" || from == "none");
     if request.method() == Method::POST && !from_us {
@@ -203,7 +219,7 @@ async fn refuse_other_websites(request: Request, next: Next) -> Response {
 }
 
 /// Runs around every request, like middleware in Laravel.
-async fn add_security_headers(request: Request, next: Next) -> Response {
+pub async fn add_security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     for (name, value) in [
         (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
@@ -392,6 +408,9 @@ mod tests {
     use super::*;
     use crate::chat::MAX_MESSAGE_CHARS;
     use crate::chat::testing::{FakeAi, fixed_time};
+    use crate::connector::Connector;
+    use crate::crm::Crm;
+    use crate::fake_crm::testing::{KEY, Running, connection};
     use crate::sqlite::SqliteStore;
     use crate::sqlite::testing::{open_in, temp_dir};
     use crate::store::{self, Contact, Requirements};
@@ -429,7 +448,11 @@ mod tests {
         let dir = temp_dir();
         let store = open_in(&dir).await;
         let ai = FakeAi::new();
-        let chat = ChatService::new(ai.clone(), store.clone(), fixed_time);
+        let chat = ChatService::new(
+            ai.clone(),
+            Connector::new(store.clone(), Crm::new(Some(KEY)).unwrap(), fixed_time),
+            fixed_time,
+        );
         Site {
             router: router(chat, Dashboard::new(password)),
             store,
@@ -748,7 +771,7 @@ mod tests {
             kind: None,
             area: Some(bad.to_string()),
             bhk: Some(2),
-            max_price_lakh: Some(90),
+            budget: Some(8_845_000),
         };
         site.store.save_requirements(2, &wants).await.unwrap();
         let contact = Contact {
@@ -785,7 +808,7 @@ mod tests {
         }
         let page = site.get("/dashboard/leads/2", &cookie).await.body;
         assert!(page.contains("alert(1)")); // still readable, only made harmless
-        assert!(page.contains("₹90 lakh"));
+        assert!(page.contains("₹88.45 lakh"));
         assert!(page.contains("+919800000000"));
         assert!(page.contains("Demo Green Heights"));
     }
@@ -804,6 +827,7 @@ mod tests {
             "/properties/1",
             "/properties/features",
             "/settings",
+            "/connection",
         ] {
             let page = site.get(&format!("/dashboard{path}"), "").await;
             assert_eq!(page.status, StatusCode::UNAUTHORIZED, "{path}");
@@ -884,6 +908,23 @@ mod tests {
         let history = site.get("/messages", &cookie).await.body;
         let history: Value = serde_json::from_str(&history).unwrap();
         assert_eq!(history["messages"][1]["cards"], cards);
+    }
+
+    #[tokio::test]
+    async fn closest_options_are_cards_that_say_how_they_differ() {
+        let site = site().await;
+        let cookie = site.new_visitor().await;
+
+        let answer = site.say(&cookie, "no match").await.body;
+
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let cards = answer["reply"]["cards"].as_array().unwrap();
+        assert_eq!(cards[0]["name"], "Demo Lake View");
+        assert_eq!(cards[0]["differences"], json!(["In another area: Wakad"]));
+        let price = "₹5 lakh above your budget";
+        assert_eq!(cards[1]["differences"][1], price);
+        // The area that the AI typed is on no card.
+        assert!(!answer["reply"]["cards"].to_string().contains("<b>"));
     }
 
     #[tokio::test]
@@ -1276,5 +1317,136 @@ mod tests {
         let project = site.store.find_project("Demo Orchard Villa").await;
         let features = project.unwrap().unwrap().features;
         assert!(features.iter().any(|f| f.field.id == garden.id));
+    }
+
+    // The connection to a CRM
+
+    /// The Connection form, filled in for the fake CRM.
+    async fn connection_form(site: &Site, csrf: &str, url: &str, action: &str) -> String {
+        let fields = site.store.custom_fields().await.unwrap();
+        let mapping = connection(url, &fields).mapping;
+        let mut inputs = vec![
+            ("csrf".to_string(), csrf.to_string()),
+            ("mode".to_string(), "connected".to_string()),
+            ("url".to_string(), url.to_string()),
+            ("price_unit".to_string(), "rupees".to_string()),
+            ("action".to_string(), action.to_string()),
+        ];
+        inputs.extend(mapping.names);
+        let features = mapping.features.into_iter();
+        inputs.extend(features.map(|(id, name)| (format!("feature_{id}"), name)));
+        let inputs: Vec<_> = inputs
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        encode(&inputs)
+    }
+
+    #[tokio::test]
+    async fn the_connection_page_tests_connects_and_makes_properties_read_only() {
+        let site = site().await;
+        let crm = Running::start(&site._dir, 0).await;
+        let cookie = site.log_in(PASSWORD).await.cookie();
+        let csrf = site.csrf(&cookie).await;
+        let page = "/dashboard/connection";
+        let own = site.store.all_projects().await.unwrap();
+
+        let form = connection_form(&site, &csrf, &crm.url, "test").await;
+        let answer = site.submit(page, &cookie, form).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert!(
+            answer
+                .body
+                .contains("The connection works. 6 properties read")
+        );
+        assert!(!site.store.connection().await.unwrap().connected);
+
+        let form = connection_form(&site, &csrf, &crm.url, "save").await;
+        let answer = site.submit(page, &cookie, form).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER);
+        let shown = site.get(page, &cookie).await.body;
+        assert!(shown.contains("Connected to your CRM") && shown.contains("Today, 14:30"));
+        assert!(!shown.contains(KEY));
+
+        let list = site.get("/dashboard/properties", &cookie).await.body;
+        assert!(list.contains("Fake Lotus Heights") && list.contains("₹88.45 lakh"));
+        assert!(!list.contains("Demo Green Heights") && !list.contains("Add property"));
+        let id = site.store.all_projects().await.unwrap()[0].id;
+        let path = format!("/dashboard/properties/{id}");
+        let edit = site.get(&path, &cookie).await.body;
+        assert!(edit.contains("<fieldset disabled>") && !edit.contains("Save property"));
+        for path in [
+            path.as_str(),
+            "/dashboard/properties",
+            "/dashboard/properties/1",
+        ] {
+            let form = encode(&[
+                ("csrf", csrf.as_str()),
+                ("name", "Changed"),
+                ("status", "Available"),
+                ("kind", "Plot"),
+                ("area", "Baner"),
+                ("price_lakh", "1"),
+            ]);
+            let answer = site.submit(path, &cookie, form).await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN);
+        }
+
+        // Back to Built-in: our own properties are as they were.
+        let form = encode(&[
+            ("csrf", csrf.as_str()),
+            ("mode", "built-in"),
+            ("url", &crm.url),
+        ]);
+        let answer = site.submit(page, &cookie, form).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER);
+        assert_eq!(site.store.all_projects().await, Ok(own));
+    }
+
+    #[tokio::test]
+    async fn the_connection_page_shows_mistakes_and_what_waits() {
+        let site = site().await;
+        let crm = Running::start(&site._dir, 0).await;
+        let cookie = site.log_in(PASSWORD).await.cookie();
+        let csrf = site.csrf(&cookie).await;
+        let page = "/dashboard/connection";
+
+        let form = connection_form(&site, &csrf, "http://crm.example.com", "test").await;
+        let form = form.replace("title", "");
+        let answer = site.submit(page, &cookie, form).await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(answer.body.contains("must start with https://"));
+        assert!(answer.body.contains("Properties: Name is needed"));
+        assert!(!site.store.connection().await.unwrap().connected);
+
+        let form = connection_form(&site, &csrf, &crm.url, "save").await;
+        site.submit(page, &cookie, form).await;
+        crm.set(crate::fake_crm::testing::DOWN);
+        let visitor = site.new_visitor().await;
+        site.say(&visitor, "contact").await;
+        let answer = site
+            .submit(&format!("{page}/sync"), &cookie, encode(&[("csrf", &csrf)]))
+            .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER);
+
+        let shown = site.get(page, &cookie).await.body;
+        for part in [
+            "The last sync did not work",
+            "Lead details",
+            "Waiting",
+            "Today, 14:30",
+        ] {
+            assert!(shown.contains(part), "{part} is missing");
+        }
+        assert!(!shown.contains("Asha") && !shown.contains("98000"));
+        let overview = site.get("/dashboard", &cookie).await.body;
+        assert!(overview.contains("1 waiting, 0 failed"));
+
+        for path in ["", "/sync", "/retry"] {
+            let form = encode(&[("csrf", "wrong"), ("mode", "built-in")]);
+            let answer = site.submit(&format!("{page}{path}"), &cookie, form).await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN);
+        }
+        assert!(site.store.connection().await.unwrap().connected);
     }
 }

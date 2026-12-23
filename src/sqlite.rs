@@ -5,7 +5,9 @@ use std::str::FromStr;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, Sqlite, SqliteConnection, SqlitePool, Transaction};
+
+mod crm;
 
 use crate::projects::{
     Availability, CustomField, FAKE_FIELDS, Feature, FieldKind, FieldValue, Kind, Project, Search,
@@ -13,9 +15,9 @@ use crate::projects::{
 };
 use crate::settings::Settings;
 use crate::store::{
-    Alert, Answer, ChatMessage, Contact, FAKE_LEAD_ID, Lead, LeadStore, NewAlert, NewMessage,
-    PendingVisit, PropertyStore, Requirements, Sender, SessionStore, SettingsStore, StoreError,
-    Visit,
+    Alert, Answer, Booking, ChatMessage, Contact, FAKE_LEAD_ID, Lead, LeadStore, NewAlert,
+    NewMessage, PendingVisit, PropertyStore, Requirements, Sender, SessionStore, SettingsStore,
+    StoreError, Visit, VisitState,
 };
 
 impl From<sqlx::Error> for StoreError {
@@ -39,7 +41,7 @@ struct LeadRow {
     area: Option<String>,
     property_type: Option<String>,
     bhk: Option<u8>,
-    max_price_lakh: Option<u32>,
+    budget_rupees: Option<i64>,
     created_at: Option<NaiveDateTime>,
     last_message_at: Option<NaiveDateTime>,
 }
@@ -57,6 +59,7 @@ struct AlertRow {
 #[derive(FromRow)]
 struct PendingRow {
     lead_id: u32,
+    project_id: u32,
     name: String,
     status: String,
     visit_date: NaiveDate,
@@ -64,6 +67,17 @@ struct PendingRow {
     proposed_at: NaiveDateTime,
     shown: bool,
     answered: bool,
+}
+
+#[derive(FromRow)]
+struct VisitRow {
+    lead_id: u32,
+    project_id: u32,
+    name: String,
+    status: String,
+    state: String,
+    visit_date: NaiveDate,
+    visit_time: NaiveTime,
 }
 
 #[derive(FromRow)]
@@ -107,7 +121,7 @@ struct ProjectRow {
     area: String,
     kind: String,
     bhk: Option<u8>,
-    price_lakh: u32,
+    price_rupees: i64,
     size_sqft: Option<u32>,
     possession_date: Option<NaiveDate>,
 }
@@ -140,6 +154,13 @@ fn to_field(
     })
 }
 
+fn to_state(key: &str) -> Result<VisitState, StoreError> {
+    let mut states = VisitState::ALL.into_iter();
+    states
+        .find(|state| state.key() == key)
+        .ok_or_else(|| StoreError("a visit has an unknown state".to_string()))
+}
+
 fn to_status(name: &str) -> Result<Availability, StoreError> {
     Availability::from_name(name)
         .ok_or_else(|| StoreError("a property has an unknown status".to_string()))
@@ -152,6 +173,66 @@ fn unless_duplicate<T>(result: Result<T, sqlx::Error>) -> Result<Option<T>, Stor
         Err(sqlx::Error::Database(error)) if error.is_unique_violation() => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Adds a property, or replaces the one with this id. Our own properties have an empty
+/// `source`; copies from a CRM have its address and the CRM's id.
+/// Returns false if another one of our own has the same name.
+async fn write_project(
+    tx: &mut SqliteConnection,
+    id: Option<u32>,
+    source: &str,
+    crm_id: Option<&str>,
+    project: &Project,
+) -> Result<bool, StoreError> {
+    let saved: Result<u32, _> = sqlx::query_scalar(
+        "INSERT INTO projects (id, source, crm_id, name, status, area, kind, bhk,
+             price_rupees, size_sqft, possession_date)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET name = excluded.name,
+             status = excluded.status, area = excluded.area,
+             kind = excluded.kind, bhk = excluded.bhk, price_rupees = excluded.price_rupees,
+             size_sqft = excluded.size_sqft, possession_date = excluded.possession_date
+         -- A copy can never replace one of our own, or the other way round.
+         WHERE projects.source = excluded.source
+         RETURNING id",
+    )
+    .bind(id)
+    .bind(source)
+    .bind(crm_id)
+    .bind(&project.name)
+    .bind(project.status.name())
+    .bind(&project.area)
+    .bind(project.kind.name())
+    .bind(project.bhk)
+    .bind(i64::try_from(project.price_rupees).unwrap_or(i64::MAX))
+    .bind(project.size_sqft)
+    .bind(project.possession_date)
+    .fetch_one(&mut *tx)
+    .await;
+    let Some(id) = unless_duplicate(saved)? else {
+        return Ok(false);
+    };
+
+    // Values of switched off fields stay, so they are back when it is switched on.
+    sqlx::query(
+        "DELETE FROM project_fields WHERE project_id = ?
+         AND field_id IN (SELECT id FROM custom_fields WHERE active)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    for feature in &project.features {
+        let value = serde_json::to_string(&feature.value)
+            .map_err(|_| StoreError("a custom field can't be saved".to_string()))?;
+        sqlx::query("INSERT INTO project_fields (project_id, field_id, value) VALUES (?, ?, ?)")
+            .bind(id)
+            .bind(feature.field.id)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(true)
 }
 
 /// Cheap to clone: every clone shares the same database connections.
@@ -173,6 +254,85 @@ impl SqliteStore {
         sqlx::migrate!().run(&pool).await?;
 
         Ok(Self { pool })
+    }
+
+    /// Starts a transaction that may write from the start. A plain one can fail with
+    /// "database is locked" if it reads first and writes later. If it is dropped before
+    /// commit(), everything done with it is undone.
+    async fn begin(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
+    /// Turns the pending visit into a saved one, with its alert. Returns the id of the
+    /// visit, or None if it was saved before.
+    async fn save_visit(
+        &self,
+        lead_id: u32,
+        visit: &Visit,
+        alert: &NewAlert,
+        state: VisitState,
+    ) -> Result<Option<u32>, StoreError> {
+        let mut tx = self.begin().await?;
+
+        // The status is checked again here, because the builder may have changed it a
+        // moment ago.
+        let pending = sqlx::query(
+            "DELETE FROM pending_visits
+             WHERE lead_id = ? AND visit_date = ? AND visit_time = ?
+             AND project_id = (SELECT id FROM projects WHERE id = ? AND status = 'Available'
+                 AND source = (SELECT source FROM crm_connection))",
+        )
+        .bind(lead_id)
+        .bind(visit.date)
+        .bind(visit.time)
+        .bind(visit.project_id)
+        .execute(&mut *tx)
+        .await?;
+        if pending.rows_affected() == 0 {
+            return Err(StoreError(
+                "that visit is not pending or its property is not available".to_string(),
+            ));
+        }
+
+        // Only a visit that was refused earlier may be tried again on the same day.
+        let visit_id: Option<u32> = sqlx::query_scalar(
+            "INSERT INTO site_visits (lead_id, project_id, visit_date, visit_time, state)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (lead_id, project_id, visit_date) DO UPDATE
+                 SET visit_time = excluded.visit_time, state = excluded.state
+                 WHERE site_visits.state = 'refused'
+             RETURNING id",
+        )
+        .bind(lead_id)
+        .bind(visit.project_id)
+        .bind(visit.date)
+        .bind(visit.time)
+        .bind(state.key())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(visit_id) = visit_id else {
+            return Ok(None);
+        };
+
+        let alert_id: i64 = sqlx::query_scalar(
+            "INSERT INTO alerts (lead_id, visit_id, reason, summary, created_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (visit_id) DO UPDATE SET reason = excluded.reason,
+                 summary = excluded.summary, created_at = excluded.created_at, done_at = NULL
+             RETURNING id",
+        )
+        .bind(lead_id)
+        .bind(visit_id)
+        .bind(&alert.reason)
+        .bind(&alert.summary)
+        .bind(alert.created_at)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        crm::queue_visit(&mut tx, lead_id, visit_id).await?;
+        crm::queue_alert(&mut tx, lead_id, alert_id).await?;
+        tx.commit().await?;
+        Ok(Some(visit_id))
     }
 
     /// Adds the fake lead and properties. Safe to run again: each group is added only
@@ -220,8 +380,8 @@ impl SqliteStore {
     /// Loads the property with this name (in any letter case), or all of them.
     async fn load_projects(&self, name: Option<&str>) -> Result<Vec<Project>, StoreError> {
         let rows: Vec<ProjectRow> = sqlx::query_as(
-            "SELECT id, name, status, area, kind, bhk, price_lakh, size_sqft, possession_date
-             FROM projects ORDER BY name",
+            "SELECT id, name, status, area, kind, bhk, price_rupees, size_sqft, possession_date
+             FROM projects WHERE source = (SELECT source FROM crm_connection) ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -247,7 +407,7 @@ impl SqliteStore {
                 area: row.area,
                 kind,
                 bhk: row.bhk,
-                price_lakh: row.price_lakh,
+                price_rupees: row.price_rupees.unsigned_abs(),
                 size_sqft: row.size_sqft,
                 possession_date: row.possession_date,
                 features: vec![],
@@ -273,7 +433,7 @@ impl SqliteStore {
     async fn load_leads(&self, lead_id: Option<u32>) -> Result<Vec<Lead>, StoreError> {
         let rows: Vec<LeadRow> = sqlx::query_as(
             "SELECT id, name, contact_name, phone, area, property_type, bhk,
-                 max_price_lakh, created_at,
+                 budget_rupees, created_at,
                  (SELECT MAX(sent_at) FROM messages WHERE lead_id = leads.id) AS last_message_at
              FROM leads WHERE ?1 IS NULL OR id = ?1 ORDER BY id",
         )
@@ -281,8 +441,8 @@ impl SqliteStore {
         .fetch_all(&self.pool)
         .await?;
 
-        let visits: Vec<(u32, String, String, NaiveDate, NaiveTime)> = sqlx::query_as(
-            "SELECT v.lead_id, p.name, p.status, v.visit_date, v.visit_time
+        let visits: Vec<VisitRow> = sqlx::query_as(
+            "SELECT v.lead_id, v.project_id, p.name, p.status, v.state, v.visit_date, v.visit_time
              FROM site_visits v JOIN projects p ON p.id = v.project_id
              WHERE ?1 IS NULL OR v.lead_id = ?1 ORDER BY v.visit_date, v.visit_time",
         )
@@ -309,7 +469,11 @@ impl SqliteStore {
         // shown: the AI replied after the proposal.
         // answered: the buyer wrote again after the first such reply.
         let pending: Vec<PendingRow> = sqlx::query_as(
-            "SELECT w.lead_id, p.name, p.status, w.visit_date, w.visit_time, w.proposed_at,
+            "SELECT w.lead_id, w.project_id, p.name,
+                 -- After a change of mode, the other mode's properties are gone.
+                 CASE WHEN p.source = (SELECT source FROM crm_connection)
+                     THEN p.status ELSE 'Hidden' END AS status,
+                 w.visit_date, w.visit_time, w.proposed_at,
                  EXISTS (SELECT 1 FROM messages ai WHERE ai.lead_id = w.lead_id
                      AND ai.sender = 'ai' AND ai.id > w.last_message_id) AS shown,
                  EXISTS (SELECT 1 FROM messages buyer WHERE buyer.lead_id = w.lead_id
@@ -336,7 +500,7 @@ impl SqliteStore {
                     kind: row.property_type.as_deref().and_then(Kind::from_name),
                     area: row.area,
                     bhk: row.bhk,
-                    max_price_lakh: row.max_price_lakh,
+                    budget: row.budget_rupees.map(i64::unsigned_abs),
                 },
                 answers: vec![],
                 visits: vec![],
@@ -355,13 +519,15 @@ impl SqliteStore {
                 leads[i].answers.push(Answer { question, answer });
             }
         }
-        for (lead_id, project_name, status, date, time) in visits {
-            if let Some(&i) = positions.get(&lead_id) {
+        for row in visits {
+            if let Some(&i) = positions.get(&row.lead_id) {
                 leads[i].visits.push(Visit {
-                    project_name,
-                    project_status: to_status(&status)?,
-                    date,
-                    time,
+                    project_id: row.project_id,
+                    project_name: row.name,
+                    project_status: to_status(&row.status)?,
+                    state: to_state(&row.state)?,
+                    date: row.visit_date,
+                    time: row.visit_time,
                 });
             }
         }
@@ -380,6 +546,8 @@ impl SqliteStore {
             if let Some(&i) = positions.get(&row.lead_id) {
                 leads[i].pending = Some(PendingVisit {
                     visit: Visit {
+                        project_id: row.project_id,
+                        state: VisitState::Requested,
                         project_name: row.name,
                         project_status: to_status(&row.status)?,
                         date: row.visit_date,
@@ -405,12 +573,15 @@ impl LeadStore for SqliteStore {
     }
 
     async fn save_contact(&self, lead_id: u32, contact: &Contact) -> Result<(), StoreError> {
+        let mut tx = self.begin().await?;
         sqlx::query("UPDATE leads SET contact_name = ?, phone = ? WHERE id = ?")
             .bind(&contact.name)
             .bind(&contact.phone)
             .bind(lead_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        crm::queue_lead(&mut tx, lead_id).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -426,13 +597,14 @@ impl LeadStore for SqliteStore {
                  (lead_id, project_id, visit_date, visit_time, proposed_at, last_message_id)
              SELECT ?1, id, ?2, ?3, ?4,
                  (SELECT COALESCE(MAX(id), 0) FROM messages WHERE lead_id = ?1)
-             FROM projects WHERE name = ?5 AND status = 'Available'",
+             FROM projects WHERE id = ?5 AND status = 'Available'
+             AND source = (SELECT source FROM crm_connection)",
         )
         .bind(lead_id)
         .bind(visit.date)
         .bind(visit.time)
         .bind(now)
-        .bind(&visit.project_name)
+        .bind(visit.project_id)
         .execute(&self.pool)
         .await?;
         if saved.rows_affected() == 0 {
@@ -442,6 +614,7 @@ impl LeadStore for SqliteStore {
     }
 
     async fn save_answer(&self, lead_id: u32, answer: &Answer) -> Result<(), StoreError> {
+        let mut tx = self.begin().await?;
         sqlx::query(
             "INSERT INTO lead_answers (lead_id, question, answer) VALUES (?, ?, ?)
              ON CONFLICT (lead_id, question) DO UPDATE SET answer = excluded.answer",
@@ -449,8 +622,10 @@ impl LeadStore for SqliteStore {
         .bind(lead_id)
         .bind(&answer.question)
         .bind(&answer.answer)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        crm::queue_lead(&mut tx, lead_id).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -459,14 +634,23 @@ impl LeadStore for SqliteStore {
         lead_id: u32,
         wants: &Requirements,
     ) -> Result<(), StoreError> {
-        sqlx::query("UPDATE leads SET property_type = ?, area = ?, bhk = ?, max_price_lakh = ? WHERE id = ?")
-            .bind(wants.kind.map(|kind| kind.name()))
-            .bind(&wants.area)
-            .bind(wants.bhk)
-            .bind(wants.max_price_lakh)
-            .bind(lead_id)
-            .execute(&self.pool)
-            .await?;
+        let mut tx = self.begin().await?;
+        sqlx::query(
+            "UPDATE leads SET property_type = ?, area = ?, bhk = ?, budget_rupees = ? WHERE id = ?",
+        )
+        .bind(wants.kind.map(|kind| kind.name()))
+        .bind(&wants.area)
+        .bind(wants.bhk)
+        .bind(
+            wants
+                .budget
+                .map(|rupees| i64::try_from(rupees).unwrap_or(i64::MAX)),
+        )
+        .bind(lead_id)
+        .execute(&mut *tx)
+        .await?;
+        crm::queue_lead(&mut tx, lead_id).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -479,12 +663,68 @@ impl LeadStore for SqliteStore {
         // One builder has few enough properties to load them all.
         let mut found = self.load_projects(None).await?;
         found.retain(|project| search.matches(project));
-        found.sort_by_key(|project| project.price_lakh);
+        found.sort_by_key(|project| project.price_rupees);
         Ok(found)
     }
 
     async fn find_project(&self, name: &str) -> Result<Option<Project>, StoreError> {
         Ok(self.load_projects(Some(name)).await?.pop())
+    }
+
+    async fn save_search_result(&self, lead_id: u32, found: bool) -> Result<u32, StoreError> {
+        // The id of the buyer message being answered, so a retry doesn't count twice.
+        let count = sqlx::query_scalar(
+            "UPDATE leads SET
+                 failed_searches = CASE
+                     WHEN ?2 THEN 0
+                     WHEN failed_search_message IS m.id THEN MAX(failed_searches, 1)
+                     ELSE failed_searches + 1 END,
+                 failed_search_message = CASE WHEN ?2 THEN NULL ELSE m.id END
+             FROM (SELECT MAX(id) AS id FROM messages
+                 WHERE lead_id = ?1 AND sender = 'buyer') AS m
+             WHERE leads.id = ?1 RETURNING failed_searches",
+        )
+        .bind(lead_id)
+        .bind(found)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    async fn list_start(
+        &self,
+        lead_id: u32,
+        more: bool,
+        page: u32,
+        total: u32,
+    ) -> Result<u32, StoreError> {
+        let mut tx = self.begin().await?;
+        // A list only counts as seen if a reply was saved for it.
+        let (last, seen): (u32, bool) = sqlx::query_as(
+            "SELECT list_start,
+                 EXISTS (SELECT 1 FROM messages WHERE reply_to = leads.list_message)
+             FROM leads WHERE id = ?",
+        )
+        .bind(lead_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let start = match (more, seen) {
+            (false, _) => 0,
+            (true, true) => last + page,
+            (true, false) => last,
+        };
+        let start = if start < total { start } else { 0 };
+        sqlx::query(
+            "UPDATE leads SET list_start = ?2, list_message =
+                 (SELECT MAX(id) FROM messages WHERE lead_id = ?1 AND sender = 'buyer')
+             WHERE id = ?1",
+        )
+        .bind(lead_id)
+        .bind(start)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(start)
     }
 
     async fn custom_fields(&self) -> Result<Vec<CustomField>, StoreError> {
@@ -505,75 +745,29 @@ impl LeadStore for SqliteStore {
         lead_id: u32,
         visit: &Visit,
         alert: &NewAlert,
-    ) -> Result<bool, StoreError> {
-        // If we return before commit(), sqlx undoes everything done with `tx`.
-        let mut tx = self.pool.begin().await?;
-
-        // The status is checked again here, because the builder may have changed it a
-        // moment ago.
-        let pending = sqlx::query(
-            "DELETE FROM pending_visits
-             WHERE lead_id = ? AND visit_date = ? AND visit_time = ?
-             AND project_id = (SELECT id FROM projects
-                 WHERE name = ? AND status = 'Available')",
-        )
-        .bind(lead_id)
-        .bind(visit.date)
-        .bind(visit.time)
-        .bind(&visit.project_name)
-        .execute(&mut *tx)
-        .await?;
-        if pending.rows_affected() == 0 {
-            return Err(StoreError(
-                "that visit is not pending or its property is not available".to_string(),
-            ));
-        }
-
-        let result = sqlx::query(
-            "INSERT INTO site_visits (lead_id, project_id, visit_date, visit_time)
-             SELECT ?, id, ?, ? FROM projects WHERE name = ?",
-        )
-        .bind(lead_id)
-        .bind(visit.date)
-        .bind(visit.time)
-        .bind(&visit.project_name)
-        .execute(&mut *tx)
-        .await;
-
-        let inserted = match result {
-            Err(sqlx::Error::Database(error)) if error.is_unique_violation() => return Ok(false),
-            other => other?,
-        };
-        if inserted.rows_affected() == 0 {
-            return Err(StoreError("that project does not exist".to_string()));
-        }
-
-        sqlx::query(
-            "INSERT INTO alerts (lead_id, visit_id, reason, summary, created_at)
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(lead_id)
-        .bind(inserted.last_insert_rowid())
-        .bind(&alert.reason)
-        .bind(&alert.summary)
-        .bind(alert.created_at)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        Ok(true)
+    ) -> Result<Booking, StoreError> {
+        let saved = self
+            .save_visit(lead_id, visit, alert, VisitState::Booked)
+            .await?;
+        Ok(match saved {
+            Some(_) => Booking::Booked,
+            None => Booking::AlreadyBooked,
+        })
     }
 
     async fn add_alert(&self, lead_id: u32, alert: &NewAlert) -> Result<(), StoreError> {
-        sqlx::query(
+        let mut tx = self.begin().await?;
+        let saved = sqlx::query(
             "INSERT INTO alerts (lead_id, reason, summary, created_at) VALUES (?, ?, ?, ?)",
         )
         .bind(lead_id)
         .bind(&alert.reason)
         .bind(&alert.summary)
         .bind(alert.created_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        crm::queue_alert(&mut tx, lead_id, saved.last_insert_rowid()).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -675,56 +869,15 @@ impl SettingsStore for SqliteStore {
 }
 
 impl PropertyStore for SqliteStore {
-    async fn save_project(&self, id: Option<u32>, project: &Project) -> Result<bool, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        // With an id this replaces the values of that row. Without one it adds a row.
-        let saved: Result<u32, _> = sqlx::query_scalar(
-            "INSERT INTO projects
-                 (id, name, status, area, kind, bhk, price_lakh, size_sqft, possession_date)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT (id) DO UPDATE SET name = excluded.name,
-                 status = excluded.status, area = excluded.area,
-                 kind = excluded.kind, bhk = excluded.bhk, price_lakh = excluded.price_lakh,
-                 size_sqft = excluded.size_sqft, possession_date = excluded.possession_date
-             RETURNING id",
-        )
-        .bind(id)
-        .bind(&project.name)
-        .bind(project.status.name())
-        .bind(&project.area)
-        .bind(project.kind.name())
-        .bind(project.bhk)
-        .bind(project.price_lakh)
-        .bind(project.size_sqft)
-        .bind(project.possession_date)
-        .fetch_one(&mut *tx)
-        .await;
-        let Some(id) = unless_duplicate(saved)? else {
-            return Ok(false);
-        };
+    async fn properties_are_read_only(&self) -> Result<bool, StoreError> {
+        Ok(self.connection().await?.connected)
+    }
 
-        // Values of switched off fields stay, so they are back when it is switched on.
-        sqlx::query(
-            "DELETE FROM project_fields WHERE project_id = ?
-             AND field_id IN (SELECT id FROM custom_fields WHERE active)",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-        for feature in &project.features {
-            let value = serde_json::to_string(&feature.value)
-                .map_err(|_| StoreError("a custom field can't be saved".to_string()))?;
-            sqlx::query(
-                "INSERT INTO project_fields (project_id, field_id, value) VALUES (?, ?, ?)",
-            )
-            .bind(id)
-            .bind(feature.field.id)
-            .bind(value)
-            .execute(&mut *tx)
-            .await?;
-        }
+    async fn save_project(&self, id: Option<u32>, project: &Project) -> Result<bool, StoreError> {
+        let mut tx = self.begin().await?;
+        let saved = write_project(&mut tx, id, "", None, project).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(saved)
     }
 
     async fn save_field(&self, id: Option<u32>, field: &CustomField) -> Result<bool, StoreError> {
@@ -821,10 +974,13 @@ pub mod testing {
 mod tests {
     use super::testing::{open_in, temp_dir};
     use super::*;
+    use crate::projects::LAKH;
 
     fn visit(time: &str) -> Visit {
         Visit {
             project_name: "Demo Green Heights".to_string(),
+            project_id: 1,
+            state: VisitState::Requested,
             project_status: Availability::Available,
             date: "2026-12-23".parse().unwrap(),
             time: time.parse().unwrap(),
@@ -840,20 +996,20 @@ mod tests {
     }
 
     /// Proposes the visit and books it at once. The rules in between are in tools.rs.
-    async fn book(store: &SqliteStore) -> Result<bool, StoreError> {
+    async fn book(store: &SqliteStore) -> Result<Booking, StoreError> {
         let visit = visit("16:30:00");
         store.propose_visit(1, &visit, alert().created_at).await?;
         store.book_visit(1, &visit, &alert()).await
     }
 
-    async fn search(area: &str, bhk: u8, max_price_lakh: u32) -> Vec<String> {
+    async fn search(area: &str, bhk: u8, max_price_lakh: u64) -> Vec<String> {
         let dir = temp_dir();
         let store = open_in(&dir).await;
         let search = Search {
             kind: None,
             area: area.to_string(),
             bhk: Some(bhk),
-            max_price_lakh,
+            max_price: max_price_lakh * LAKH,
             features: vec![],
         };
         let found = store.search_projects(&search).await;
@@ -885,19 +1041,19 @@ mod tests {
         let dir = temp_dir();
         let store = open_in(&dir).await; // seeds once
         store
-            .run_sql("UPDATE projects SET price_lakh = 80 WHERE name = 'Demo Green Heights'")
+            .run_sql("UPDATE projects SET price_rupees = 8000000 WHERE name = 'Demo Green Heights'")
             .await;
 
         store.seed().await.unwrap();
 
         assert_eq!(store.count("SELECT COUNT(*) FROM projects").await, 10);
         assert_eq!(store.count("SELECT COUNT(*) FROM leads").await, 1);
-        assert_eq!(search_price(&store).await, 80);
+        assert_eq!(search_price(&store).await, 80 * LAKH);
     }
 
-    async fn search_price(store: &SqliteStore) -> u32 {
+    async fn search_price(store: &SqliteStore) -> u64 {
         let project = store.find_project("demo green heights").await.unwrap();
-        project.unwrap().price_lakh
+        project.unwrap().price_rupees
     }
 
     #[tokio::test]
@@ -975,7 +1131,7 @@ mod tests {
                 kind: None,
                 area: "Baner".to_string(),
                 bhk: Some(2),
-                max_price_lakh: 90,
+                max_price: 90 * LAKH,
                 features: vec![],
             };
             assert_eq!(store.search_projects(&search).await, Ok(vec![]));
@@ -999,14 +1155,14 @@ mod tests {
         let mut off = villa().await;
         assert_eq!(off.features.len(), before.features.len() - 1);
         // Saving the property meanwhile must not lose the value.
-        off.price_lakh = 280;
+        off.price_rupees = 280 * LAKH;
         store.save_project(Some(off.id), &off).await.unwrap();
 
         garden.active = true;
         store.save_field(Some(garden.id), &garden).await.unwrap();
         let after = villa().await;
         assert_eq!(after.features, before.features);
-        assert_eq!(after.price_lakh, 280);
+        assert_eq!(after.price_rupees, 280 * LAKH);
     }
 
     #[tokio::test]
@@ -1033,7 +1189,10 @@ mod tests {
         let first = book(&store).await;
         let second = book(&store).await;
 
-        assert_eq!((first, second), (Ok(true), Ok(false)));
+        assert_eq!(
+            (first, second),
+            (Ok(Booking::Booked), Ok(Booking::AlreadyBooked))
+        );
         assert_eq!(store.count("SELECT COUNT(*) FROM site_visits").await, 1);
         assert_eq!(store.count("SELECT COUNT(*) FROM alerts").await, 1);
     }
@@ -1052,7 +1211,10 @@ mod tests {
 
         assert!(store.book_visit(1, &four, &alert()).await.is_err());
         assert_eq!(store.count("SELECT COUNT(*) FROM site_visits").await, 0);
-        assert_eq!(store.book_visit(1, &five, &alert()).await, Ok(true));
+        assert_eq!(
+            store.book_visit(1, &five, &alert()).await,
+            Ok(Booking::Booked)
+        );
         assert_eq!(store.lead(1).await.unwrap().unwrap().pending, None);
     }
 
@@ -1089,7 +1251,7 @@ mod tests {
             kind: Some(Kind::Flat),
             area: Some("Baner".to_string()),
             bhk: Some(2),
-            max_price_lakh: None,
+            budget: None,
         };
         let store = open_in(&dir).await;
         store.save_requirements(1, &wants).await.unwrap();
@@ -1100,7 +1262,11 @@ mod tests {
 
         assert_eq!(lead.name, "Test Buyer");
         assert_eq!(lead.requirements, wants);
-        assert_eq!(lead.visits, [visit("16:30:00")]);
+        let expected = Visit {
+            state: VisitState::Booked,
+            ..visit("16:30:00")
+        };
+        assert_eq!(lead.visits, [expected]);
         assert_eq!(lead.alerts.len(), 1);
         assert_eq!(lead.alerts[0].summary, alert().summary);
         assert_eq!(lead.alerts[0].done_at, None);

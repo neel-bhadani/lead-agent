@@ -1,0 +1,17 @@
+/* Looks different from the dashboard on purpose, so nobody mixes them up. */
+* { box-sizing: border-box; }
+body { margin: 0; background: #fff; color: #1d1d1d; font: 16px/1.5 system-ui, sans-serif; }
+header { padding: 14px 24px; border-bottom: 4px solid #8a5a00; background: #fff3d6; }
+main { padding: 8px 24px 48px; }
+h1, header p { margin: 0; }
+h1 { font-size: 1.4rem; }
+h2 { margin: 24px 0 8px; font-size: 1.1rem; }
+.scroll { overflow-x: auto; }
+table { min-width: 100%; border-collapse: collapse; }
+th, td { padding: 8px 12px; border: 1px solid #cfcfcf; text-align: left; vertical-align: top; }
+th { background: #f3f3f3; font: 600 .88rem/1.5 ui-monospace, monospace; }
+form { display: flex; gap: 6px; }
+button { min-height: 36px; padding: 4px 12px; border: 1px solid #8a5a00; border-radius: 4px; background: #fff; color: #6b4600; font: inherit; cursor: pointer; }
+button:hover { background: #fff3d6; }
+:focus-visible { outline: 3px solid #8a5a00; outline-offset: 2px; }
+.hint { margin: 6px 0; color: #595959; }

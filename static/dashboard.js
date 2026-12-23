@@ -24,3 +24,8 @@ document.addEventListener("click", (event) => {
   list.append(row);
   row.querySelector("input, textarea").focus();
 });
+
+// Fills the Connection form with the address and names of the fake CRM.
+document.querySelector("[data-fill-fake]")?.addEventListener("click", () => {
+  for (const input of document.querySelectorAll("[data-fake]")) input.value = input.dataset.fake;
+});

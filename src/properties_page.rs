@@ -11,8 +11,9 @@ use axum_extra::extract::cookie::CookieJar;
 use crate::cards::{price_text, size_text};
 use crate::dashboard::{Layout, MissingPage, Saved, check_form, page, problem, start};
 use crate::form::{self, Errors, FormData};
+use crate::money::parse_lakh;
 use crate::projects::{
-    Availability, CustomField, Feature, FieldKind, FieldValue, Kind, Project, same,
+    Availability, CustomField, Feature, FieldKind, FieldValue, Kind, LAKH, Project, same,
 };
 use crate::store::StoreError;
 use crate::tools::{one_line, split_list};
@@ -25,6 +26,8 @@ const NAME_USED: &str = "This name is already used. Please choose another one.";
 #[template(path = "properties.html")]
 struct PropertiesPage {
     layout: Layout,
+    /// True if the properties are copies from the CRM.
+    read_only: bool,
     rows: Vec<PropertyRow>,
     saved: bool,
 }
@@ -52,7 +55,7 @@ impl From<Project> for PropertyRow {
             area: p.area,
             bhk: or_dash(p.bhk.map(|n| n.to_string())),
             size: or_dash(p.size_sqft.map(size_text)),
-            price: price_text(p.price_lakh),
+            price: price_text(p.price_rupees),
             possession: or_dash(
                 p.possession_date
                     .map(|date| date.format("%-d %b %Y").to_string()),
@@ -65,6 +68,7 @@ impl From<Project> for PropertyRow {
 #[template(path = "property.html")]
 struct PropertyPage {
     layout: Layout,
+    read_only: bool,
     /// None for a new property.
     id: Option<u32>,
     form: PropertyForm,
@@ -123,7 +127,7 @@ impl PropertyForm {
             status: project.status.name().to_string(),
             kind: project.kind.name().to_string(),
             area: project.area,
-            price_lakh: project.price_lakh.to_string(),
+            price_lakh: (project.price_rupees as f64 / LAKH as f64).to_string(),
             size_sqft: text(project.size_sqft),
             bhk: text(project.bhk.map(u32::from)),
             possession_date: project
@@ -168,8 +172,8 @@ impl PropertyForm {
         let status = errors.need(Availability::from_name(&self.status), "Choose a status.");
         let kind = errors.need(Kind::from_name(&self.kind), "Choose a type.");
         let price = errors.need(
-            whole_number(&self.price_lakh, 10_000),
-            "Price must be a whole number of lakh rupees, from 1 to 10,000.",
+            parse_lakh(&self.price_lakh),
+            "Price must be in lakh rupees, from 1 to 10,000, such as 85 or 88.45.",
         );
 
         let mut optional = |text: &str, max, message: &str| match text {
@@ -205,14 +209,14 @@ impl PropertyForm {
         }
 
         match (status, kind, price) {
-            (Some(status), Some(kind), Some(price_lakh)) if errors.0.is_empty() => Ok(Project {
+            (Some(status), Some(kind), Some(price_rupees)) if errors.0.is_empty() => Ok(Project {
                 id: 0, // the page's address has the real one
                 name: self.name.clone(),
                 status,
                 area: self.area.clone(),
                 kind,
                 bhk: bhk.map(|n| n as u8), // safe: checked to be 10 or less
-                price_lakh,
+                price_rupees,
                 size_sqft,
                 possession_date,
                 features,
@@ -259,11 +263,16 @@ pub async fn list<M: WebModel, S: WebStore>(
         Ok(start) => start.layout,
         Err(response) => return *response,
     };
+    let read_only = match app.chat.store.properties_are_read_only().await {
+        Ok(read_only) => read_only,
+        Err(error) => return problem(&error),
+    };
     match app.chat.store.all_projects().await {
         Ok(projects) => page(
             StatusCode::OK,
             PropertiesPage {
                 layout,
+                read_only,
                 rows: projects.into_iter().map(PropertyRow::from).collect(),
                 saved: query.saved,
             },
@@ -300,11 +309,16 @@ async fn show<M: WebModel, S: WebStore>(
         Ok(found) => found,
         Err(error) => return problem(&error),
     };
-    if id.is_some() && project.is_none() {
+    let read_only = match app.chat.store.properties_are_read_only().await {
+        Ok(read_only) => read_only,
+        Err(error) => return problem(&error),
+    };
+    if (id.is_some() || read_only) && project.is_none() {
         return page(StatusCode::NOT_FOUND, MissingPage { layout });
     }
     let template = PropertyPage {
         layout,
+        read_only,
         id,
         form: PropertyForm::of(project, fields),
         kinds: Kind::ALL,
@@ -354,6 +368,14 @@ async fn save<M: WebModel, S: WebStore>(
         Ok(start) => start.layout,
         Err(response) => return *response,
     };
+    match app.chat.store.properties_are_read_only().await {
+        Ok(false) => {}
+        Ok(true) => {
+            let message = "Properties come from your CRM. Please change them there.";
+            return (StatusCode::FORBIDDEN, message).into_response();
+        }
+        Err(error) => return problem(&error),
+    }
     let projects = match app.chat.store.all_projects().await {
         Ok(projects) => projects,
         Err(error) => return problem(&error),
@@ -386,6 +408,7 @@ async fn save<M: WebModel, S: WebStore>(
     };
     let template = PropertyPage {
         layout,
+        read_only: false,
         id,
         form,
         kinds: Kind::ALL,

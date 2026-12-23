@@ -43,6 +43,12 @@ function propertyCard(card) {
     for (const feature of card.features) list.append(element("li", "", feature));
     box.append(list);
   }
+  if (card.differences?.length) {
+    box.append(element("p", "differs", "Not an exact match"));
+    const list = element("ul", "differences");
+    for (const difference of card.differences) list.append(element("li", "", difference));
+    box.append(list);
+  }
   return box;
 }
 

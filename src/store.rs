@@ -4,9 +4,9 @@
 use std::fmt;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
-use crate::cards::Card;
+use crate::cards::{Card, price_text};
 use crate::projects::{Availability, CustomField, Kind, Project, Search};
 use crate::settings::Settings;
 
@@ -74,7 +74,13 @@ pub struct Requirements {
     pub kind: Option<Kind>,
     pub area: Option<String>,
     pub bhk: Option<u8>,
-    pub max_price_lakh: Option<u32>,
+    /// The most the buyer wants to pay, in exact rupees. The AI sees it as "₹88.45 lakh".
+    #[serde(serialize_with = "as_price")]
+    pub budget: Option<u64>,
+}
+
+fn as_price<S: Serializer>(rupees: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
+    rupees.map(price_text).serialize(serializer)
 }
 
 /// What the buyer said to one of the builder's own questions. The question is kept as
@@ -88,10 +94,49 @@ pub struct Answer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Visit {
     pub project_name: String,
+    pub project_id: u32,
+    pub state: VisitState,
     /// The status of the property now, not when the visit was made.
     pub project_status: Availability,
     pub date: NaiveDate,
     pub time: NaiveTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VisitState {
+    Booked,
+    /// Saved, but the builder's own system has not accepted it yet.
+    Requested,
+    /// The builder's own system said no.
+    Refused,
+}
+
+impl VisitState {
+    pub const ALL: [Self; 3] = [Self::Booked, Self::Requested, Self::Refused];
+
+    /// Used in the database.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Booked => "booked",
+            Self::Requested => "requested",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// What happened when a pending visit was booked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Booking {
+    /// Really saved, with its alert.
+    Booked,
+    /// Saved here with an alert, but the team still has to confirm it.
+    Requested,
+    /// Not accepted. The team was alerted.
+    Refused,
+    /// The same visit was saved before.
+    AlreadyBooked,
+    /// The property has just become Sold or Hidden. Nothing was saved.
+    NotAvailable,
 }
 
 /// A new message for the salesperson.
@@ -170,6 +215,23 @@ pub trait LeadStore: Send + Sync {
         name: &str,
     ) -> impl Future<Output = Result<Option<Project>, StoreError>> + Send;
 
+    /// Remembers if a search found something. Returns how many buyer messages in a row
+    /// had a search that found nothing. More searches for one message count once.
+    fn save_search_result(
+        &self,
+        lead_id: u32,
+        found: bool,
+    ) -> impl Future<Output = Result<u32, StoreError>> + Send;
+    /// Where the next page of the property list starts, from 0. `more` continues after
+    /// the page the buyer saw last, or starts again after the end.
+    fn list_start(
+        &self,
+        lead_id: u32,
+        more: bool,
+        page: u32,
+        total: u32,
+    ) -> impl Future<Output = Result<u32, StoreError>> + Send;
+
     /// The builder's own fields, in the order they were added, also those switched off.
     fn custom_fields(&self) -> impl Future<Output = Result<Vec<CustomField>, StoreError>> + Send;
 
@@ -187,16 +249,15 @@ pub trait LeadStore: Send + Sync {
         visit: &Visit,
         now: NaiveDateTime,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Turns the pending visit into a booked one and saves its alert: either all
-    /// of it is saved or nothing. Fails if exactly this visit is not pending, or if
+    /// Turns the pending visit into a saved one with an alert: either all of it is
+    /// saved or nothing. Only `Booking::Booked` means that it is booked. Fails if exactly this visit is not pending, or if
     /// its property is not available any more.
-    /// Returns false if the same visit is already booked.
     fn book_visit(
         &self,
         lead_id: u32,
         visit: &Visit,
         alert: &NewAlert,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    ) -> impl Future<Output = Result<Booking, StoreError>> + Send;
     fn add_alert(
         &self,
         lead_id: u32,
@@ -242,6 +303,8 @@ pub trait SettingsStore: Send + Sync {
 
 /// Adding and editing properties, for builders who use our dashboard.
 pub trait PropertyStore: Send + Sync {
+    /// True if the properties are copies that can only be changed in the CRM.
+    fn properties_are_read_only(&self) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// `id` is None for a new property. Returns false if the name is already used.
     /// Values of fields that are switched off are kept as they are.
     fn save_project(

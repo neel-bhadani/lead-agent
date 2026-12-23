@@ -1,0 +1,118 @@
+{% extends "layout.html" %}
+{% block title %}Connection{% endblock %}
+{% block content %}
+<h1>Connection</h1>
+{% if !errors.is_empty() %}
+<div class="errors" role="alert"><strong>Not saved. Please check:</strong>
+  <ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% if let Some(test) = test %}
+{% match test %}
+{% when Ok with (note) %}<div class="saved" role="status">The connection works. {{ note }} Nothing was saved. Sending leads and visits is only tried with a real one.</div>
+{% when Err with (error) %}<div class="errors" role="alert"><strong>The test did not work.</strong><p>{{ error }}</p></div>
+{% endmatch %}
+{% endif %}
+
+<div class="edit status-box">
+  <fieldset>
+    <legend>{% if connected %}Connected to your CRM{% else %}Built-in mode{% endif %}</legend>
+    <div class="fields">
+      {% if connected %}
+      <p class="wide">Last sync: <strong>{% if let Some(time) = last_sync %}{{ time }}{% else %}not yet{% endif %}</strong>{% if sync_ok %}{% if !sync_note.is_empty() %}<br>{{ sync_note }}{% endif %}{% endif %}</p>
+      {% if !sync_ok %}<p class="wide error" role="alert">The last sync did not work. {{ sync_note }} Buyers still see the properties from the last good sync.</p>{% endif %}
+      <form class="wide" method="post" action="/dashboard/connection/sync">
+        <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+        <button class="outline">Sync now</button>
+        <span class="hint">Properties are also copied every 5 minutes.</span>
+      </form>
+      {% else %}
+      <p class="wide">Leads, visits and properties are kept in this dashboard. Nothing is sent to a CRM.</p>
+      {% endif %}
+    </div>
+  </fieldset>
+</div>
+
+{% if !queue.is_empty() || other_queue > 0 %}
+<div class="head queue-head"><h2>Not in the CRM yet</h2>
+  {% if !queue.is_empty() %}
+  <form method="post" action="/dashboard/connection/retry">
+    <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+    <button class="outline">Try all again now</button>
+  </form>
+  {% endif %}
+</div>
+{% if other_queue > 0 %}<p class="hint">{{ other_queue }} more {% if other_queue == 1 %}change is{% else %}changes are{% endif %} for a CRM that is not in use now. They are only sent if you connect to it again.</p>{% endif %}
+{% if !queue.is_empty() %}
+<table>
+  <thead><tr><th>Change</th><th>Lead</th><th>State</th><th>Tries</th><th>Next try</th><th>Last problem</th></tr></thead>
+  <tbody>
+    {% for row in queue %}
+    <tr>
+      <td class="title">{{ row.what }}</td>
+      <td data-label="Lead" class="nowrap"><a href="/dashboard/leads/{{ row.lead_id }}">Lead {{ row.lead_id }}</a></td>
+      <td data-label="State"><span class="badge{% if row.failed %} attention{% endif %}">{% if row.failed %}Failed{% else %}Waiting{% endif %}</span></td>
+      <td data-label="Tries">{{ row.attempts }}</td>
+      <td data-label="Next try" class="nowrap">{{ row.next_try }}</td>
+      <td data-label="Last problem">{% if row.error.is_empty() %}–{% else %}{{ row.error }}{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endif %}
+
+<h2>Settings</h2>
+<form class="edit" method="post" action="/dashboard/connection">
+  <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+  <fieldset>
+    <legend>Mode</legend>
+    <div class="fields">
+      <div class="days" role="radiogroup" aria-label="Mode">
+        <label class="check"><input type="radio" name="mode" value="built-in"{% if !form.connected %} checked{% endif %}> Built-in</label>
+        <label class="check"><input type="radio" name="mode" value="connected"{% if form.connected %} checked{% endif %}> Connected</label>
+      </div>
+      <p class="wide hint">In Connected mode, properties come from your CRM, and new changes to leads, visits and alerts are sent to it. Your own properties are kept and come back in Built-in mode.</p>
+      <label class="wide">CRM address <span class="hint">Starts with https://</span>
+        <input name="url" type="url" maxlength="200" value="{{ form.url }}" data-fake="http://localhost:4000/api"></label>
+      <p class="wide">CRM key: {% if has_key %}<strong>found in .env</strong>{% else %}<strong>missing</strong>. Add CRM_API_KEY to .env and restart.{% endif %} <span class="hint">It is never shown or saved here.</span></p>
+    </div>
+  </fieldset>
+  {% for group in form.groups %}
+  <fieldset>
+    <legend>{{ group.title }}</legend>
+    <div class="fields">
+      {% if loop.first %}<p class="wide hint">Below, write what your CRM calls each detail. Leave optional ones empty if your CRM doesn't have them.</p>{% endif %}
+      {% if !group.hint.is_empty() %}<p class="wide hint">{{ group.hint }}</p>{% endif %}
+      {% for input in group.inputs %}
+      <label>{{ input.label }}{% if !input.needed %} <span class="hint">Optional</span>{% endif %}
+        <input name="{{ input.name }}" maxlength="60" autocapitalize="none" spellcheck="false" value="{{ input.value }}" data-fake="{{ input.fake }}"></label>
+      {% endfor %}
+      {% if group.title == "Properties" %}
+      <label>Prices in the CRM are in
+        <select name="price_unit" data-fake="rupees">
+          <option value="lakh"{% if !form.rupees %} selected{% endif %}>Lakh rupees</option>
+          <option value="rupees"{% if form.rupees %} selected{% endif %}>Rupees</option>
+        </select></label>
+      {% endif %}
+    </div>
+  </fieldset>
+  {% endfor %}
+  {% if !form.features.is_empty() %}
+  <fieldset>
+    <legend>Custom features</legend>
+    <div class="fields">
+      {% for input in form.features %}
+      <label>{{ input.label }} <span class="hint">Optional</span>
+        <input name="{{ input.name }}" maxlength="60" autocapitalize="none" spellcheck="false" value="{{ input.value }}" data-fake="{{ input.fake }}"></label>
+      {% endfor %}
+    </div>
+  </fieldset>
+  {% endif %}
+  <div class="actions">
+    <button name="action" value="save">Save</button>
+    <button class="outline" name="action" value="test">Test connection</button>
+    <button type="button" class="link" data-fill-fake>Fill in the fake CRM (for testing)</button>
+  </div>
+</form>
+{% endblock %}

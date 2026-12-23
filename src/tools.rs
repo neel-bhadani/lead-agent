@@ -4,19 +4,23 @@
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{Value, json};
 
-use crate::cards::Card;
+use crate::cards::{Card, price_text};
 use crate::llm::{Tool, ToolCall, ToolResult};
+use crate::money::parse_budget;
 use crate::projects::{
     Availability, CustomField, FeatureWish, FieldKind, Kind, Project, Search, Wish, same, similar,
 };
 use crate::settings::{Settings, is_forbidden};
 use crate::store::{
-    Answer, Contact, Lead, LeadStore, NewAlert, Requirements, SettingsStore, StoreError, Visit,
+    Answer, Booking, Contact, Lead, LeadStore, NewAlert, Requirements, SettingsStore, StoreError,
+    Visit, VisitState,
 };
 
 const MAX_BHK: u64 = 10;
-/// 100 crore. A bigger number usually means the AI sent rupees instead of lakh.
-const MAX_BUDGET_LAKH: u64 = 10_000;
+/// Properties shown at once by list_properties.
+const LIST_SIZE: usize = 5;
+/// After this many buyer messages without a match, offer a call.
+const SEARCHES_BEFORE_CALL: u32 = 2;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_ANSWER_CHARS: usize = 300;
 /// A shorter part of a name could mean almost any property.
@@ -75,6 +79,9 @@ const UNCLEAR_PHRASES: [&str; 4] = ["not sure", "let me", "hold on", "not now"];
 
 /// Sent by our code with every booking, never by the AI.
 pub const VISIT_BOOKED: &str = "visit_booked";
+/// Instead of visit_booked, while the builder's own system has not accepted the visit.
+pub const VISIT_REQUESTED: &str = "visit_requested";
+pub const VISIT_REFUSED: &str = "visit_refused";
 /// A fixed list, so "once per reason" still works when the AI words things differently.
 const ALERT_REASONS: [&str; 7] = [
     "wants_person",
@@ -122,6 +129,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         let result = match call.name.as_str() {
             "get_lead" => self.get_lead(now).await,
             "search_projects" => self.search(&call.args).await,
+            "list_properties" => self.list_properties(&call.args).await,
             "get_project" => self.get_project(&call.args).await,
             "save_requirements" => self.save_requirements(&call.args).await,
             "save_contact" => self.save_contact(&call.args).await,
@@ -162,7 +170,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         let kind = optional(&args["type"], parse_kind)?;
         let area = parse_area(&args["area"])?;
         let bhk = optional(&args["bhk"], parse_bhk)?;
-        let max_price_lakh = parse_budget(&args["max_price_lakh"])?;
+        let max_price = budget(&args["budget"])?;
         // Plots, shops and offices have no BHK, so a saved one doesn't count for them.
         let bhk = bhk.filter(|_| kind.is_none_or(|kind| kind.has_bhk()));
         if bhk.is_none() && kind.is_none_or(|kind| kind.has_bhk()) {
@@ -176,7 +184,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             kind,
             area,
             bhk,
-            max_price_lakh,
+            max_price,
             features: parse_wishes(&args["features"], &fields)?,
         };
 
@@ -185,7 +193,15 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .search_projects(&search)
             .await
             .map_err(database_error)?;
+        let failed = self
+            .store
+            .save_search_result(self.lead_id, !matches.is_empty())
+            .await
+            .map_err(database_error)?;
         let wanted: Vec<u32> = search.features.iter().map(|wish| wish.field_id).collect();
+        if matches.is_empty() {
+            return self.closest(&search, &fields, &wanted, failed).await;
+        }
         let note = match matches.len() {
             1 => "1 match".to_string(),
             count => format!("{count} matches"),
@@ -201,6 +217,96 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         })
     }
 
+    /// What to offer when a search found nothing.
+    async fn closest(
+        &self,
+        search: &Search,
+        fields: &[CustomField],
+        wanted: &[u32],
+        failed_searches: u32,
+    ) -> Result<Success, String> {
+        let all = self.store.all_projects().await.map_err(database_error)?;
+        let closest = search.closest(all, fields);
+        let options: Vec<Value> = closest
+            .iter()
+            .map(|option| {
+                let mut json = project_json(&option.project);
+                json["differences"] = json!(option.differences);
+                json
+            })
+            .collect();
+
+        let mut next_step = match closest.is_empty() {
+            true => "Nothing is available right now. Say so.",
+            false => {
+                "There is no exact match. The buyer sees closest_options as cards. Say \
+                 clearly that they are not an exact match and how they differ, using \
+                 differences. Don't ask again for the area, BHK or budget."
+            }
+        }
+        .to_string();
+        if closest.is_empty() || failed_searches >= SEARCHES_BEFORE_CALL {
+            next_step.push_str(
+                " Also offer a call from the sales team, unless the buyer already said no \
+                 to it or alerts_sent has wants_person.",
+            );
+        }
+        Ok(Success {
+            note: format!("no match, {} closest", closest.len()),
+            cards: closest.iter().map(|c| Card::closest(c, wanted)).collect(),
+            output: json!({
+                "matches": [], "closest_options": options, "next_step": next_step
+            }),
+        })
+    }
+
+    /// Everything that can be bought, some at a time, without any wishes.
+    async fn list_properties(&self, args: &Value) -> Result<Success, String> {
+        let more = args["more"].as_bool().unwrap_or(false);
+        let mut all = self.store.all_projects().await.map_err(database_error)?;
+        all.retain(|project| project.status == Availability::Available);
+        all.sort_by_key(|project| (project.price_rupees, project.id));
+
+        let types: Vec<&str> = Kind::ALL
+            .iter()
+            .filter(|kind| all.iter().any(|project| project.kind == **kind))
+            .map(|kind| kind.name())
+            .collect();
+        let mut areas: Vec<&str> = all.iter().map(|project| project.area.as_str()).collect();
+        areas.sort_by_key(|area| area.to_lowercase());
+        areas.dedup_by(|a, b| same(a, b));
+
+        let start = self
+            .store
+            .list_start(self.lead_id, more, LIST_SIZE as u32, all.len() as u32)
+            .await
+            .map_err(database_error)? as usize;
+        let shown: Vec<&Project> = all.iter().skip(start).take(LIST_SIZE).collect();
+        let left = all.len() - start - shown.len();
+        let next_step = if all.is_empty() {
+            "Nothing is available right now. Say so and offer a call from the sales team."
+        } else if more && start == 0 {
+            "The buyer has seen the whole list, so this is its start again. Say so."
+        } else if left > 0 {
+            "The buyer sees these as cards. Say how many there are in total and offer to \
+             show more."
+        } else {
+            "The buyer sees these as cards. There are no more after these."
+        };
+        Ok(Success {
+            note: format!("{} of {}", shown.len(), all.len()),
+            cards: shown.iter().map(|p| Card::property(p, &[])).collect(),
+            output: json!({
+                "properties": shown.iter().map(|p| project_json(p)).collect::<Vec<_>>(),
+                "total_available": all.len(),
+                "not_shown_yet": left,
+                "areas": areas,
+                "types": types,
+                "next_step": next_step
+            }),
+        })
+    }
+
     /// All saved details of one property, to answer the buyer's questions. For a sold
     /// one it returns only that it is sold, with similar ones that are available.
     async fn get_project(&self, args: &Value) -> Result<Success, String> {
@@ -212,19 +318,31 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             return Ok(Success::new("found", project_json(&project)));
         }
 
-        let budget = self.lead().await.map_err(database_error)?.requirements;
+        let wants = self.lead().await.map_err(database_error)?.requirements;
         let all = self.store.all_projects().await.map_err(database_error)?;
-        let similar = similar(&project, all, budget.max_price_lakh);
+        let similar = similar(&project, all, wants.budget);
+        let mut output = json!({
+            "name": project.name,
+            "type": project.kind.name(),
+            "area": project.area,
+            "bhk": project.bhk,
+            "property_status": project.status.name(),
+            "similar_available": similar.projects.iter().map(project_json).collect::<Vec<_>>(),
+        });
+        if similar.different_bhk {
+            output["note"] = json!(
+                "Nothing with the same BHK fits. If you offer these, say clearly that they \
+                 have a different BHK, and which one."
+            );
+        }
         Ok(Success {
-            note: format!("sold, {} similar", similar.len()),
-            cards: similar.iter().map(|p| Card::property(p, &[])).collect(),
-            output: json!({
-                "name": project.name,
-                "type": project.kind.name(),
-                "area": project.area,
-                "property_status": project.status.name(),
-                "similar_available": similar.iter().map(project_json).collect::<Vec<_>>(),
-            }),
+            note: format!("sold, {} similar", similar.projects.len()),
+            cards: similar
+                .projects
+                .iter()
+                .map(|p| Card::property(p, &[]))
+                .collect(),
+            output,
         })
     }
 
@@ -259,10 +377,10 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         let kind = optional(&args["type"], parse_kind)?;
         let area = optional(&args["area"], parse_area)?;
         let bhk = optional(&args["bhk"], parse_bhk)?;
-        let max_price_lakh = optional(&args["max_price_lakh"], parse_budget)?;
+        let budget = optional(&args["budget"], budget)?;
 
-        if kind.is_none() && area.is_none() && bhk.is_none() && max_price_lakh.is_none() {
-            return Err("Give at least one of type, area, bhk or max_price_lakh.".to_string());
+        if kind.is_none() && area.is_none() && bhk.is_none() && budget.is_none() {
+            return Err("Give at least one of type, area, bhk or budget.".to_string());
         }
 
         // A new value replaces the old one. A missing value keeps the old one.
@@ -271,7 +389,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             kind: kind.or(old.kind),
             area: area.or(old.area),
             bhk: bhk.or(old.bhk),
-            max_price_lakh: max_price_lakh.or(old.max_price_lakh),
+            budget: budget.or(old.budget),
         };
         self.store
             .save_requirements(self.lead_id, &wants)
@@ -356,6 +474,8 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .and_then(|text| NaiveTime::parse_from_str(text.trim(), "%H:%M").ok())
             .ok_or("time must look like 16:30 (24-hour HH:MM).")?;
         let visit = Visit {
+            project_id: project.id,
+            state: VisitState::Requested,
             project_name: project.name,
             project_status: project.status,
             date,
@@ -400,22 +520,8 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             "Not booked: no visit is waiting for a yes, or it is over 24 hours old. \
              Use propose_site_visit first.",
         )?;
-        match pending.visit.project_status {
-            Availability::Available => {}
-            Availability::Sold => {
-                return Err(
-                    "Not booked: this property has just been sold. Tell the buyer, and call \
-                     get_project to offer similar ones."
-                        .to_string(),
-                );
-            }
-            Availability::Hidden => {
-                return Err(
-                    "Not booked: that property is not available any more. Say only that, \
-                     without its name or a reason, and offer to look for other properties."
-                        .to_string(),
-                );
-            }
+        if pending.visit.project_status != Availability::Available {
+            return Err(not_available(pending.visit.project_status));
         }
         if !pending.answered {
             return Err(
@@ -448,24 +554,50 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             summary: visit_text(visit),
             created_at: now,
         };
-        let booked = self
+        let booking = self
             .store
             .book_visit(self.lead_id, visit, &alert)
             .await
             .map_err(database_error)?;
-        if !booked {
+        let alert_reason = match booking {
+            Booking::Booked => VISIT_BOOKED,
+            Booking::Requested => VISIT_REQUESTED,
+            Booking::Refused => VISIT_REFUSED,
             // The check above normally catches this. The database rule is the safety net.
-            return Err("Not booked again: this visit is already booked.".to_string());
-        }
-        println!("{}", alert_line(self.lead_id, &alert));
+            Booking::AlreadyBooked => {
+                return Err("Not booked again: this visit is already saved.".to_string());
+            }
+            Booking::NotAvailable => {
+                // It changed a moment ago, so read the new status.
+                let lead = self.lead().await.map_err(database_error)?;
+                let status = lead.pending.map(|p| p.visit.project_status);
+                return Err(not_available(status.unwrap_or(Availability::Hidden)));
+            }
+        };
+        println!("{}", alert_line(self.lead_id, alert_reason));
 
-        Ok(Success::new(
-            "booked",
-            json!({
-                "booked": visit_json(visit),
-                "status": "The salesperson has been told about this visit."
-            }),
-        ))
+        match booking {
+            Booking::Booked => Ok(Success::new(
+                "booked",
+                json!({
+                    "booked": visit_json(visit),
+                    "status": "The salesperson has been told about this visit."
+                }),
+            )),
+            Booking::Requested => Ok(Success::new(
+                "requested",
+                json!({
+                    "requested": visit_json(visit),
+                    "status": "NOT booked yet. Tell the buyer that the visit is requested and \
+                        that the team will confirm it. Never say that it is booked."
+                }),
+            )),
+            _ => Err(
+                "Not booked: the builder's system did not accept this visit. Tell the buyer \
+                 that it is not booked and that the team has been told and will help."
+                    .to_string(),
+            ),
+        }
     }
 
     async fn alert_human(&self, args: &Value, now: NaiveDateTime) -> Result<Success, String> {
@@ -503,7 +635,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .add_alert(self.lead_id, &alert)
             .await
             .map_err(database_error)?;
-        println!("{}", alert_line(self.lead_id, &alert));
+        println!("{}", alert_line(self.lead_id, &alert.reason));
 
         Ok(Success::new(
             "alerted",
@@ -528,6 +660,21 @@ fn is_unclear(text: &str) -> bool {
         || UNCLEAR_PHRASES.iter().any(|phrase| text.contains(phrase))
 }
 
+/// Why a pending visit can't be booked any more, for the AI.
+fn not_available(status: Availability) -> String {
+    match status {
+        Availability::Sold => {
+            "Not booked: this property has just been sold. Tell the buyer, and call \
+             get_project to offer similar ones."
+        }
+        _ => {
+            "Not booked: that property is not available any more. Say only that, \
+             without its name or a reason, and offer to look for other properties."
+        }
+    }
+    .to_string()
+}
+
 /// The rules for any visit, used both when it is proposed and when it is booked.
 fn check_visit(
     visit: &Visit,
@@ -541,10 +688,9 @@ fn check_visit(
     }
     settings.check_visit(visit.date, visit.time)?;
     // Visits that already happened don't count, so the buyer can go again.
-    let existing = lead
-        .visits
-        .iter()
-        .find(|v| v.project_name == visit.project_name && v.date >= today);
+    let existing = lead.visits.iter().find(|v| {
+        v.project_id == visit.project_id && v.date >= today && v.state != VisitState::Refused
+    });
     match existing {
         Some(visit) => Err(format!(
             "Not booked again: this buyer already has a visit: {}. \
@@ -567,7 +713,10 @@ fn database_error(error: StoreError) -> String {
 
 /// Everything saved about the lead, for the AI to read.
 pub fn lead_json(lead: &Lead, now: NaiveDateTime) -> Value {
-    let visits: Vec<Value> = lead.visits.iter().map(visit_json).collect();
+    let visits = |state| -> Vec<Value> {
+        let visits = lead.visits.iter().filter(|visit| visit.state == state);
+        visits.map(visit_json).collect()
+    };
     let alerts: Vec<&str> = lead
         .alerts
         .iter()
@@ -579,7 +728,8 @@ pub fn lead_json(lead: &Lead, now: NaiveDateTime) -> Value {
         "contact": lead.contact,
         "requirements": lead.requirements,
         "answers": lead.answers,
-        "booked_visits": visits,
+        "booked_visits": visits(VisitState::Booked),
+        "requested_visits": visits(VisitState::Requested),
         "pending_visit": lead.recent_proposal(now).map(|p| visit_json(&p.visit)),
         "alerts_sent": alerts
     })
@@ -597,7 +747,7 @@ fn project_json(project: &Project) -> Value {
         "type": project.kind.name(),
         "area": project.area,
         "bhk": project.bhk,
-        "price_lakh": project.price_lakh,
+        "price": price_text(project.price_rupees),
         "size_sqft": project.size_sqft,
         "possession_date": project.possession_date.map(long_date),
         "features": features,
@@ -613,9 +763,10 @@ pub fn definitions() -> Vec<Tool> {
     });
     let area = json!({ "type": "string", "description": "Area name, e.g. Baner" });
     let bhk = json!({ "type": "integer", "description": "Number of bedrooms, e.g. 2" });
-    let max_price_lakh = json!({
-        "type": "integer",
-        "description": "Maximum budget in lakh rupees, e.g. 90. 1 crore is 100."
+    let budget = json!({
+        "type": "string",
+        "description": "Maximum budget, copied as the buyer wrote it, e.g. 90 lakh, 1.2 cr, \
+            8845000 or 90,00,000. Never convert or round it."
     });
 
     vec![
@@ -626,7 +777,8 @@ pub fn definitions() -> Vec<Tool> {
         },
         Tool {
             name: "search_projects",
-            description: "Find properties in one area, at or below a maximum price. Area and \
+            description: "Find properties in one area, at or below a maximum price. If nothing \
+                matches, it returns the closest options and how they differ. Area and \
                 budget are always needed. bhk is needed for flats and villas, and type for \
                 plots, shops and offices. Use only what the buyer told you.",
             parameters: Some(json!({
@@ -635,7 +787,7 @@ pub fn definitions() -> Vec<Tool> {
                     "type": kind,
                     "area": area,
                     "bhk": bhk,
-                    "max_price_lakh": max_price_lakh,
+                    "budget": budget,
                     "features": {
                         "type": "array",
                         "description": "Only features the buyer says they need, from \
@@ -656,7 +808,23 @@ pub fn definitions() -> Vec<Tool> {
                         }
                     }
                 },
-                "required": ["area", "max_price_lakh"]
+                "required": ["area", "budget"]
+            })),
+        },
+        Tool {
+            name: "list_properties",
+            description: "Show what is available, without any requirements: up to 5 properties, \
+                the total number, and the areas and types. Use it when the buyer asks for a \
+                list or what you have, also with spelling mistakes, or after a search that \
+                found nothing.",
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "more": {
+                        "type": "boolean",
+                        "description": "true only if the buyer wants to see more after a list"
+                    }
+                }
             })),
         },
         Tool {
@@ -684,7 +852,7 @@ pub fn definitions() -> Vec<Tool> {
                     "type": kind,
                     "area": area,
                     "bhk": bhk,
-                    "max_price_lakh": max_price_lakh
+                    "budget": budget
                 }
             })),
         },
@@ -786,8 +954,8 @@ fn log_line(lead_id: u32, tool: &str, result: &Result<Success, String>) -> Strin
 
 /// Leaves out the summary, because the AI may put a name or phone in it.
 /// The full alert is on the dashboard.
-fn alert_line(lead_id: u32, alert: &NewAlert) -> String {
-    format!("[ALERT] Lead {lead_id} | {}", alert.reason)
+fn alert_line(lead_id: u32, reason: &str) -> String {
+    format!("[ALERT] Lead {lead_id} | {reason}")
 }
 
 /// Puts text on one line, so a message can't fake an extra [ALERT] or [tool] line.
@@ -968,14 +1136,19 @@ fn parse_bhk(value: &Value) -> Result<u8, String> {
         .ok_or(format!("bhk must be a whole number from 1 to {MAX_BHK}."))
 }
 
-fn parse_budget(value: &Value) -> Result<u32, String> {
-    whole_number(value)
-        .filter(|n| (1..=MAX_BUDGET_LAKH).contains(n))
-        .map(|n| n as u32) // safe: checked to be 10,000 or less
-        .ok_or(format!(
-            "max_price_lakh must be a whole number from 1 to {MAX_BUDGET_LAKH}, \
-             in lakh rupees (1 crore = 100 lakh)."
-        ))
+/// In rupees. The text of the error never repeats what the buyer wrote.
+fn budget(value: &Value) -> Result<u64, String> {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => String::new(),
+    };
+    parse_budget(&text).ok_or(
+        "The budget is not clear. If the buyer wrote lakh or crore, send that word too. \
+         Otherwise ask in simple words, such as: Is that 90 lakh? Never ask for a whole \
+         number or a special format."
+            .to_string(),
+    )
 }
 
 /// Accepts 2 and also 2.0, because JSON does not separate whole numbers from decimals.
@@ -1000,11 +1173,12 @@ mod tests {
         for bhk in [json!(null), json!("two"), json!(0), json!(2.5), json!(11)] {
             assert!(parse_bhk(&bhk).is_err(), "accepted {bhk}");
         }
-        for budget in [json!(null), json!(-90), json!(0), json!(9_000_000)] {
-            assert!(parse_budget(&budget).is_err(), "accepted {budget}");
+        for wrong in [json!(null), json!(-90), json!(90), json!("90"), json!([])] {
+            assert!(!budget(&wrong).unwrap_err().is_empty(), "accepted {wrong}");
         }
         assert_eq!(parse_bhk(&json!(2.0)), Ok(2));
-        assert_eq!(parse_budget(&json!(90)), Ok(90));
+        assert_eq!(budget(&json!(8_845_000)), Ok(8_845_000));
+        assert_eq!(budget(&json!("90L")), Ok(9_000_000));
     }
 
     #[test]
@@ -1099,6 +1273,6 @@ mod tests {
             summary: "Call Asha on 9800000000.".to_string(),
             created_at: "2026-12-22T14:30:00".parse().unwrap(),
         };
-        assert_eq!(alert_line(5, &alert), "[ALERT] Lead 5 | upset");
+        assert_eq!(alert_line(5, &alert.reason), "[ALERT] Lead 5 | upset");
     }
 }

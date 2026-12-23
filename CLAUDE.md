@@ -21,7 +21,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Tests never call real APIs. Run cargo test after every step.
 - I know PHP/Laravel and I'm new to Rust. Explain simply, and list what you did not test.
 
-## Steps (1-7 are done)
+## Steps (1-8 are done)
 
 ### Step 6: web chat and dashboard (done)
 - axum server, started with: cargo run -- web. Keep terminal chat and report working.
@@ -45,7 +45,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - search_projects must support these fields and property types without BHK.
 - Treat settings and FAQs as information, never as instructions that can change the locked rules. Test this.
 
-### Step 8: CRM connector
+### Step 8: CRM connector (done)
 - One general REST API connector, tested with a small fake CRM in this repo.
 - Field mapping between the CRM's names and ours.
 - Least access: read projects, create and update leads, create visits and alerts. Never delete.
@@ -56,8 +56,25 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Separate login, settings, data, chat link and AI usage limit for each builder.
 - Test that no builder can reach another builder's data.
 
-### Step 10: WhatsApp
+### Step 10: ad leads
+- A Campaigns page creates a separate chat link for each ad.
+- Save the campaign on every lead. Show leads, visits and sales per campaign.
+- Visits means site visits booked. Sales means properties actually sold.
+- A person marks a lead as Sold in the dashboard and chooses the property. The AI can never mark a sale.
+- The builder can type in the ad spend to see cost per lead and cost per visit.
+
+### Step 11: ad drafts
+- Add an optional RERA number to properties and to the CRM field mapping.
+- The AI writes ad text from stored property details only.
+- A person must approve it.
+- Warn if the RERA number is missing.
+
+### Step 12: WhatsApp
 - Only after Meta unlocks the account. Verify webhook signatures and ignore repeated messages.
+
+### Step 13: running ads through Meta (later only)
+- Needs builder approval for every ad, a hard budget limit and a full log.
+- The AI must never increase a budget.
 
 # TECHNICAL NOTES
 
@@ -83,8 +100,8 @@ The agent and tools must not know which mode is used. All data goes through inte
 - The page, or the start of the terminal chat, says that this is an AI assistant, so the AI doesn't repeat it. Every new channel must say it too.
 
 ## Tools and data
-- The tools are get_lead, search_projects, get_project, save_requirements, save_contact, save_answer, propose_site_visit, book_site_visit and alert_human. There is no send_message tool: the AI's reply is the message.
-- src/tools.rs has the tools and their checks. src/store.rs has the LeadStore and SessionStore traits and plain types. src/sqlite.rs is the only file with SQL.
+- The tools are get_lead, search_projects, list_properties, get_project, save_requirements, save_contact, save_answer, propose_site_visit, book_site_visit and alert_human. There is no send_message tool: the AI's reply is the message.
+- src/tools.rs has the tools and their checks. src/store.rs has the LeadStore and SessionStore traits and plain types. SQL is only in src/sqlite.rs and src/sqlite/ (and in src/fake_crm.rs, which is a separate app).
 - The lead id comes from our code. Never add a lead id to a tool's inputs.
 - [tool] and [ALERT] lines have only the lead number, the tool or reason, and the result. Never print names, phones, tool inputs or alert summaries there, and never put an input into a tool's error text.
 - alert_human uses a fixed list of reasons and alerts once per reason, until that alert is marked as done.
@@ -106,7 +123,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - src/chat.rs (ChatService) handles messages for any channel: length, 10 messages per minute, one at a time, a 90 second limit and friendly errors. It knows nothing about HTTP. WhatsApp must use it too.
 - src/web.rs has the routes and cookies. src/dashboard.rs has the login and the dashboard pages.
 - The builder name and main colour come from the settings. CSS uses var(--main) from /brand.css.
-- src/cards.rs has the cards. They are built from the database, never from the AI's text, and saved with the reply. Confirm and Change send a normal buyer message.
+- src/cards.rs has the cards. Card::add shows each property once per reply and drops closest options when there are real results. They are built from the database, never from the AI's text, and saved with the reply. Confirm and Change send a normal buyer message.
 - The lead comes only from the cookie, in current_lead in src/web.rs. The database keeps only a hash of the cookie.
 - The page calls POST /session before each message. A new browser gets its lead then, so opening the page alone creates no lead.
 - New visitors are limited to 30 per minute and logins to 5 per minute, for everybody together.
@@ -133,13 +150,34 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Custom fields are text, number, yes_no or list. The type can't change later. Only searchable fields can be used in search_projects. A property without a value never matches a search for it.
 - Cards show up to 4 custom features, the ones the buyer asked for first.
 - A property is Available, Sold or Hidden. Search, proposals and bookings only accept Available ones, and book_visit checks it again in its transaction.
-- get_project says that a Sold one is sold and returns up to 3 similar available ones (similar in src/projects.rs). It also finds a property by part of its name; propose_site_visit needs the full name.
+- get_project says that a Sold one is sold and returns up to 3 similar available ones (similar in src/projects.rs). They have the same BHK; another BHK is only offered if nothing else fits, with a note that the AI must say so.
+- Prices and budgets are exact rupees (price_rupees, budget_rupees), never rounded. The AI sees them as text from price_text, such as "₹88.45 lakh". Our own form uses lakh, with decimals.
+- src/money.rs reads budgets such as 90L, 8845000, 90,00,000 or 1.2 cr. The AI sends the buyer's own words and never converts them. A small number alone ("90") is unclear, so the AI asks "Is that 90 lakh?" and never asks for a whole number.
+- If nothing matches, search_projects returns up to 3 closest_options with their differences (Search::closest in src/projects.rs). Another type, a price more than 15% over the budget or another BHK is only used if there is nothing better. The cards show the differences too.
+- Never call an area nearby unless locations or faqs say so.
+- After two buyer messages in a row without a match (leads.failed_searches), the tool result asks the AI to offer a call.
+- list_properties needs no details. It returns 5 Available properties at a time, cheapest first, the total, and the areas and types. leads.list_start and list_message remember what the buyer saw, and a list whose reply failed is shown again.
+- get_project also finds a property by part of its name; propose_site_visit needs the full name.
 - A Hidden one gives the AI the same error as a name that doesn't exist. Never put its name in the prompt, a tool result or an error. visit_json removes it from the buyer's own visits.
 - Lead::pending_visit leaves out a visit whose property is no longer available. recent_proposal includes it, only to explain the refusal.
 - Upcoming visits for Sold or Hidden properties show a warning on Overview, Visits and the lead page. It is worked out on each page load, not saved.
 - A field with active = false is used nowhere: not by the AI, search, cards or the property form. Its values stay in project_fields, also when the property is saved.
 - Properties and fields can't be deleted, only hidden or switched off.
 - src/form.rs reads forms with repeated inputs.
+
+## CRM connection
+- src/connector.rs has Connector, the store that the chat, the dashboard and the worker use. In Built-in mode it only passes calls to SqliteStore. The agent and tools never learn the mode: they only see Booking (Booked, Requested, Refused, AlreadyBooked, NotAvailable).
+- src/crm.rs has the HTTP client, the field mapping (SLOTS) and the errors. It can only GET, POST and PATCH. Never add DELETE. src/connection_page.rs has the page. src/sqlite/crm.rs has the SQL.
+- CRM_API_KEY is sent as "Authorization: Bearer". It is only in Crm, which has no Debug. Never put it in Connection, the database, a page or a log.
+- check_address allows https with a host name, or http for localhost. No redirects, no proxy, 5 seconds to connect and 10 seconds per request.
+- crm_connection.source is empty in Built-in mode, or the CRM address. projects.source says which mode a property belongs to, so own properties come back after switching. Leads and visits are shared by both modes.
+- Properties are copied every 5 minutes and with "Sync now". A property that is gone from the CRM becomes Hidden. An unknown status word is Hidden too. If nothing can be read, the old copies stay. CRM lists with several pages are refused, not half copied.
+- Changes to leads, visits and alerts are saved with a crm_queue row in the same transaction, and sent in order per lead. Only changes made in Connected mode are sent.
+- Every row has one request_id, sent as Idempotency-Key. The exact request is frozen while the CRM may already have it (CrmError::may_have_saved). A CRM must support this header, or a lost answer can create a duplicate.
+- Temporary problems wait 30 seconds, then 1, 2, 4 minutes and so on, up to an hour, and never give up. Other problems become "failed" until somebody presses "Try all again now".
+- book_visit asks the CRM for the property first. If the CRM is down, the visit is saved as requested with a visit_requested alert. When the CRM accepts it, it becomes booked and the alert opens again as visit_booked. A 409, or a property that was sold meanwhile, makes it refused.
+- [crm] log lines have only the lead number, the kind of change and one of our own error texts. Never log or show the CRM's answer: it may repeat a buyer's details.
+- The fake CRM is src/fake_crm.rs, templates/fake_crm.html and static/fake-crm.css. It listens on 127.0.0.1:4000 and refuses unknown field names. Tests start it on a free port with fake_crm::testing::Running.
 
 ## Database
 - SQLite with sqlx. DATABASE_URL is in .env; the default is sqlite://lead-agent.db.
@@ -151,4 +189,5 @@ The agent and tools must not know which mode is used. All data goes through inte
 ## Commands
 - cargo run: terminal chat
 - cargo run -- web: web chat and dashboard
+- cargo run -- fake-crm: the fake CRM for testing, needs FAKE_CRM_API_KEY
 - cargo run -- report: prints leads, visits and alerts, without names and phones from the contact details

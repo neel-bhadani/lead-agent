@@ -17,9 +17,9 @@ use crate::cards::{Card, price_text};
 use crate::chat::{RecentTimes, lock};
 use crate::projects::Availability;
 use crate::settings::Settings;
-use crate::store::{Lead, Sender};
+use crate::store::{Lead, Sender, VisitState};
 use crate::token;
-use crate::tools::{VISIT_BOOKED, visit_text};
+use crate::tools::{VISIT_BOOKED, VISIT_REFUSED, VISIT_REQUESTED, visit_text};
 use crate::web::{App, WebModel, WebStore, session_cookie};
 
 const LATEST_LEADS: usize = 5;
@@ -105,6 +105,9 @@ struct OverviewPage {
     new_today: usize,
     upcoming_visits: usize,
     visits_to_check: usize,
+    /// Changes that are not in the CRM yet.
+    waiting: usize,
+    failed: usize,
     latest: Vec<LeadRow>,
 }
 
@@ -184,12 +187,16 @@ impl Status {
             .any(|a| a.done_at.is_none() && a.reason != VISIT_BOOKED)
         {
             Self::NeedsAttention
-        } else if lead.visits.iter().any(|v| v.date.and_time(v.time) >= now) {
+        } else if lead
+            .visits
+            .iter()
+            .any(|v| v.state == VisitState::Booked && v.date.and_time(v.time) >= now)
+        {
             Self::VisitBooked
         } else if wants.kind.is_some()
             || wants.area.is_some()
             || wants.bhk.is_some()
-            || wants.max_price_lakh.is_some()
+            || wants.budget.is_some()
         {
             Self::Interested
         } else {
@@ -240,7 +247,7 @@ impl LeadRow {
             kind: or_dash(wants.kind.map(|kind| kind.name().to_string())),
             area: or_dash(wants.area.clone()),
             bhk: or_dash(wants.bhk.map(|n| n.to_string())),
-            budget: or_dash(wants.max_price_lakh.map(price_text)),
+            budget: or_dash(wants.budget.map(price_text)),
             status: Status::of(lead, now),
             last_message: or_dash(lead.last_message_at.map(|at| when(at, now))),
         }
@@ -258,6 +265,9 @@ struct VisitRow {
     past: bool,
     /// Set if the visit is still to come but the property is Sold or Hidden.
     problem: Option<&'static str>,
+    /// Set if the visit is not booked in the builder's CRM.
+    not_booked: Option<&'static str>,
+    refused: bool,
 }
 
 fn visit_rows(lead: &Lead, now: NaiveDateTime) -> Vec<VisitRow> {
@@ -274,8 +284,16 @@ fn visit_rows(lead: &Lead, now: NaiveDateTime) -> Vec<VisitRow> {
                 date: visit.date.format("%a, %-d %b %Y").to_string(),
                 time: visit.time.format("%H:%M").to_string(),
                 past: starts_at < now,
-                problem: (starts_at >= now && visit.project_status != Availability::Available)
+                problem: (starts_at >= now
+                    && visit.state != VisitState::Refused
+                    && visit.project_status != Availability::Available)
                     .then_some(visit.project_status.name()),
+                refused: visit.state == VisitState::Refused,
+                not_booked: match visit.state {
+                    VisitState::Booked => None,
+                    VisitState::Requested => Some("Requested, not booked yet"),
+                    VisitState::Refused => Some("Not accepted by the CRM"),
+                },
             }
         })
         .collect()
@@ -348,6 +366,8 @@ fn display_name(lead: &Lead) -> String {
 fn reason_text(reason: &str) -> &str {
     match reason {
         VISIT_BOOKED => "Visit booked",
+        VISIT_REQUESTED => "Visit requested, please confirm it",
+        VISIT_REFUSED => "Visit not accepted by the CRM, please contact the buyer",
         "wants_person" => "Wants to talk to a person",
         "negotiate_price" => "Wants to negotiate the price",
         "upset" => "Buyer is upset",
@@ -359,7 +379,7 @@ fn reason_text(reason: &str) -> &str {
     }
 }
 
-fn when(at: NaiveDateTime, now: NaiveDateTime) -> String {
+pub fn when(at: NaiveDateTime, now: NaiveDateTime) -> String {
     let format = if at.date() == now.date() {
         "Today, %H:%M"
     } else if at.year() == now.year() {
@@ -452,7 +472,7 @@ pub struct Start {
     pub layout: Layout,
     pub settings: Settings,
     leads: Vec<Lead>,
-    now: NaiveDateTime,
+    pub now: NaiveDateTime,
 }
 
 /// Checks the login and loads the leads. If that fails, the Err is the page to show.
@@ -508,14 +528,24 @@ pub async fn overview<M: WebModel, S: WebStore>(
         Err(response) => return *response,
     };
     let created_today = |lead: &&Lead| lead.created_at.is_some_and(|at| at.date() == now.date());
+    let queue = match app.chat.store.queue().await {
+        Ok(queue) => queue,
+        Err(error) => return problem(&error),
+    };
+    let queued = |failed| {
+        let items = queue.iter().filter(|item| item.current);
+        items.filter(|item| item.failed == failed).count()
+    };
     let template = OverviewPage {
         layout,
+        waiting: queued(false),
+        failed: queued(true),
         visits_to_check: visits_to_check(&leads, now),
         new_today: leads.iter().filter(created_today).count(),
         upcoming_visits: leads
             .iter()
             .flat_map(|lead| visit_rows(lead, now))
-            .filter(|visit| !visit.past)
+            .filter(|visit| !visit.past && !visit.refused)
             .count(),
         latest: leads
             .iter()
@@ -775,7 +805,7 @@ mod tests {
                 kind: None,
                 area: Some("Baner".to_string()),
                 bhk: Some(2),
-                max_price_lakh: None,
+                budget: None,
             },
             answers: vec![],
             visits: vec![],
@@ -818,6 +848,8 @@ mod tests {
         let time = "14:00:00".parse().unwrap();
         let date = "2026-12-22".parse().unwrap(); // half an hour ago
         lead.visits.push(Visit {
+            project_id: 1,
+            state: VisitState::Booked,
             project_status: Availability::Available,
             project_name: "Demo Lake View".to_string(),
             date,

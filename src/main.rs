@@ -1,9 +1,14 @@
 mod agent;
 mod cards;
 mod chat;
+mod connection_page;
+mod connector;
+mod crm;
 mod dashboard;
+mod fake_crm;
 mod form;
 mod llm;
+mod money;
 mod projects;
 mod properties_page;
 mod report;
@@ -23,7 +28,10 @@ use chrono::{FixedOffset, NaiveDateTime, Utc};
 
 use agent::Agent;
 use chat::ChatService;
+use connector::Connector;
+use crm::Crm;
 use dashboard::Dashboard;
+use fake_crm::FakeCrm;
 use llm::Gemini;
 use sqlite::SqliteStore;
 use store::{FAKE_LEAD_ID, LeadStore, SettingsStore};
@@ -31,6 +39,8 @@ use tools::Toolbox;
 
 /// Only this computer can connect directly. Codespaces forwards the port for us.
 const WEB_ADDRESS: &str = "127.0.0.1:3000";
+const FAKE_CRM_ADDRESS: &str = "127.0.0.1:4000";
+const DEFAULT_FAKE_CRM_DATABASE_URL: &str = "sqlite://fake-crm.db";
 const DEFAULT_DATABASE_URL: &str = "sqlite://lead-agent.db";
 
 #[tokio::main]
@@ -57,25 +67,42 @@ async fn run() -> Result<(), Box<dyn Error>> {
             Ok(())
         }
         Some("web") => serve_web().await,
+        Some("fake-crm") => serve_fake_crm().await,
         Some(_) => {
-            Err("Unknown command. Use: cargo run, cargo run -- web, or cargo run -- report".into())
+            Err("Unknown command. Use: cargo run, or cargo run -- web, report or fake-crm".into())
         }
     }
 }
 
 async fn open_database() -> Result<SqliteStore, Box<dyn Error>> {
-    let url = std::env::var("DATABASE_URL").unwrap_or_default();
-    let url = match url.trim() {
-        "" => DEFAULT_DATABASE_URL,
-        url => url,
-    };
-    Ok(SqliteStore::open(url).await?)
+    Ok(SqliteStore::open(&setting("DATABASE_URL", DEFAULT_DATABASE_URL)).await?)
+}
+
+/// A setting from .env, or `default` if it is missing or blank.
+fn setting(name: &str, default: &str) -> String {
+    let value = std::env::var(name).unwrap_or_default();
+    match value.trim() {
+        "" => default.to_string(),
+        value => value.to_string(),
+    }
+}
+
+/// The store that the chat and the web server use, with the CRM behind it.
+async fn open_store() -> Result<Connector, Box<dyn Error>> {
+    let database = open_database().await?;
+    // This also keeps lead 1 for the terminal chat, so no web visitor can get it.
+    database.seed().await?;
+    let key = std::env::var("CRM_API_KEY").ok();
+    Ok(Connector::new(
+        database,
+        Crm::new(key.as_deref())?,
+        india_now,
+    ))
 }
 
 async fn chat() -> Result<(), Box<dyn Error>> {
     let model = Gemini::from_env()?;
-    let store = open_database().await?;
-    store.seed().await?;
+    let store = open_store().await?;
 
     let settings = store.settings().await?;
     let toolbox = Toolbox {
@@ -122,9 +149,7 @@ async fn chat() -> Result<(), Box<dyn Error>> {
 
 async fn serve_web() -> Result<(), Box<dyn Error>> {
     let model = Gemini::from_env()?;
-    let store = open_database().await?;
-    // This also keeps lead 1 for the terminal chat, so no web visitor can get it.
-    store.seed().await?;
+    let store = open_store().await?;
 
     let password = std::env::var("DASHBOARD_PASSWORD").ok();
     let dashboard = Dashboard::new(password.as_deref());
@@ -133,6 +158,7 @@ async fn serve_web() -> Result<(), Box<dyn Error>> {
         None => "off (set DASHBOARD_PASSWORD in .env to turn it on)",
     };
 
+    let worker = store.clone();
     let app = web::router(ChatService::new(model, store, india_now), dashboard);
     let listener = tokio::net::TcpListener::bind(WEB_ADDRESS)
         .await
@@ -141,7 +167,24 @@ async fn serve_web() -> Result<(), Box<dyn Error>> {
     println!("Chat: http://localhost:3000");
     println!("Dashboard: {dashboard_note}");
     println!("Press Ctrl+C to stop.");
+    // Copies properties and sends waiting changes, in Connected mode only.
+    tokio::spawn(worker.work());
     axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// A separate app for testing: its own port, database and key.
+async fn serve_fake_crm() -> Result<(), Box<dyn Error>> {
+    let url = setting("FAKE_CRM_DATABASE_URL", DEFAULT_FAKE_CRM_DATABASE_URL);
+    let crm = FakeCrm::open(&url, &setting("FAKE_CRM_API_KEY", "")).await?;
+    let listener = tokio::net::TcpListener::bind(FAKE_CRM_ADDRESS)
+        .await
+        .map_err(|error| format!("Could not start on {FAKE_CRM_ADDRESS}: {error}"))?;
+
+    println!("Fake CRM for testing: http://localhost:4000");
+    println!("CRM address for the Connection page: http://localhost:4000/api");
+    println!("Press Ctrl+C to stop.");
+    axum::serve(listener, fake_crm::router(crm)).await?;
     Ok(())
 }
 

@@ -5,7 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::projects::{Feature, FieldValue, Project};
+use crate::projects::{Closest, Feature, FieldValue, LAKH, Project};
 use crate::store::Visit;
 use crate::tools::long_date;
 
@@ -30,6 +30,9 @@ pub enum Card {
         possession: Option<String>,
         #[serde(default)]
         features: Vec<String>,
+        /// How it differs from what the buyer asked for. Empty for an exact match.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        differences: Vec<String>,
     },
     /// A visit the buyer still has to confirm.
     PendingVisit {
@@ -55,7 +58,7 @@ impl Card {
             area: project.area.clone(),
             kind: project.kind.name().to_string(),
             bhk: project.bhk.map(|n| format!("{n} BHK")),
-            price: price_text(project.price_lakh),
+            price: price_text(project.price_rupees),
             size: project.size_sqft.map(size_text),
             possession: project
                 .possession_date
@@ -68,7 +71,44 @@ impl Card {
                     _ => format!("{}: {}", f.field.name, f.value),
                 })
                 .collect(),
+            differences: vec![],
         }
+    }
+
+    /// For a property that is offered because nothing matches exactly.
+    pub fn closest(closest: &Closest, wanted: &[u32]) -> Self {
+        let mut card = Self::property(&closest.project, wanted);
+        if let Self::Property { differences, .. } = &mut card {
+            differences.clone_from(&closest.differences);
+        }
+        card
+    }
+
+    fn property_name(&self) -> Option<&str> {
+        match self {
+            Self::Property { name, .. } => Some(name),
+            Self::PendingVisit { .. } => None,
+        }
+    }
+
+    fn is_closest(&self) -> bool {
+        matches!(self, Self::Property { differences, .. } if !differences.is_empty())
+    }
+
+    /// Adds the cards of one more tool call to a reply. Each property is shown once, and
+    /// closest options go away when a later search or list finds real results.
+    pub fn add(cards: &mut Vec<Self>, new: Vec<Self>) {
+        let found = new
+            .iter()
+            .any(|card| card.property_name().is_some() && !card.is_closest());
+        cards.retain(|card| {
+            let again = card.property_name().is_some()
+                && new
+                    .iter()
+                    .any(|n| n.property_name() == card.property_name());
+            !again && !(found && card.is_closest())
+        });
+        cards.extend(new);
     }
 
     pub fn pending_visit(visit: &Visit) -> Self {
@@ -93,6 +133,7 @@ impl fmt::Display for Card {
                 size,
                 possession,
                 features,
+                differences,
             } => {
                 write!(f, "Property: {name}, {area}, ")?;
                 if let Some(bhk) = bhk {
@@ -108,6 +149,9 @@ impl fmt::Display for Card {
                 for feature in features {
                     write!(f, ", {feature}")?;
                 }
+                if !differences.is_empty() {
+                    write!(f, " (not an exact match: {})", differences.join(", "))?;
+                }
                 Ok(())
             }
             Self::PendingVisit {
@@ -121,7 +165,11 @@ impl fmt::Display for Card {
 
 /// 1050 becomes "1,050 sq ft".
 pub fn size_text(sqft: u32) -> String {
-    let digits = sqft.to_string();
+    format!("{} sq ft", with_commas(sqft.into()))
+}
+
+fn with_commas(number: u64) -> String {
+    let digits = number.to_string();
     // Indian style: the last three digits, then groups of two.
     let (start, end) = digits.split_at(digits.len().saturating_sub(3));
     let mut text = String::new();
@@ -132,18 +180,24 @@ pub fn size_text(sqft: u32) -> String {
         text.push(digit);
     }
     let comma = if start.is_empty() { "" } else { "," };
-    format!("{text}{comma}{end} sq ft")
+    format!("{text}{comma}{end}")
 }
 
-/// 85 becomes "₹85 lakh" and 125 becomes "₹1.25 crore".
-pub fn price_text(lakh: u32) -> String {
-    if lakh < 100 {
-        return format!("₹{lakh} lakh");
+/// 8500000 becomes "₹85 lakh" and 12500000 becomes "₹1.25 crore". Never rounded.
+pub fn price_text(rupees: u64) -> String {
+    if rupees < LAKH {
+        return format!("₹{}", with_commas(rupees));
     }
-    let decimals = format!("{:02}", lakh % 100);
+    let (unit, name) = if rupees < 100 * LAKH {
+        (LAKH, "lakh")
+    } else {
+        (100 * LAKH, "crore")
+    };
+    let digits = unit.ilog10() as usize;
+    let decimals = format!("{:0digits$}", rupees % unit);
     match decimals.trim_end_matches('0') {
-        "" => format!("₹{} crore", lakh / 100),
-        decimals => format!("₹{}.{decimals} crore", lakh / 100),
+        "" => format!("₹{} {name}", rupees / unit),
+        decimals => format!("₹{}.{decimals} {name}", rupees / unit),
     }
 }
 
@@ -200,7 +254,7 @@ mod tests {
 
     #[test]
     fn prices_are_easy_to_read() {
-        let prices = [85, 100, 105, 125, 150, 1000].map(price_text);
+        let prices = [85, 100, 105, 125, 150, 1000].map(|lakh| price_text(lakh * LAKH));
         let expected = [
             "₹85 lakh",
             "₹1 crore",
@@ -210,5 +264,13 @@ mod tests {
             "₹10 crore",
         ];
         assert_eq!(prices, expected);
+    }
+
+    #[test]
+    fn prices_from_a_crm_are_not_rounded() {
+        assert_eq!(price_text(8_845_000), "₹88.45 lakh");
+        assert_eq!(price_text(12_345_678), "₹1.2345678 crore");
+        assert_eq!(price_text(1_000), "₹1,000");
+        assert_eq!(price_text(10_050_000), "₹1.005 crore");
     }
 }

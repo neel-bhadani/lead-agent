@@ -1,7 +1,8 @@
 //! The text for `cargo run -- report`.
 
+use crate::cards::price_text;
 use crate::projects::Availability;
-use crate::store::Lead;
+use crate::store::{Lead, VisitState};
 use crate::tools::{one_line, visit_text};
 
 pub fn report(leads: &[Lead]) -> String {
@@ -29,7 +30,7 @@ fn lead_text(lead: &Lead) -> String {
             or_unknown(wants.kind.map(|kind| kind.name().to_string())),
             or_unknown(wants.area.as_deref().map(one_line)),
             or_unknown(wants.bhk.map(|n| n.to_string())),
-            or_unknown(wants.max_price_lakh.map(|n| format!("Rs {n} lakh"))),
+            or_unknown(wants.budget.map(price_text)),
         ),
         format!("  Contact: {contact}"),
         format!("  Visits: {}", lead.visits.len()),
@@ -38,6 +39,10 @@ fn lead_text(lead: &Lead) -> String {
         let warning = match visit.project_status {
             Availability::Available => String::new(),
             status => format!(" (property is now {})", status.name()),
+        };
+        let warning = match visit.state {
+            VisitState::Booked => warning,
+            state => format!("{warning} ({}, not booked)", state.key()),
         };
         lines.push(format!("    - {}{warning}", visit_text(visit)));
     }
@@ -76,10 +81,12 @@ mod tests {
                 kind: None,
                 area: Some("Baner".to_string()),
                 bhk: Some(2),
-                max_price_lakh: None,
+                budget: None,
             },
             visits: vec![Visit {
                 project_name: "Demo Green Heights".to_string(),
+                project_id: 1,
+                state: VisitState::Booked,
                 project_status: Availability::Sold,
                 date: "2026-12-23".parse().unwrap(),
                 time: "16:30:00".parse().unwrap(),

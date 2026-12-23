@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fake CRM for testing</title>
+  <link rel="stylesheet" href="/fake-crm.css">
+</head>
+<body>
+<header><h1>Fake CRM for testing</h1><p>This is a pretend CRM with made-up data. Refresh the page to see changes.</p></header>
+<main>
+<h2>Properties</h2>
+<div class="scroll"><table>
+  <thead><tr><th>unit_id</th><th>title</th><th>category</th><th>flat_type</th><th>locality</th><th>cost</th><th>stage</th><th>Change stage</th></tr></thead>
+  <tbody>{% for unit in units %}
+    <tr><td>{{ unit.unit_id }}</td><td>{{ unit.title }}</td><td>{{ unit.category }}</td><td>{{ unit.flat_type.as_deref().unwrap_or("–") }}</td><td>{{ unit.locality }}</td><td>{{ unit.cost }}</td><td><strong>{{ unit.stage }}</strong></td>
+      <td><form method="post" action="/units/{{ unit.unit_id }}/stage">{% for stage in ["open", "closed", "blocked"] %}{% if unit.stage != *stage %}<button name="stage" value="{{ stage }}" aria-label="Set {{ unit.title }} to {{ stage }}">{{ stage }}</button> {% endif %}{% endfor %}</form></td></tr>{% endfor %}
+  </tbody>
+</table></div>
+<p class="hint">open is for sale, closed is sold, blocked is hidden.</p>
+<h2>Leads</h2>
+{% if contacts.is_empty() %}<p class="hint">No leads yet.</p>{% else %}
+<div class="scroll"><table>
+  <thead><tr><th>contact_id</th><th>full_name</th><th>mobile</th><th>wants</th><th>wants_locality</th><th>max_cost</th><th>remarks</th></tr></thead>
+  <tbody>{% for contact in contacts %}
+    <tr><td>{{ contact.contact_id }}</td><td>{{ contact.full_name }}</td><td>{{ contact.mobile.as_deref().unwrap_or("–") }}</td><td>{{ contact.wants.as_deref().unwrap_or("–") }}</td><td>{{ contact.wants_locality.as_deref().unwrap_or("–") }}</td><td>{% if let Some(cost) = contact.max_cost %}{{ cost }}{% else %}–{% endif %}</td><td>{{ contact.remarks.as_deref().unwrap_or("–") }}</td></tr>{% endfor %}
+  </tbody>
+</table></div>{% endif %}
+<h2>Visits</h2>
+{% if bookings.is_empty() %}<p class="hint">No visits yet.</p>{% else %}
+<div class="scroll"><table>
+  <thead><tr><th>booking_id</th><th>Lead</th><th>Property</th><th>on_date</th><th>at_time</th></tr></thead>
+  <tbody>{% for booking in bookings %}
+    <tr><td>{{ booking.booking_id }}</td><td>{{ booking.full_name }}</td><td>{{ booking.title }}</td><td>{{ booking.on_date }}</td><td>{{ booking.at_time }}</td></tr>{% endfor %}
+  </tbody>
+</table></div>{% endif %}
+<h2>Alerts</h2>
+{% if notices.is_empty() %}<p class="hint">No alerts yet.</p>{% else %}
+<div class="scroll"><table>
+  <thead><tr><th>Lead</th><th>subject</th><th>details</th></tr></thead>
+  <tbody>{% for notice in notices %}
+    <tr><td>{{ notice.full_name }}</td><td>{{ notice.subject }}</td><td>{{ notice.details }}</td></tr>{% endfor %}
+  </tbody>
+</table></div>{% endif %}
+</main>
+</body>
+</html>

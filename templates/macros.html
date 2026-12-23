@@ -27,7 +27,7 @@
     <tr>
       <td class="title"><a class="name" href="/dashboard/leads/{{ visit.lead_id }}">{{ visit.name }}</a></td>
       <td data-label="Phone">{% call phone(visit.phone) %}{% endcall %}</td>
-      <td data-label="Project">{{ visit.project_name }}{% if let Some(problem) = visit.problem %} <span class="badge attention">{{ problem }}</span>{% endif %}</td>
+      <td data-label="Project">{{ visit.project_name }}{% if let Some(problem) = visit.problem %} <span class="badge attention">{{ problem }}</span>{% endif %}{% if let Some(note) = visit.not_booked %} <span class="badge attention">{{ note }}</span>{% endif %}</td>
       <td data-label="Date" class="nowrap">{{ visit.date }}</td>
       <td data-label="Time">{{ visit.time }}</td>
     </tr>
