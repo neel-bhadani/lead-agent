@@ -7,7 +7,8 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use serde::Serialize;
 
 use crate::cards::Card;
-use crate::projects::Project;
+use crate::projects::{Availability, CustomField, Kind, Project, Search};
+use crate::settings::Settings;
 
 /// The lead used in the terminal chat until real ones arrive.
 pub const FAKE_LEAD_ID: u32 = 1;
@@ -21,6 +22,8 @@ pub struct Lead {
     pub name: String,
     pub contact: Contact,
     pub requirements: Requirements,
+    /// Answers to the builder's own questions.
+    pub answers: Vec<Answer>,
     pub visits: Vec<Visit>,
     /// Use `pending_visit()` to read it, because it may have expired.
     pub pending: Option<PendingVisit>,
@@ -30,8 +33,16 @@ pub struct Lead {
 }
 
 impl Lead {
-    /// The visit waiting for the buyer's yes, unless it is too old.
+    /// The visit waiting for the buyer's yes, unless it is too old or its property
+    /// is not available any more.
     pub fn pending_visit(&self, now: NaiveDateTime) -> Option<&PendingVisit> {
+        self.recent_proposal(now)
+            .filter(|p| p.visit.project_status == Availability::Available)
+    }
+
+    /// Like `pending_visit`, but also if the property became Sold or Hidden. Used to
+    /// tell the buyer why it can't be booked.
+    pub fn recent_proposal(&self, now: NaiveDateTime) -> Option<&PendingVisit> {
         self.pending
             .as_ref()
             .filter(|p| now - p.proposed_at < TimeDelta::hours(PENDING_VISIT_HOURS))
@@ -59,14 +70,26 @@ pub struct PendingVisit {
 /// What the buyer wants. None means they have not told us yet.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Requirements {
+    #[serde(rename = "type")]
+    pub kind: Option<Kind>,
     pub area: Option<String>,
     pub bhk: Option<u8>,
     pub max_price_lakh: Option<u32>,
 }
 
+/// What the buyer said to one of the builder's own questions. The question is kept as
+/// it was asked, even if the builder changes it later.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Answer {
+    pub question: String,
+    pub answer: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Visit {
     pub project_name: String,
+    /// The status of the property now, not when the visit was made.
+    pub project_status: Availability,
     pub date: NaiveDate,
     pub time: NaiveTime,
 }
@@ -127,17 +150,28 @@ pub trait LeadStore: Send + Sync {
         wants: &Requirements,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
+    /// Replaces an earlier answer to the same question.
+    fn save_answer(
+        &self,
+        lead_id: u32,
+        answer: &Answer,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Every property, by name, also the Sold and Hidden ones.
+    fn all_projects(&self) -> impl Future<Output = Result<Vec<Project>, StoreError>> + Send;
+    /// The available properties that match, cheapest first.
     fn search_projects(
         &self,
-        area: &str,
-        bhk: u8,
-        max_price_lakh: u32,
+        search: &Search,
     ) -> impl Future<Output = Result<Vec<Project>, StoreError>> + Send;
-    /// Finds a project by its full name, in any letter case.
+    /// Finds a project by its full name, in any letter case and with any status.
     fn find_project(
         &self,
         name: &str,
     ) -> impl Future<Output = Result<Option<Project>, StoreError>> + Send;
+
+    /// The builder's own fields, in the order they were added, also those switched off.
+    fn custom_fields(&self) -> impl Future<Output = Result<Vec<CustomField>, StoreError>> + Send;
 
     fn save_contact(
         &self,
@@ -145,7 +179,8 @@ pub trait LeadStore: Send + Sync {
         contact: &Contact,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    /// Saves a visit for the buyer to confirm. It replaces an earlier one.
+    /// Saves a visit for the buyer to confirm. It replaces an earlier one. Fails if
+    /// the property is not available.
     fn propose_visit(
         &self,
         lead_id: u32,
@@ -153,7 +188,8 @@ pub trait LeadStore: Send + Sync {
         now: NaiveDateTime,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Turns the pending visit into a booked one and saves its alert: either all
-    /// of it is saved or nothing. Fails if exactly this visit is not pending.
+    /// of it is saved or nothing. Fails if exactly this visit is not pending, or if
+    /// its property is not available any more.
     /// Returns false if the same visit is already booked.
     fn book_visit(
         &self,
@@ -191,6 +227,35 @@ pub trait LeadStore: Send + Sync {
         lead_id: u32,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<ChatMessage>, StoreError>> + Send;
+}
+
+/// The builder's settings. They always stay in our own database.
+pub trait SettingsStore: Send + Sync {
+    /// The saved settings, or the defaults. Read again for every buyer message, so
+    /// a change works at once.
+    fn settings(&self) -> impl Future<Output = Result<Settings, StoreError>> + Send;
+    fn save_settings(
+        &self,
+        settings: &Settings,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+/// Adding and editing properties, for builders who use our dashboard.
+pub trait PropertyStore: Send + Sync {
+    /// `id` is None for a new property. Returns false if the name is already used.
+    /// Values of fields that are switched off are kept as they are.
+    fn save_project(
+        &self,
+        id: Option<u32>,
+        project: &Project,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// `id` is None for a new field. The type of an old field never changes, because
+    /// its saved values would no longer fit. Returns false if the name is already used.
+    fn save_field(
+        &self,
+        id: Option<u32>,
+        field: &CustomField,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 }
 
 /// Which browser belongs to which lead. Separate from `LeadStore`, because this

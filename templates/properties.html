@@ -1,0 +1,34 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Properties{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>Properties</h1>
+  <div class="head-links">
+    <a class="button outline" href="/dashboard/properties/features">Custom features</a>
+    <a class="button" href="/dashboard/properties/new">Add property</a>
+  </div>
+</div>
+{% if saved %}<p class="saved" role="status">Saved</p>{% endif %}
+{% if rows.is_empty() %}
+<div class="empty"><h3>No properties yet</h3><p>Add your first property, so the assistant can suggest it to buyers.</p></div>
+{% else %}
+<table>
+  <thead><tr><th>Name</th><th>Status</th><th>Type</th><th>Area</th><th>BHK</th><th>Size</th><th>Price</th><th>Possession</th></tr></thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <td class="title"><a class="name" href="/dashboard/properties/{{ row.id }}">{{ row.name }}</a></td>
+      <td data-label="Status">{% if row.status.name() == "Available" %}Available{% else %}<span class="badge">{{ row.status.name() }}</span>{% endif %}</td>
+      <td data-label="Type">{{ row.kind }}</td>
+      <td data-label="Area">{{ row.area }}</td>
+      <td data-label="BHK">{{ row.bhk }}</td>
+      <td data-label="Size" class="nowrap">{{ row.size }}</td>
+      <td data-label="Price" class="nowrap">{{ row.price }}</td>
+      <td data-label="Possession" class="nowrap">{{ row.possession }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

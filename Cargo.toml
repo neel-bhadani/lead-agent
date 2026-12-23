@@ -7,7 +7,7 @@ edition = "2024"
 askama = "0.16.1"
 axum = "0.8.9"
 axum-extra = { version = "0.12.7", features = ["cookie"] }
-chrono = { version = "0.4.46", default-features = false, features = ["std", "now"] }
+chrono = { version = "0.4.46", default-features = false, features = ["std", "now", "serde"] }
 dotenvy = "0.15.7"
 fastrand = "2.5.0"
 getrandom = "0.4.4"

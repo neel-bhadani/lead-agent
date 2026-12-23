@@ -13,12 +13,14 @@
   <div class="layout">
     <header class="menu">
       <div class="menu-inner">
-        <div class="builder"><span class="monogram" aria-hidden="true">{{ crate::brand::initial() }}</span>{{ layout.brand }}</div>
+        <div class="builder"><span class="monogram" aria-hidden="true">{{ layout.initial }}</span>{{ layout.brand }}</div>
         <nav aria-label="Dashboard">
           <a href="/dashboard"{% if layout.active == "overview" %} aria-current="page"{% endif %}>Overview</a>
           <a href="/dashboard/leads"{% if layout.active == "leads" %} aria-current="page"{% endif %}>Leads</a>
           <a href="/dashboard/visits"{% if layout.active == "visits" %} aria-current="page"{% endif %}>Visits</a>
           <a href="/dashboard/alerts"{% if layout.active == "alerts" %} aria-current="page"{% endif %}>Alerts{% if layout.open_alerts > 0 %} <span class="count">{{ layout.open_alerts }}<span class="visually-hidden"> open</span></span>{% endif %}</a>
+          <a href="/dashboard/properties"{% if layout.active == "properties" %} aria-current="page"{% endif %}>Properties</a>
+          <a href="/dashboard/settings"{% if layout.active == "settings" %} aria-current="page"{% endif %}>Settings</a>
         </nav>
         <form method="post" action="/dashboard/logout">
           <input type="hidden" name="csrf" value="{{ layout.csrf }}">

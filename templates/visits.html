@@ -3,6 +3,7 @@
 {% block title %}Visits{% endblock %}
 {% block content %}
 <h1>Visits</h1>
+{% call ui::visit_warning(visits_to_check, false) %}{% endcall %}
 <h2>Upcoming</h2>
 {% if upcoming.is_empty() %}
 <div class="empty"><h3>No upcoming visits</h3><p>A visit appears here after a buyer confirms it in the chat.</p></div>

@@ -3,6 +3,7 @@
 {% block title %}Overview{% endblock %}
 {% block content %}
 <h1>Overview</h1>
+{% call ui::visit_warning(visits_to_check, true) %}{% endcall %}
 <div class="numbers">
   <a href="/dashboard/leads"><strong>{{ new_today }}</strong> New leads today</a>
   <a href="/dashboard/visits"><strong>{{ upcoming_visits }}</strong> Upcoming visits</a>

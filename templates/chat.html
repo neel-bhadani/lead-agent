@@ -11,16 +11,17 @@
 </head>
 <body class="chat">
   <header class="chat-header">
-    <span class="monogram" aria-hidden="true">{{ crate::brand::initial() }}</span>
+    <span class="monogram" aria-hidden="true">{{ initial }}</span>
     <div>
       <h1>{{ brand }}</h1>
-      <p><span class="tag">AI assistant</span> <span id="status" class="online-status" role="status">Connecting</span></p>
+      <p>{% if !agent_name.is_empty() %}<span>{{ agent_name }}</span> {% endif %}<span class="tag">AI assistant</span> <span id="status" class="online-status" role="status">Connecting</span></p>
     </div>
   </header>
 
   <main id="messages" role="log" aria-label="Chat" tabindex="0">
     <div class="message ai">
-      <p class="bubble">Welcome to {{ brand }}. I'm an AI assistant, and I can help you find a home or plan a site visit. What are you looking for?</p>
+      <p class="bubble">{{ welcome }}</p>
+      <p class="note">You are chatting with an AI assistant.</p>
     </div>
     <div id="quick" class="quick" hidden>
       <button type="button" class="outline" data-text="I want to find a home">Find a home</button>

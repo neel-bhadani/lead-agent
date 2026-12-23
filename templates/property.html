@@ -1,0 +1,58 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}{% if id.is_some() %}Edit property{% else %}Add property{% endif %}{% endblock %}
+{% block content %}
+<a class="back" href="/dashboard/properties">Back to properties</a>
+<h1>{% if id.is_some() %}Edit property{% else %}Add property{% endif %}</h1>
+{% call ui::messages(errors, false) %}{% endcall %}
+<form class="edit" method="post" action="/dashboard/properties{% if let Some(id) = id %}/{{ id }}{% endif %}">
+  <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+  <fieldset>
+    <legend>Details</legend>
+    <div class="fields">
+      <label class="wide">Name <input name="name" maxlength="80" required value="{{ form.name }}"></label>
+      <label class="wide">Status <span class="hint">Sold: buyers who ask are told it is sold. Hidden: buyers never hear about it.</span>
+        <select name="status" required>
+          {% for status in statuses %}<option{% if form.status == status.name() %} selected{% endif %}>{{ status.name() }}</option>
+          {% endfor %}
+        </select></label>
+      <label>Type
+        <select name="kind" required>
+          <option value="">Choose</option>
+          {% for kind in kinds %}<option{% if form.kind == kind.name() %} selected{% endif %}>{{ kind.name() }}</option>
+          {% endfor %}
+        </select></label>
+      <label>Area <input name="area" maxlength="80" required value="{{ form.area }}"></label>
+      <label>Price in lakh rupees <span class="hint">125 means ₹1.25 crore</span> <input name="price_lakh" type="number" min="1" max="10000" required value="{{ form.price_lakh }}"></label>
+      <label>BHK <span class="hint">Only for flats and villas</span> <input name="bhk" type="number" min="1" max="10" value="{{ form.bhk }}"></label>
+      <label>Size in sq ft <input name="size_sqft" type="number" min="1" value="{{ form.size_sqft }}"></label>
+      <label>Possession date <input name="possession_date" type="date" value="{{ form.possession_date }}"></label>
+    </div>
+  </fieldset>
+  <fieldset>
+    <legend>Custom features</legend>
+    <div class="fields">
+      <p class="wide hint">Leave empty what doesn't apply or isn't known. The assistant then tells buyers it doesn't have that detail. <a href="/dashboard/properties/features">Change the list of features</a></p>
+      {% for input in form.features %}
+      <label>{{ input.field.name }}
+        {% match input.field.kind.key() %}
+        {% when "yes_no" %}
+        <select name="field_{{ input.field.id }}">
+          <option value="">Not known</option>
+          <option value="yes"{% if input.value == "yes" %} selected{% endif %}>Yes</option>
+          <option value="no"{% if input.value == "no" %} selected{% endif %}>No</option>
+        </select>
+        {% when "number" %}
+        <input name="field_{{ input.field.id }}" type="number" step="any" value="{{ input.value }}">
+        {% when "list" %}
+        <input name="field_{{ input.field.id }}" maxlength="200" placeholder="With commas: Gym, Lift" value="{{ input.value }}">
+        {% when _ %}
+        <input name="field_{{ input.field.id }}" maxlength="200" value="{{ input.value }}">
+        {% endmatch %}
+      </label>
+      {% endfor %}
+    </div>
+  </fieldset>
+  <div class="actions"><button>Save property</button><a class="button outline" href="/dashboard/properties">Cancel</a></div>
+</form>
+{% endblock %}

@@ -13,9 +13,10 @@ use axum_extra::extract::cookie::CookieJar;
 use chrono::{Datelike, NaiveDateTime};
 use serde::Deserialize;
 
-use crate::brand::BUILDER_NAME;
 use crate::cards::{Card, price_text};
 use crate::chat::{RecentTimes, lock};
+use crate::projects::Availability;
+use crate::settings::Settings;
 use crate::store::{Lead, Sender};
 use crate::token;
 use crate::tools::{VISIT_BOOKED, visit_text};
@@ -82,17 +83,19 @@ impl Dashboard {
 #[derive(Template)]
 #[template(path = "login.html")]
 struct LoginPage {
-    brand: &'static str,
+    brand: String,
+    initial: char,
     error: &'static str,
 }
 
 /// What layout.html needs on every page.
-struct Layout {
-    brand: &'static str,
+pub struct Layout {
+    pub brand: String,
+    pub initial: char,
     /// The menu item to highlight.
-    active: &'static str,
-    csrf: String,
-    open_alerts: usize,
+    pub active: &'static str,
+    pub csrf: String,
+    pub open_alerts: usize,
 }
 
 #[derive(Template)]
@@ -101,6 +104,7 @@ struct OverviewPage {
     layout: Layout,
     new_today: usize,
     upcoming_visits: usize,
+    visits_to_check: usize,
     latest: Vec<LeadRow>,
 }
 
@@ -122,6 +126,8 @@ struct LeadPage {
     layout: Layout,
     lead: LeadRow,
     first_seen: String,
+    /// Every question of the builder, with the answer if there is one.
+    answers: Vec<(String, Option<String>)>,
     pending: Option<String>,
     visits: Vec<VisitRow>,
     alerts: Vec<AlertRow>,
@@ -132,6 +138,7 @@ struct LeadPage {
 #[template(path = "visits.html")]
 struct VisitsPage {
     layout: Layout,
+    visits_to_check: usize,
     upcoming: Vec<VisitRow>,
     past: Vec<VisitRow>,
 }
@@ -146,8 +153,8 @@ struct AlertsPage {
 
 #[derive(Template)]
 #[template(path = "missing.html")]
-struct MissingPage {
-    layout: Layout,
+pub struct MissingPage {
+    pub layout: Layout,
 }
 
 // Rows with everything already turned into text.
@@ -179,7 +186,11 @@ impl Status {
             Self::NeedsAttention
         } else if lead.visits.iter().any(|v| v.date.and_time(v.time) >= now) {
             Self::VisitBooked
-        } else if wants.area.is_some() || wants.bhk.is_some() || wants.max_price_lakh.is_some() {
+        } else if wants.kind.is_some()
+            || wants.area.is_some()
+            || wants.bhk.is_some()
+            || wants.max_price_lakh.is_some()
+        {
             Self::Interested
         } else {
             Self::New
@@ -210,6 +221,7 @@ struct LeadRow {
     id: u32,
     name: String,
     phone: Option<String>,
+    kind: String,
     area: String,
     bhk: String,
     budget: String,
@@ -225,6 +237,7 @@ impl LeadRow {
             id: lead.id,
             name: display_name(lead),
             phone: lead.contact.phone.clone(),
+            kind: or_dash(wants.kind.map(|kind| kind.name().to_string())),
             area: or_dash(wants.area.clone()),
             bhk: or_dash(wants.bhk.map(|n| n.to_string())),
             budget: or_dash(wants.max_price_lakh.map(price_text)),
@@ -243,6 +256,8 @@ struct VisitRow {
     date: String,
     time: String,
     past: bool,
+    /// Set if the visit is still to come but the property is Sold or Hidden.
+    problem: Option<&'static str>,
 }
 
 fn visit_rows(lead: &Lead, now: NaiveDateTime) -> Vec<VisitRow> {
@@ -259,9 +274,35 @@ fn visit_rows(lead: &Lead, now: NaiveDateTime) -> Vec<VisitRow> {
                 date: visit.date.format("%a, %-d %b %Y").to_string(),
                 time: visit.time.format("%H:%M").to_string(),
                 past: starts_at < now,
+                problem: (starts_at >= now && visit.project_status != Availability::Available)
+                    .then_some(visit.project_status.name()),
             }
         })
         .collect()
+}
+
+/// How many upcoming visits are for a property that is no longer available.
+fn visits_to_check(leads: &[Lead], now: NaiveDateTime) -> usize {
+    leads
+        .iter()
+        .flat_map(|lead| visit_rows(lead, now))
+        .filter(|visit| visit.problem.is_some())
+        .count()
+}
+
+/// The builder's questions of today first, then answers to questions that were
+/// changed or removed later.
+fn answer_rows(lead: &Lead, questions: &[String]) -> Vec<(String, Option<String>)> {
+    let find = |question: &String| lead.answers.iter().find(|a| a.question == *question);
+    let current = questions
+        .iter()
+        .map(|question| (question.clone(), find(question).map(|a| a.answer.clone())));
+    let old = lead
+        .answers
+        .iter()
+        .filter(|a| !questions.contains(&a.question))
+        .map(|a| (a.question.clone(), Some(a.answer.clone())));
+    current.chain(old).collect()
 }
 
 struct AlertRow {
@@ -367,6 +408,13 @@ impl Filters {
     }
 }
 
+/// `?saved=true` in the address shows "Saved" after a form was sent.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct Saved {
+    pub saved: bool,
+}
+
 /// Turns a template into a response.
 pub fn page(status: StatusCode, template: impl Template) -> Response {
     match template.render() {
@@ -375,35 +423,57 @@ pub fn page(status: StatusCode, template: impl Template) -> Response {
     }
 }
 
-fn problem(error: &dyn std::error::Error) -> Response {
+pub fn problem(error: &dyn std::error::Error) -> Response {
     eprintln!("A page could not be shown. {error}");
     let message = "Sorry, this page is not working right now. Please try again.";
     (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
 }
 
-fn login_page(status: StatusCode, error: &'static str) -> Response {
-    let brand = BUILDER_NAME;
-    page(status, LoginPage { brand, error })
+async fn login_page<M: WebModel, S: WebStore>(
+    app: &App<M, S>,
+    status: StatusCode,
+    error: &'static str,
+) -> Response {
+    match app.chat.store.settings().await {
+        Ok(settings) => {
+            let template = LoginPage {
+                initial: settings.initial(),
+                brand: settings.builder_name,
+                error,
+            };
+            page(status, template)
+        }
+        Err(error) => problem(&error),
+    }
 }
 
 /// What every page starts with, once we know the visitor is logged in.
-struct Start {
-    layout: Layout,
+pub struct Start {
+    pub layout: Layout,
+    pub settings: Settings,
     leads: Vec<Lead>,
     now: NaiveDateTime,
 }
 
 /// Checks the login and loads the leads. If that fails, the Err is the page to show.
-async fn start<M: WebModel, S: WebStore>(
+pub async fn start<M: WebModel, S: WebStore>(
     app: &App<M, S>,
     cookies: &CookieJar,
     active: &'static str,
 ) -> Result<Start, Box<Response>> {
-    let csrf = app
+    let session = app
         .dashboard
         .as_ref()
-        .and_then(|dashboard| dashboard.session(cookies, Instant::now()))
-        .ok_or_else(|| Box::new(login_page(StatusCode::UNAUTHORIZED, "")))?;
+        .and_then(|dashboard| dashboard.session(cookies, Instant::now()));
+    let Some(csrf) = session else {
+        return Err(Box::new(
+            login_page(app, StatusCode::UNAUTHORIZED, "").await,
+        ));
+    };
+    let settings = match app.chat.store.settings().await {
+        Ok(settings) => settings,
+        Err(error) => return Err(Box::new(problem(&error))),
+    };
     let leads = match app.chat.store.all_leads().await {
         Ok(leads) => leads,
         Err(error) => return Err(Box::new(problem(&error))),
@@ -415,11 +485,13 @@ async fn start<M: WebModel, S: WebStore>(
         .count();
     Ok(Start {
         layout: Layout {
-            brand: BUILDER_NAME,
+            brand: settings.builder_name.clone(),
+            initial: settings.initial(),
             active,
             csrf,
             open_alerts,
         },
+        settings,
         leads,
         now: (app.chat.clock)(),
     })
@@ -429,13 +501,16 @@ pub async fn overview<M: WebModel, S: WebStore>(
     State(app): State<Arc<App<M, S>>>,
     cookies: CookieJar,
 ) -> Response {
-    let Start { layout, leads, now } = match start(&app, &cookies, "overview").await {
+    let Start {
+        layout, leads, now, ..
+    } = match start(&app, &cookies, "overview").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
     let created_today = |lead: &&Lead| lead.created_at.is_some_and(|at| at.date() == now.date());
     let template = OverviewPage {
         layout,
+        visits_to_check: visits_to_check(&leads, now),
         new_today: leads.iter().filter(created_today).count(),
         upcoming_visits: leads
             .iter()
@@ -457,7 +532,9 @@ pub async fn leads<M: WebModel, S: WebStore>(
     cookies: CookieJar,
     Query(filters): Query<Filters>,
 ) -> Response {
-    let Start { layout, leads, now } = match start(&app, &cookies, "leads").await {
+    let Start {
+        layout, leads, now, ..
+    } = match start(&app, &cookies, "leads").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
@@ -492,7 +569,12 @@ pub async fn lead<M: WebModel, S: WebStore>(
     cookies: CookieJar,
     Path(id): Path<u32>,
 ) -> Response {
-    let Start { layout, leads, now } = match start(&app, &cookies, "leads").await {
+    let Start {
+        layout,
+        settings,
+        leads,
+        now,
+    } = match start(&app, &cookies, "leads").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
@@ -509,6 +591,7 @@ pub async fn lead<M: WebModel, S: WebStore>(
         first_seen: lead
             .created_at
             .map_or("Unknown".to_string(), |at| when(at, now)),
+        answers: answer_rows(lead, &settings.buyer_questions),
         pending: lead.pending_visit(now).map(|p| visit_text(&p.visit)),
         visits: visit_rows(lead, now),
         alerts: sorted_alerts(alert_rows(lead, now)),
@@ -535,7 +618,9 @@ pub async fn visits<M: WebModel, S: WebStore>(
     State(app): State<Arc<App<M, S>>>,
     cookies: CookieJar,
 ) -> Response {
-    let Start { layout, leads, now } = match start(&app, &cookies, "visits").await {
+    let Start {
+        layout, leads, now, ..
+    } = match start(&app, &cookies, "visits").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
@@ -547,6 +632,7 @@ pub async fn visits<M: WebModel, S: WebStore>(
     past.sort_by_key(|visit| Reverse(visit.starts_at));
     let template = VisitsPage {
         layout,
+        visits_to_check: visits_to_check(&leads, now),
         upcoming,
         past,
     };
@@ -557,7 +643,9 @@ pub async fn alerts<M: WebModel, S: WebStore>(
     State(app): State<Arc<App<M, S>>>,
     cookies: CookieJar,
 ) -> Response {
-    let Start { layout, leads, now } = match start(&app, &cookies, "alerts").await {
+    let Start {
+        layout, leads, now, ..
+    } = match start(&app, &cookies, "alerts").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
@@ -584,7 +672,7 @@ pub async fn alert_done<M: WebModel, S: WebStore>(
     Path(id): Path<u32>,
     Form(form): Form<DoneForm>,
 ) -> Response {
-    if let Err(response) = check_form(&app, &cookies, &form.csrf) {
+    if let Err(response) = check_form(&app, &cookies, &form.csrf).await {
         return *response;
     }
     if let Err(error) = app.chat.store.mark_alert_done(id, (app.chat.clock)()).await {
@@ -598,13 +686,19 @@ pub async fn alert_done<M: WebModel, S: WebStore>(
 }
 
 /// Every dashboard form must come from a logged-in browser and carry its token.
-fn check_form<M, S>(app: &App<M, S>, cookies: &CookieJar, csrf: &str) -> Result<(), Box<Response>> {
+pub async fn check_form<M: WebModel, S: WebStore>(
+    app: &App<M, S>,
+    cookies: &CookieJar,
+    csrf: &str,
+) -> Result<(), Box<Response>> {
     let session = app
         .dashboard
         .as_ref()
         .and_then(|dashboard| dashboard.session(cookies, Instant::now()));
     match session {
-        None => Err(Box::new(login_page(StatusCode::UNAUTHORIZED, ""))),
+        None => Err(Box::new(
+            login_page(app, StatusCode::UNAUTHORIZED, "").await,
+        )),
         Some(token) if token::hash(&token) == token::hash(csrf) => Ok(()),
         Some(_) => {
             let message = "This page is out of date. Please go back, refresh it and try again.";
@@ -629,11 +723,12 @@ pub async fn log_in<M: WebModel, S: WebStore>(
     let now = Instant::now();
     if !lock(&dashboard.logins).allow(MAX_LOGINS_PER_MINUTE, now) {
         let error = "Too many tries. Please wait a minute.";
-        return login_page(StatusCode::TOO_MANY_REQUESTS, error);
+        return login_page(&app, StatusCode::TOO_MANY_REQUESTS, error).await;
     }
     // Comparing hashes means the time taken says nothing about the real password.
     if token::hash(login.password.trim()) != dashboard.password_hash {
-        return login_page(StatusCode::UNAUTHORIZED, "That password is not right.");
+        let error = "That password is not right.";
+        return login_page(&app, StatusCode::UNAUTHORIZED, error).await;
     }
 
     let cookie = session_cookie(COOKIE, dashboard.start_session(now));
@@ -650,7 +745,7 @@ pub async fn log_out<M: WebModel, S: WebStore>(
     cookies: CookieJar,
     Form(form): Form<LogoutForm>,
 ) -> Response {
-    if let Err(response) = check_form(&app, &cookies, &form.csrf) {
+    if let Err(response) = check_form(&app, &cookies, &form.csrf).await {
         return *response;
     }
     if let (Some(dashboard), Some(cookie)) = (&app.dashboard, cookies.get(COOKIE)) {
@@ -677,10 +772,12 @@ mod tests {
                 phone: Some("+919800000000".to_string()),
             },
             requirements: Requirements {
+                kind: None,
                 area: Some("Baner".to_string()),
                 bhk: Some(2),
                 max_price_lakh: None,
             },
+            answers: vec![],
             visits: vec![],
             pending: None,
             alerts: vec![],
@@ -721,6 +818,7 @@ mod tests {
         let time = "14:00:00".parse().unwrap();
         let date = "2026-12-22".parse().unwrap(); // half an hour ago
         lead.visits.push(Visit {
+            project_status: Availability::Available,
             project_name: "Demo Lake View".to_string(),
             date,
             time,

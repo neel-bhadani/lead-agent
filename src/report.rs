@@ -1,5 +1,6 @@
 //! The text for `cargo run -- report`.
 
+use crate::projects::Availability;
 use crate::store::Lead;
 use crate::tools::{one_line, visit_text};
 
@@ -24,7 +25,8 @@ fn lead_text(lead: &Lead) -> String {
     let mut lines = vec![
         format!("Lead {}: {}", lead.id, one_line(&lead.name)),
         format!(
-            "  Area: {} | BHK: {} | Budget: {}",
+            "  Type: {} | Area: {} | BHK: {} | Budget: {}",
+            or_unknown(wants.kind.map(|kind| kind.name().to_string())),
             or_unknown(wants.area.as_deref().map(one_line)),
             or_unknown(wants.bhk.map(|n| n.to_string())),
             or_unknown(wants.max_price_lakh.map(|n| format!("Rs {n} lakh"))),
@@ -33,7 +35,11 @@ fn lead_text(lead: &Lead) -> String {
         format!("  Visits: {}", lead.visits.len()),
     ];
     for visit in &lead.visits {
-        lines.push(format!("    - {}", visit_text(visit)));
+        let warning = match visit.project_status {
+            Availability::Available => String::new(),
+            status => format!(" (property is now {})", status.name()),
+        };
+        lines.push(format!("    - {}{warning}", visit_text(visit)));
     }
 
     lines.push(format!("  Alerts: {}", lead.alerts.len()));
@@ -63,15 +69,18 @@ mod tests {
                 phone: Some("+919800000000".to_string()),
             },
             pending: None,
+            answers: vec![],
             created_at: None,
             last_message_at: None,
             requirements: Requirements {
+                kind: None,
                 area: Some("Baner".to_string()),
                 bhk: Some(2),
                 max_price_lakh: None,
             },
             visits: vec![Visit {
                 project_name: "Demo Green Heights".to_string(),
+                project_status: Availability::Sold,
                 date: "2026-12-23".parse().unwrap(),
                 time: "16:30:00".parse().unwrap(),
             }],
@@ -86,10 +95,10 @@ mod tests {
 
         let expected = "\
 Lead 1: Test Buyer
-  Area: Baner | BHK: 2 | Budget: not given
+  Type: not given | Area: Baner | BHK: 2 | Budget: not given
   Contact: saved
   Visits: 1
-    - Demo Green Heights on Wednesday, 23 December 2026 at 16:30
+    - Demo Green Heights on Wednesday, 23 December 2026 at 16:30 (property is now Sold)
   Alerts: 1
     - 2026-12-22 14:30 | upset | Waited too long.";
         assert_eq!(report(&[lead]), expected);

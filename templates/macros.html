@@ -27,7 +27,7 @@
     <tr>
       <td class="title"><a class="name" href="/dashboard/leads/{{ visit.lead_id }}">{{ visit.name }}</a></td>
       <td data-label="Phone">{% call phone(visit.phone) %}{% endcall %}</td>
-      <td data-label="Project">{{ visit.project_name }}</td>
+      <td data-label="Project">{{ visit.project_name }}{% if let Some(problem) = visit.problem %} <span class="badge attention">{{ problem }}</span>{% endif %}</td>
       <td data-label="Date" class="nowrap">{{ visit.date }}</td>
       <td data-label="Time">{{ visit.time }}</td>
     </tr>
@@ -55,4 +55,35 @@
   </li>
   {% endfor %}
 </ul>
+{% endmacro %}
+
+{% macro messages(errors, saved) %}
+{% if saved %}<p class="saved" role="status">Saved</p>{% endif %}
+{% if !errors.is_empty() %}
+<div class="errors" role="alert"><strong>Not saved. Please check:</strong>
+  <ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% endmacro %}
+
+{% macro contact_row(name, phone) %}
+<div class="pair">
+  <input name="contact_name" aria-label="Contact name" placeholder="Name" maxlength="60" value="{{ name }}">
+  <input name="contact_phone" aria-label="Contact phone" placeholder="Phone" type="tel" value="{{ phone }}">
+</div>
+{% endmacro %}
+
+{% macro faq_row(question, answer) %}
+<div class="pair faq">
+  <input name="faq_question" aria-label="Question" placeholder="Question" maxlength="200" value="{{ question }}">
+  <textarea name="faq_answer" aria-label="Answer" placeholder="Answer" maxlength="600">{{ answer }}</textarea>
+</div>
+{% endmacro %}
+
+{% macro visit_warning(count, link) %}
+{% if count > 0 %}
+<div class="errors" role="alert"><strong>{{ count }} upcoming {% if count == 1 %}visit is{% else %}visits are{% endif %} for a property that is now sold or hidden.</strong>
+  <p>Please contact the buyer.{% if link %} <a href="/dashboard/visits">See the visits</a>{% endif %}</p>
+</div>
+{% endif %}
 {% endmacro %}

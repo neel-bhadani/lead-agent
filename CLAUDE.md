@@ -21,7 +21,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Tests never call real APIs. Run cargo test after every step.
 - I know PHP/Laravel and I'm new to Rust. Explain simply, and list what you did not test.
 
-## Steps (1-6 are done)
+## Steps (1-7 are done)
 
 ### Step 6: web chat and dashboard (done)
 - axum server, started with: cargo run -- web. Keep terminal chat and report working.
@@ -37,7 +37,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - propose_site_visit and save_contact, with the booking rules in Rust.
 - New chat page with property and visit cards, and a dashboard with Overview, Leads, Visits and Alerts.
 
-### Step 7: customisation
+### Step 7: customisation (done)
 - A settings page in the dashboard for one builder: agent name, welcome message, tone, languages, locations, buyer questions, visit days and hours, holidays, alert contacts and FAQs.
 - A page to add and edit properties: flat, villa, plot, shop or office.
 - Normal columns: name, type, area, price, size, BHK (optional) and possession date.
@@ -83,7 +83,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - The page, or the start of the terminal chat, says that this is an AI assistant, so the AI doesn't repeat it. Every new channel must say it too.
 
 ## Tools and data
-- The tools are get_lead, search_projects, save_requirements, save_contact, propose_site_visit, book_site_visit and alert_human. There is no send_message tool: the AI's reply is the message.
+- The tools are get_lead, search_projects, get_project, save_requirements, save_contact, save_answer, propose_site_visit, book_site_visit and alert_human. There is no send_message tool: the AI's reply is the message.
 - src/tools.rs has the tools and their checks. src/store.rs has the LeadStore and SessionStore traits and plain types. src/sqlite.rs is the only file with SQL.
 - The lead id comes from our code. Never add a lead id to a tool's inputs.
 - [tool] and [ALERT] lines have only the lead number, the tool or reason, and the result. Never print names, phones, tool inputs or alert summaries there, and never put an input into a tool's error text.
@@ -91,9 +91,10 @@ The agent and tools must not know which mode is used. All data goes through inte
 - visit_booked alerts are sent by Rust code, in the same transaction as the visit. The AI must not send them.
 
 ## Booking a visit
-- propose_site_visit checks the project, date (from tomorrow) and time (10:00 to 18:00) and saves one pending visit per lead. A new proposal replaces the old one. Nothing is booked.
-- book_site_visit has no inputs. It books the pending visit only if it is under 24 hours old, a reply was sent after it, the buyer wrote again after that reply, and a name and phone are saved.
-- Rust can't tell whether the buyer's new message means yes. The AI decides that, so the visit card shows exactly what will be booked.
+- The buyer confirms once, as the last step: details, then name and phone, then the visit card, then the yes.
+- propose_site_visit checks the project, date (from tomorrow), the builder's visit days, hours and holidays, and that a name and phone are saved. It saves one pending visit per lead. A new proposal replaces the old one. Nothing is booked.
+- book_site_visit has no inputs. It books the pending visit only if it is under 24 hours old, a reply was sent after it, the buyer wrote again after that reply, and a name and phone are saved. Settings are checked again.
+- is_unclear in src/tools.rs refuses a booking when the buyer's message is a question or shows doubt. It only knows English, Hindi and Hindi in English letters. For everything else the AI decides if a message means yes, so the card shows exactly what will be booked.
 - A lead can have one upcoming visit per project. Changes to a booked visit go to a salesperson.
 
 ## Contact details
@@ -104,7 +105,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 ## Web chat and dashboard
 - src/chat.rs (ChatService) handles messages for any channel: length, 10 messages per minute, one at a time, a 90 second limit and friendly errors. It knows nothing about HTTP. WhatsApp must use it too.
 - src/web.rs has the routes and cookies. src/dashboard.rs has the login and the dashboard pages.
-- src/brand.rs has the builder name and main colour, the only place for them. CSS uses var(--main).
+- The builder name and main colour come from the settings. CSS uses var(--main) from /brand.css.
 - src/cards.rs has the cards. They are built from the database, never from the AI's text, and saved with the reply. Confirm and Change send a normal buyer message.
 - The lead comes only from the cookie, in current_lead in src/web.rs. The database keeps only a hash of the cookie.
 - The page calls POST /session before each message. A new browser gets its lead then, so opening the page alone creates no lead.
@@ -116,10 +117,34 @@ The agent and tools must not know which mode is used. All data goes through inte
 - The security headers block inline scripts and styles and other websites, so keep CSS and JavaScript in static/ files. No frontend framework.
 - The server listens on 127.0.0.1:3000 only.
 
+## Settings
+- src/settings.rs has the settings, their defaults and the visit day check. They are saved as JSON in one row. A new setting needs a default, so older saves still open.
+- They are read from the database for every buyer message and page, so changes work without a restart. Don't keep a copy in memory.
+- The AI gets them as one JSON block marked as information, between SYSTEM_INSTRUCTION and REMINDER in src/agent.rs. Never put a builder's text into those two, a tool description or a tool error. Tone is a fixed list.
+- Alert contacts never go to the AI or to buyers. Nothing is sent to them yet.
+- src/settings_page.rs checks the form. It refuses buyer questions about caste or religion and colours too light for white text.
+- The page always shows "AI assistant", whatever the builder writes as agent name or welcome message.
+- save_answer saves a buyer's answer to a builder's question in lead_answers, together with the question's text. A changed question is a new question, and the old answer stays on the lead page. Answers that mention caste or religion are refused.
+
+## Properties
+- src/projects.rs has the property types, custom fields and search rules. src/properties_page.rs has the pages.
+- None means unknown: the AI gets null and must say it doesn't have the detail.
+- BHK is only for flats and villas. Searching for those needs it; other types never do.
+- Custom fields are text, number, yes_no or list. The type can't change later. Only searchable fields can be used in search_projects. A property without a value never matches a search for it.
+- Cards show up to 4 custom features, the ones the buyer asked for first.
+- A property is Available, Sold or Hidden. Search, proposals and bookings only accept Available ones, and book_visit checks it again in its transaction.
+- get_project says that a Sold one is sold and returns up to 3 similar available ones (similar in src/projects.rs). It also finds a property by part of its name; propose_site_visit needs the full name.
+- A Hidden one gives the AI the same error as a name that doesn't exist. Never put its name in the prompt, a tool result or an error. visit_json removes it from the buyer's own visits.
+- Lead::pending_visit leaves out a visit whose property is no longer available. recent_proposal includes it, only to explain the refusal.
+- Upcoming visits for Sold or Hidden properties show a warning on Overview, Visits and the lead page. It is worked out on each page load, not saved.
+- A field with active = false is used nowhere: not by the AI, search, cards or the property form. Its values stay in project_fields, also when the property is saved.
+- Properties and fields can't be deleted, only hidden or switched off.
+- src/form.rs reads forms with repeated inputs.
+
 ## Database
 - SQLite with sqlx. DATABASE_URL is in .env; the default is sqlite://lead-agent.db.
 - Migrations are in migrations/ and run on start. Never edit one that has already run; add a new file.
-- SqliteStore::seed adds the fake lead and projects on start. It must stay safe to run twice. Lead 1 is for the terminal chat only.
+- SqliteStore::seed adds the fake lead and projects on start. Each group is added once (seeds table), so a renamed property doesn't come back. Lead 1 is for the terminal chat only.
 - All dates and times are India time.
 - Tests use a temporary database, never lead-agent.db.
 

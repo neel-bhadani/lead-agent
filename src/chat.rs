@@ -10,7 +10,7 @@ use chrono::NaiveDateTime;
 
 use crate::agent::{Agent, AgentError, AgentReply};
 use crate::llm::ChatModel;
-use crate::store::{ChatMessage, LeadStore, StoreError};
+use crate::store::{ChatMessage, LeadStore, SettingsStore, StoreError};
 use crate::tools::Toolbox;
 
 pub const MAX_MESSAGE_CHARS: usize = 1000;
@@ -125,7 +125,7 @@ pub struct ChatService<M, S> {
 impl<M, S> ChatService<M, S>
 where
     M: ChatModel + Clone + 'static,
-    S: LeadStore + Clone + 'static,
+    S: LeadStore + SettingsStore + Clone + 'static,
 {
     pub fn new(model: M, store: S, clock: fn() -> NaiveDateTime) -> Self {
         Self {
@@ -231,7 +231,7 @@ where
 
 /// Loads the chat from the database for every message, the way a PHP request
 /// starts fresh each time.
-async fn answer<M: ChatModel, S: LeadStore>(
+async fn answer<M: ChatModel, S: LeadStore + SettingsStore>(
     model: M,
     toolbox: Toolbox<S>,
     clock: fn() -> NaiveDateTime,

@@ -1,0 +1,86 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Settings{% endblock %}
+{% block content %}
+<h1>Settings</h1>
+{% call ui::messages(errors, saved) %}{% endcall %}
+<form class="edit" method="post" action="/dashboard/settings">
+  <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+
+  <fieldset>
+    <legend>Your brand</legend>
+    <div class="fields">
+      <label>Builder name <input name="builder_name" maxlength="60" required value="{{ form.builder_name }}"></label>
+      <label>Main colour <input name="main_colour" type="color" value="{{ form.main_colour }}"></label>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Assistant</legend>
+    <div class="fields">
+      <label>Agent name <span class="hint">Can be empty. Shown next to "AI assistant".</span>
+        <input name="agent_name" maxlength="40" value="{{ form.agent_name }}"></label>
+      <label>Tone <span class="hint">How replies sound to the buyer.</span>
+        <select name="tone">
+          {% for tone in tones %}<option value="{{ tone.key() }}"{% if form.tone == tone.key() %} selected{% endif %}>{{ tone.label() }}</option>
+          {% endfor %}
+        </select></label>
+      <label class="wide">Welcome message <textarea name="welcome_message" maxlength="500" required>{{ form.welcome_message }}</textarea></label>
+      <label>Languages <span class="hint">One per line</span> <textarea name="languages" required>{{ form.languages }}</textarea></label>
+      <label>Locations <span class="hint">Where you build, one per line</span> <textarea name="locations">{{ form.locations }}</textarea></label>
+      <label class="wide">Buyer questions <span class="hint">Extra questions to ask when it fits the chat, one per line. Answers are shown on the lead page.</span>
+        <textarea name="buyer_questions">{{ form.buyer_questions }}</textarea></label>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Site visits</legend>
+    <div class="fields">
+      <div class="days" role="group" aria-label="Visit days">
+        {% for day in days %}<label class="check"><input type="checkbox" name="visit_day" value="{{ loop.index0 }}"{% if form.visit_days[loop.index0] %} checked{% endif %}> {{ day }}</label>
+        {% endfor %}
+      </div>
+      <label>First visit <input name="visit_from" type="time" required value="{{ form.visit_from }}"></label>
+      <label>Last visit <input name="visit_to" type="time" required value="{{ form.visit_to }}"></label>
+      <div class="wide">
+        <p><strong>Holidays</strong> <span class="hint">No visits on these days. Clear a date to remove it.</span></p>
+        <div class="fields" data-list>
+          {% for day in form.holidays %}<input name="holiday" type="date" aria-label="Holiday" value="{{ day }}">
+          {% endfor %}<input name="holiday" type="date" aria-label="Holiday">
+        </div>
+        <button type="button" class="link" data-add>Add another holiday</button>
+      </div>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>FAQs</legend>
+    <div class="fields">
+      <div class="wide">
+        <p class="hint">The assistant uses these to answer buyers. Clear both boxes to remove one.</p>
+        <div class="rows" data-list>
+          {% for (question, answer) in form.faqs %}{% call ui::faq_row(question, answer) %}{% endcall %}{% endfor %}
+          {% call ui::faq_row("", "") %}{% endcall %}
+        </div>
+        <button type="button" class="link" data-add>Add another FAQ</button>
+      </div>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Alert contacts</legend>
+    <div class="fields">
+      <div class="wide">
+        <p class="hint">Your sales team. Buyers never see this. Nothing is sent to these phones yet: alerts are on the Alerts page.</p>
+        <div class="rows" data-list>
+          {% for (name, phone) in form.alert_contacts %}{% call ui::contact_row(name, phone) %}{% endcall %}{% endfor %}
+          {% call ui::contact_row("", "") %}{% endcall %}
+        </div>
+        <button type="button" class="link" data-add>Add another contact</button>
+      </div>
+    </div>
+  </fieldset>
+
+  <div class="actions"><button>Save settings</button></div>
+</form>
+{% endblock %}

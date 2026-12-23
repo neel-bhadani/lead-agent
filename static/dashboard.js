@@ -13,3 +13,14 @@ document.addEventListener("submit", (event) => {
 window.addEventListener("pagehide", () => {
   sessionStorage.setItem(key, JSON.stringify({ top: window.scrollY, keep }));
 });
+
+// "Add another" copies the empty row at the end of a list. Without JavaScript there
+// is always one empty row, and saving adds the next one.
+document.addEventListener("click", (event) => {
+  const list = event.target.closest("[data-add]")?.parentElement.querySelector("[data-list]");
+  if (!list) return;
+  const row = list.lastElementChild.cloneNode(true);
+  for (const input of row.querySelectorAll("input, textarea")) input.value = "";
+  list.append(row);
+  row.querySelector("input, textarea").focus();
+});

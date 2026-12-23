@@ -17,12 +17,12 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::agent::AgentReply;
-use crate::brand::{self, BUILDER_NAME};
 use crate::chat::{ChatError, ChatService, RecentTimes, lock};
 use crate::dashboard::{self, Dashboard};
 use crate::llm::ChatModel;
-use crate::store::{LeadStore, Sender, SessionStore, StoreError};
+use crate::store::{LeadStore, PropertyStore, Sender, SessionStore, SettingsStore, StoreError};
 use crate::token;
+use crate::{properties_page, settings_page};
 
 /// The `__Host-` start makes browsers insist on HTTPS and this exact website.
 const CHAT_COOKIE: &str = "__Host-chat";
@@ -31,6 +31,9 @@ const CHAT_COOKIE: &str = "__Host-chat";
 const MAX_NEW_VISITORS_PER_MINUTE: usize = 30;
 /// Far more than the longest allowed message needs.
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
+
+/// Many long FAQs in Hindi need much more, because of how forms are sent.
+const MAX_SETTINGS_BYTES: usize = 512 * 1024;
 
 /// Only our own files may run or load. Even if some unsafe text got into a page,
 /// the browser would refuse to run it as a script.
@@ -41,8 +44,11 @@ frame-ancestors 'none'";
 /// Short names for what every page function below needs.
 pub trait WebModel: ChatModel + Clone + 'static {}
 impl<T: ChatModel + Clone + 'static> WebModel for T {}
-pub trait WebStore: LeadStore + SessionStore + Clone + 'static {}
-impl<T: LeadStore + SessionStore + Clone + 'static> WebStore for T {}
+pub trait WebStore:
+    LeadStore + SettingsStore + PropertyStore + SessionStore + Clone + 'static
+{
+}
+impl<T: LeadStore + SettingsStore + PropertyStore + SessionStore + Clone + 'static> WebStore for T {}
 
 /// Everything the pages need. Shared by all requests, unlike in PHP.
 pub struct App<M, S> {
@@ -58,8 +64,8 @@ where
     S: WebStore,
 {
     let mut routes = Router::new()
-        .route("/", get(chat_page))
-        .route("/brand.css", get(|| async { file(CSS, brand::css()) }))
+        .route("/", get(chat_page::<M, S>))
+        .route("/brand.css", get(brand_css::<M, S>))
         .route(
             "/style.css",
             get(|| async { file(CSS, include_str!("../static/style.css")) }),
@@ -97,6 +103,32 @@ where
                 "/dashboard/alerts/{id}/done",
                 post(dashboard::alert_done::<M, S>),
             )
+            .route(
+                "/dashboard/properties",
+                get(properties_page::list::<M, S>).post(properties_page::create::<M, S>),
+            )
+            .route(
+                "/dashboard/properties/new",
+                get(properties_page::new::<M, S>),
+            )
+            .route(
+                "/dashboard/properties/{id}",
+                get(properties_page::edit::<M, S>).post(properties_page::update::<M, S>),
+            )
+            .route(
+                "/dashboard/properties/features",
+                get(properties_page::features::<M, S>).post(properties_page::add_feature::<M, S>),
+            )
+            .route(
+                "/dashboard/properties/features/{id}",
+                post(properties_page::update_feature::<M, S>),
+            )
+            .route(
+                "/dashboard/settings",
+                get(settings_page::show::<M, S>)
+                    .post(settings_page::save::<M, S>)
+                    .layer(DefaultBodyLimit::max(MAX_SETTINGS_BYTES)),
+            )
             .route("/dashboard/login", post(dashboard::log_in::<M, S>))
             .route("/dashboard/logout", post(dashboard::log_out::<M, S>));
     }
@@ -127,16 +159,32 @@ fn file(kind: &'static str, content: impl IntoResponse) -> impl IntoResponse {
 #[derive(Template)]
 #[template(path = "chat.html")]
 struct ChatPage {
-    brand: &'static str,
+    brand: String,
+    initial: char,
+    agent_name: String,
+    welcome: String,
 }
 
-async fn chat_page() -> Response {
-    dashboard::page(
-        StatusCode::OK,
-        ChatPage {
-            brand: BUILDER_NAME,
-        },
-    )
+async fn chat_page<M: WebModel, S: WebStore>(State(app): State<Arc<App<M, S>>>) -> Response {
+    let settings = match app.chat.store.settings().await {
+        Ok(settings) => settings,
+        Err(error) => return dashboard::problem(&error),
+    };
+    let template = ChatPage {
+        initial: settings.initial(),
+        brand: settings.builder_name,
+        agent_name: settings.agent_name,
+        welcome: settings.welcome_message,
+    };
+    dashboard::page(StatusCode::OK, template)
+}
+
+/// The builder's main colour.
+async fn brand_css<M: WebModel, S: WebStore>(State(app): State<Arc<App<M, S>>>) -> Response {
+    match app.chat.store.settings().await {
+        Ok(settings) => file(CSS, settings.css()).into_response(),
+        Err(error) => dashboard::problem(&error),
+    }
 }
 
 /// CSRF protection for every form and button. Browsers say in this header where a
@@ -346,7 +394,7 @@ mod tests {
     use crate::chat::testing::{FakeAi, fixed_time};
     use crate::sqlite::SqliteStore;
     use crate::sqlite::testing::{open_in, temp_dir};
-    use crate::store::{Contact, Requirements};
+    use crate::store::{self, Contact, Requirements};
     use axum::body::{Body, to_bytes};
     use serde_json::Value;
     use tempfile::TempDir;
@@ -697,6 +745,7 @@ mod tests {
         let cookie = site.new_visitor().await;
         site.say(&cookie, bad).await;
         let wants = Requirements {
+            kind: None,
             area: Some(bad.to_string()),
             bhk: Some(2),
             max_price_lakh: Some(90),
@@ -744,7 +793,18 @@ mod tests {
     #[tokio::test]
     async fn every_dashboard_page_needs_a_login() {
         let site = site().await;
-        for path in ["", "/leads", "/leads/1", "/visits", "/alerts"] {
+        for path in [
+            "",
+            "/leads",
+            "/leads/1",
+            "/visits",
+            "/alerts",
+            "/properties",
+            "/properties/new",
+            "/properties/1",
+            "/properties/features",
+            "/settings",
+        ] {
             let page = site.get(&format!("/dashboard{path}"), "").await;
             assert_eq!(page.status, StatusCode::UNAUTHORIZED, "{path}");
             assert!(!page.body.contains("Test Buyer"));
@@ -815,7 +875,10 @@ mod tests {
             "area": "Baner",
             "kind": "Flat",
             "bhk": "2 BHK",
-            "price": "₹85 lakh"
+            "price": "₹85 lakh",
+            "size": null,
+            "possession": null,
+            "features": []
         }]);
         assert_eq!(answer["reply"]["cards"], cards);
         let history = site.get("/messages", &cookie).await.body;
@@ -829,14 +892,14 @@ mod tests {
         let cookie = site.new_visitor().await;
         let visits = async || site.store.count("SELECT COUNT(*) FROM site_visits").await;
 
+        let answer = site.say(&cookie, "propose").await.body;
+        assert!(answer.contains("\"cards\":[]") && answer.contains("\"pending\":false")); // no phone
+
+        site.say(&cookie, "contact").await;
         let answer = site.say(&cookie, "propose and book").await.body;
         assert!(answer.contains("pending_visit") && answer.contains("\"pending\":true"));
         assert_eq!(visits().await, 0); // same message
 
-        site.say(&cookie, "book").await;
-        assert_eq!(visits().await, 0); // no phone
-
-        site.say(&cookie, "contact").await;
         let answer = site.say(&cookie, "book").await.body;
         assert_eq!(visits().await, 1);
         assert!(answer.contains("\"pending\":false"));
@@ -862,5 +925,356 @@ mod tests {
         let other = site.new_visitor().await;
         let answer = site.say_with_id(&other, "Namaste", "b").await;
         assert!(answer.body.contains("You said: Namaste"));
+    }
+
+    // Settings and properties
+
+    /// Turns inputs into the text that a browser sends for a form.
+    fn encode(inputs: &[(&str, &str)]) -> String {
+        let encode = |text: &str| -> String {
+            text.bytes()
+                .map(|byte| match byte {
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => (byte as char).to_string(),
+                    _ => format!("%{byte:02X}"),
+                })
+                .collect()
+        };
+        let pairs: Vec<_> = inputs
+            .iter()
+            .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
+            .collect();
+        pairs.join("&")
+    }
+
+    /// The Settings form with everything filled in. `changes` replace single inputs.
+    fn settings_form(csrf: &str, changes: &[(&str, &str)]) -> String {
+        let mut inputs = vec![
+            ("csrf", csrf),
+            ("builder_name", "Test Builders"),
+            ("main_colour", "#1d4e89"),
+            ("agent_name", "Tara"),
+            ("welcome_message", "Namaste! How can I help?"),
+            ("tone", "formal"),
+            ("languages", "English\nMarathi"),
+            ("locations", "Baner"),
+            ("buyer_questions", "When do you want to move in?"),
+            ("visit_day", "0"),
+            ("visit_day", "3"),
+            ("visit_from", "11:00"),
+            ("visit_to", "17:00"),
+            ("holiday", "2026-12-25"),
+            ("holiday", ""),
+            ("contact_name", "Ravi Test"),
+            ("contact_phone", "98000 00099"),
+            ("faq_question", "Do you have a loan desk?"),
+            ("faq_answer", "Yes, at the site office."),
+        ];
+        for (name, value) in changes {
+            inputs.retain(|(input, _)| input != name);
+            inputs.push((name, value));
+        }
+        encode(&inputs)
+    }
+
+    #[tokio::test]
+    async fn saved_settings_apply_at_once() {
+        let site = site().await;
+        let visitor = site.new_visitor().await;
+        site.say(&visitor, "contact").await;
+        let cookie = site.log_in(PASSWORD).await.cookie();
+        let csrf = site.csrf(&cookie).await;
+
+        let answer = site
+            .submit("/dashboard/settings", &cookie, settings_form(&csrf, &[]))
+            .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER);
+
+        let saved = site.store.settings().await.unwrap();
+        assert_eq!(saved.languages, ["English", "Marathi"]);
+        assert_eq!(saved.day_names(), ["Monday", "Thursday"]);
+        assert_eq!(saved.holidays.len(), 1);
+        assert_eq!(saved.alert_contacts[0].phone, "+919800000099");
+
+        // The same running server uses them for the page, the AI and the checks.
+        let page = site.get("/", "").await.body;
+        for part in ["Test Builders", "Tara", "Namaste!", "AI assistant"] {
+            assert!(page.contains(part), "{part} is missing");
+        }
+        assert!(site.get("/brand.css", "").await.body.contains("#1d4e89"));
+        site.say(&visitor, "propose").await; // for Wednesday, which is now closed
+        assert!(
+            lock(&site.ai.seen)
+                .last()
+                .unwrap()
+                .contains("no visits on Wednesday")
+        );
+        let prompt = lock(&site.ai.seen)[0].clone();
+        assert!(!prompt.contains("loan desk"));
+        let prompt = lock(&site.ai.seen).last().unwrap().clone();
+        assert!(prompt.contains("loan desk") && prompt.contains("Marathi"));
+
+        // Alert contacts are private.
+        assert!(!page.contains("Ravi") && !prompt.contains("Ravi"));
+        assert!(!prompt.contains("00099"));
+    }
+
+    #[tokio::test]
+    async fn wrong_settings_are_not_saved_and_the_form_keeps_what_was_typed() {
+        let site = site().await;
+        let cookie = site.log_in(PASSWORD).await.cookie();
+        let csrf = site.csrf(&cookie).await;
+        let before = site.store.settings().await;
+        let changes = [
+            ("buyer_questions", "What is your religion?"),
+            ("main_colour", "#ffff00"),
+            ("faq_answer", "</textarea><script>alert(1)</script>"),
+        ];
+
+        let form = settings_form(&csrf, &changes);
+        let answer = site.submit("/dashboard/settings", &cookie, form).await;
+
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(answer.body.contains("caste or religion"));
+        assert!(answer.body.contains("must be darker"));
+        assert!(answer.body.contains("What is your religion?"));
+        assert!(!answer.body.contains("<script>"));
+        assert_eq!(site.store.settings().await, before);
+
+        for (path, csrf) in [("settings", "wrong"), ("properties", "")] {
+            let path = format!("/dashboard/{path}");
+            let answer = site.submit(&path, &cookie, settings_form(csrf, &[])).await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(site.store.settings().await, before);
+    }
+
+    #[tokio::test]
+    async fn long_settings_in_hindi_are_accepted() {
+        let site = site().await;
+        let cookie = site.log_in(PASSWORD).await.cookie();
+        let csrf = site.csrf(&cookie).await;
+        let answer = "अ".repeat(600);
+        let mut form = settings_form(&csrf, &[]);
+        for _ in 0..39 {
+            let faq = encode(&[("faq_question", "Question"), ("faq_answer", &answer)]);
+            form = format!("{form}&{faq}");
+        }
+
+        let answer = site.submit("/dashboard/settings", &cookie, form).await;
+
+        assert_eq!(answer.status, StatusCode::SEE_OTHER);
+        assert_eq!(site.store.settings().await.unwrap().faqs.len(), 40);
+    }
+
+    #[tokio::test]
+    async fn a_builder_can_add_a_feature_and_a_property_that_buyers_find() {
+        let site = site().await;
+        let visitor = site.new_visitor().await;
+        let cookie = site.log_in(PASSWORD).await.cookie();
+        let csrf = site.csrf(&cookie).await;
+        let csrf = ("csrf", csrf.as_str());
+
+        let form = encode(&[
+            csrf,
+            ("name", "Solar <b>panels</b>"),
+            ("kind", "yes_no"),
+            ("searchable", "yes"),
+        ]);
+        let answer = site
+            .submit("/dashboard/properties/features", &cookie, form.clone())
+            .await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER);
+        let again = site
+            .submit("/dashboard/properties/features", &cookie, form)
+            .await;
+        assert!(again.body.contains("already used"));
+        let field = site.store.custom_fields().await.unwrap().pop().unwrap();
+        let field_input = format!("field_{}", field.id);
+
+        let wrong = encode(&[
+            csrf,
+            ("name", "demo lake view"),
+            ("status", "Available"),
+            ("kind", "Plot"),
+            ("area", "Baner"),
+            ("price_lakh", "80"),
+        ]);
+        let answer = site.submit("/dashboard/properties", &cookie, wrong).await;
+        assert!(answer.body.contains("already used"));
+        let wrong = encode(&[csrf, ("name", "Demo X"), ("kind", "Plot"), ("bhk", "2")]);
+        let answer = site.submit("/dashboard/properties", &cookie, wrong).await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+        for part in [
+            "Area is needed",
+            "Price must be",
+            "leave it empty",
+            "Choose a status",
+            "Demo X",
+        ] {
+            assert!(answer.body.contains(part), "{part} is missing");
+        }
+
+        let form = encode(&[
+            csrf,
+            ("name", "Demo Solar Flats"),
+            ("status", "Available"),
+            ("kind", "Flat"),
+            ("area", "Baner"),
+            ("bhk", "2"),
+            ("price_lakh", "75"),
+            ("size_sqft", "980"),
+            ("possession_date", "2027-05-01"),
+            (&field_input, "yes"),
+        ]);
+        let answer = site.submit("/dashboard/properties", &cookie, form).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER);
+
+        // The buyer sees it at once, cheapest first, with the new feature.
+        let answer = site.say(&visitor, "search").await.body;
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        let card = &answer["reply"]["cards"][0];
+        assert_eq!(card["name"], "Demo Solar Flats");
+        assert_eq!(card["size"], "980 sq ft");
+        assert_eq!(card["possession"], "1 May 2027");
+        assert_eq!(card["features"], json!(["Solar <b>panels</b>"]));
+
+        for path in ["properties", "properties/11", "properties/features"] {
+            let page = site.get(&format!("/dashboard/{path}"), &cookie).await;
+            assert_eq!(page.status, StatusCode::OK);
+            assert!(!page.body.contains("<b>panels"), "{path}");
+        }
+        let missing = site.get("/dashboard/properties/99", &cookie).await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_sold_property_leaves_the_chat_and_warns_about_booked_visits() {
+        let site = site().await;
+        let booked = site.new_visitor().await;
+        for text in ["contact", "propose", "book"] {
+            site.say(&booked, text).await;
+        }
+        let pending = site.new_visitor().await;
+        site.say(&pending, "contact").await;
+        site.say(&pending, "propose").await;
+        assert!(
+            site.get("/messages", &pending)
+                .await
+                .body
+                .contains("\"pending\":true")
+        );
+        let cookie = site.log_in(PASSWORD).await.cookie();
+        let csrf = site.csrf(&cookie).await;
+        let warning = "Please contact the buyer";
+        let pages = ["", "/visits", "/leads/2"].map(|path| format!("/dashboard{path}"));
+        for path in &pages {
+            assert!(
+                !site.get(path, &cookie).await.body.contains(warning),
+                "{path}"
+            );
+        }
+
+        for status in ["Sold", "Hidden"] {
+            let form = encode(&[
+                ("csrf", csrf.as_str()),
+                ("name", "Demo Green Heights"),
+                ("status", status),
+                ("kind", "Flat"),
+                ("area", "Baner"),
+                ("bhk", "2"),
+                ("price_lakh", "85"),
+            ]);
+            let answer = site.submit("/dashboard/properties/1", &cookie, form).await;
+            assert_eq!(answer.status, StatusCode::SEE_OTHER);
+
+            for path in &pages {
+                assert!(
+                    site.get(path, &cookie).await.body.contains(warning),
+                    "{path}"
+                );
+            }
+            let list = site.get("/dashboard/properties", &cookie).await.body;
+            assert!(list.contains(&format!("<span class=\"badge\">{status}</span>")));
+            // Nobody finds it any more, and Confirm is gone.
+            let answer = site.say(&booked, "search").await.body;
+            assert!(!answer.contains("Demo Green Heights"));
+            let chat = site.get("/messages", &pending).await.body;
+            assert!(chat.contains("\"pending\":false"));
+        }
+        site.say(&pending, "book").await;
+        let visits = site.store.count("SELECT COUNT(*) FROM site_visits").await;
+        assert_eq!(visits, 1);
+    }
+
+    #[tokio::test]
+    async fn answers_are_on_the_lead_page_even_if_the_question_changes() {
+        let site = site().await;
+        let visitor = site.new_visitor().await;
+        site.say(&visitor, "Hi").await;
+        let answer = store::Answer {
+            question: "Which floor?".to_string(),
+            answer: "<b>Top</b>".to_string(),
+        };
+        site.store.save_answer(2, &answer).await.unwrap();
+        let cookie = site.log_in(PASSWORD).await.cookie();
+        let csrf = site.csrf(&cookie).await;
+        let form = settings_form(&csrf, &[]); // has only another question
+        site.submit("/dashboard/settings", &cookie, form).await;
+
+        let page = site.get("/dashboard/leads/2", &cookie).await.body;
+
+        for part in [
+            "Which floor?",
+            "Top",
+            "When do you want to move in?",
+            "Not answered yet",
+        ] {
+            assert!(page.contains(part), "{part} is missing");
+        }
+        assert!(!page.contains("<b>Top"));
+        let other = site.get("/dashboard/leads/1", &cookie).await.body;
+        assert!(!other.contains("Which floor?"));
+    }
+
+    #[tokio::test]
+    async fn a_feature_can_be_switched_off_and_on_without_losing_values() {
+        let site = site().await;
+        let cookie = site.log_in(PASSWORD).await.cookie();
+        let csrf = site.csrf(&cookie).await;
+        let fields = site.store.custom_fields().await.unwrap();
+        let garden = fields.iter().find(|f| f.name == "Garden").unwrap();
+        let input = format!("field_{}", garden.id);
+        let villa = "/dashboard/properties/7";
+        let switch = async |on: bool| {
+            let mut form = vec![("csrf", csrf.as_str()), ("name", "Garden")];
+            form.extend(on.then_some(("active", "yes")));
+            let path = format!("/dashboard/properties/features/{}", garden.id);
+            let answer = site.submit(&path, &cookie, encode(&form)).await;
+            assert_eq!(answer.status, StatusCode::SEE_OTHER);
+        };
+        let save_villa = async || {
+            let form = encode(&[
+                ("csrf", csrf.as_str()),
+                ("name", "Demo Orchard Villa"),
+                ("status", "Available"),
+                ("kind", "Villa"),
+                ("area", "Baner"),
+                ("price_lakh", "275"),
+            ]);
+            let answer = site.submit(villa, &cookie, form).await;
+            assert_eq!(answer.status, StatusCode::SEE_OTHER);
+        };
+        assert!(site.get(villa, &cookie).await.body.contains(&input));
+
+        switch(false).await;
+        assert!(!site.get(villa, &cookie).await.body.contains(&input));
+        save_villa().await;
+        switch(true).await;
+        // This form was opened while the feature was off, so it doesn't have the input.
+        save_villa().await;
+
+        let project = site.store.find_project("Demo Orchard Villa").await;
+        let features = project.unwrap().unwrap().features;
+        assert!(features.iter().any(|f| f.field.id == garden.id));
     }
 }

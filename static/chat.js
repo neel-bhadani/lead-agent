@@ -34,9 +34,15 @@ function propertyCard(card) {
   box.append(
     element("h2", "", card.name),
     element("p", "muted", card.area),
-    element("p", "", `${card.bhk} ${card.kind}`),
+    element("p", "", [card.bhk, card.kind].filter(Boolean).join(" ") + (card.size ? `, ${card.size}` : "")),
     element("p", "price", card.price),
   );
+  if (card.possession) box.append(element("p", "", `Possession: ${card.possession}`));
+  if (card.features?.length) {
+    const list = element("ul", "features");
+    for (const feature of card.features) list.append(element("li", "", feature));
+    box.append(list);
+  }
   return box;
 }
 
@@ -54,7 +60,7 @@ function visitCard(card) {
     element("h2", "", card.project_name),
     element("p", "", card.date),
     element("p", "", card.time),
-    element("p", "waiting", "Not booked yet. Please confirm."),
+    element("p", "waiting", "Not booked yet"),
     buttons,
   );
   return box;

@@ -6,14 +6,72 @@ use serde_json::{Value, json};
 
 use crate::cards::Card;
 use crate::llm::{Tool, ToolCall, ToolResult};
-use crate::store::{Contact, Lead, LeadStore, NewAlert, Requirements, StoreError, Visit};
+use crate::projects::{
+    Availability, CustomField, FeatureWish, FieldKind, Kind, Project, Search, Wish, same, similar,
+};
+use crate::settings::{Settings, is_forbidden};
+use crate::store::{
+    Answer, Contact, Lead, LeadStore, NewAlert, Requirements, SettingsStore, StoreError, Visit,
+};
 
 const MAX_BHK: u64 = 10;
 /// 100 crore. A bigger number usually means the AI sent rupees instead of lakh.
 const MAX_BUDGET_LAKH: u64 = 10_000;
 const MAX_NAME_CHARS: usize = 100;
-const FIRST_VISIT: NaiveTime = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
-const LAST_VISIT: NaiveTime = NaiveTime::from_hms_opt(18, 0, 0).unwrap();
+const MAX_ANSWER_CHARS: usize = 300;
+/// A shorter part of a name could mean almost any property.
+const MIN_NAME_PART: usize = 4;
+/// Also used for Hidden properties, so the AI can't tell that they exist.
+const NO_SUCH_PROJECT: &str =
+    "There is no project with that name. Use an exact name from search_projects.";
+/// Words that make a message a question or show doubt, in English, Hindi and Hindi
+/// in English letters. Then we never book, even if the AI wants to. A wrong guess here
+/// only means that the buyer is asked again.
+const UNCLEAR_WORDS: [&str; 40] = [
+    "what",
+    "how",
+    "which",
+    "why",
+    "who",
+    "when",
+    "where",
+    "maybe",
+    "perhaps",
+    "think",
+    "later",
+    "wait",
+    "unsure",
+    "cancel",
+    "don't",
+    "dont",
+    "kya",
+    "kyu",
+    "kyun",
+    "kitna",
+    "kitne",
+    "kab",
+    "kahan",
+    "kaise",
+    "kaun",
+    "shayad",
+    "sochna",
+    "sochke",
+    "baad",
+    "ruko",
+    "nahi",
+    "क्या",
+    "क्यों",
+    "कितना",
+    "कब",
+    "कहाँ",
+    "कैसे",
+    "शायद",
+    "बाद",
+    "नहीं",
+];
+/// These only count at the start, as in "Is there parking" or "No, thanks".
+const UNCLEAR_FIRST_WORDS: [&str; 8] = ["is", "are", "does", "do", "has", "any", "no", "not"];
+const UNCLEAR_PHRASES: [&str; 4] = ["not sure", "let me", "hold on", "not now"];
 
 /// Sent by our code with every booking, never by the AI.
 pub const VISIT_BOOKED: &str = "visit_booked";
@@ -51,17 +109,25 @@ pub struct Toolbox<S> {
     pub lead_id: u32,
 }
 
-impl<S: LeadStore> Toolbox<S> {
+impl<S: LeadStore + SettingsStore> Toolbox<S> {
     /// Runs the tool the AI asked for. A mistake by the AI becomes an error it
     /// can read and fix, not a crash. Also returns cards to show the buyer.
-    pub async fn run(&self, call: ToolCall, now: NaiveDateTime) -> (ToolResult, Vec<Card>) {
+    /// `buyer_text` is the message being answered.
+    pub async fn run(
+        &self,
+        call: ToolCall,
+        now: NaiveDateTime,
+        buyer_text: &str,
+    ) -> (ToolResult, Vec<Card>) {
         let result = match call.name.as_str() {
             "get_lead" => self.get_lead(now).await,
             "search_projects" => self.search(&call.args).await,
+            "get_project" => self.get_project(&call.args).await,
             "save_requirements" => self.save_requirements(&call.args).await,
             "save_contact" => self.save_contact(&call.args).await,
+            "save_answer" => self.save_answer(&call.args).await,
             "propose_site_visit" => self.propose_site_visit(&call.args, now).await,
-            "book_site_visit" => self.book_site_visit(now).await,
+            "book_site_visit" => self.book_site_visit(now, buyer_text).await,
             "alert_human" => self.alert_human(&call.args, now).await,
             _ => Err("There is no tool with that name.".to_string()),
         };
@@ -93,15 +159,33 @@ impl<S: LeadStore> Toolbox<S> {
     }
 
     async fn search(&self, args: &Value) -> Result<Success, String> {
+        let kind = optional(&args["type"], parse_kind)?;
         let area = parse_area(&args["area"])?;
-        let bhk = parse_bhk(&args["bhk"])?;
+        let bhk = optional(&args["bhk"], parse_bhk)?;
         let max_price_lakh = parse_budget(&args["max_price_lakh"])?;
+        // Plots, shops and offices have no BHK, so a saved one doesn't count for them.
+        let bhk = bhk.filter(|_| kind.is_none_or(|kind| kind.has_bhk()));
+        if bhk.is_none() && kind.is_none_or(|kind| kind.has_bhk()) {
+            return Err(
+                "Ask the buyer for the type of property. For a flat or villa, bhk is needed too."
+                    .to_string(),
+            );
+        }
+        let fields = self.store.custom_fields().await.map_err(database_error)?;
+        let search = Search {
+            kind,
+            area,
+            bhk,
+            max_price_lakh,
+            features: parse_wishes(&args["features"], &fields)?,
+        };
 
         let matches = self
             .store
-            .search_projects(&area, bhk, max_price_lakh)
+            .search_projects(&search)
             .await
             .map_err(database_error)?;
+        let wanted: Vec<u32> = search.features.iter().map(|wish| wish.field_id).collect();
         let note = match matches.len() {
             1 => "1 match".to_string(),
             count => format!("{count} matches"),
@@ -109,24 +193,82 @@ impl<S: LeadStore> Toolbox<S> {
 
         Ok(Success {
             note,
-            cards: matches.iter().map(Card::property).collect(),
-            output: json!({ "matches": matches }),
+            cards: matches
+                .iter()
+                .map(|project| Card::property(project, &wanted))
+                .collect(),
+            output: json!({ "matches": matches.iter().map(project_json).collect::<Vec<_>>() }),
         })
+    }
+
+    /// All saved details of one property, to answer the buyer's questions. For a sold
+    /// one it returns only that it is sold, with similar ones that are available.
+    async fn get_project(&self, args: &Value) -> Result<Success, String> {
+        let project = match self.find_project(args).await {
+            Ok(project) => project,
+            Err(error) => self.find_by_part(args).await?.ok_or(error)?,
+        };
+        if project.status == Availability::Available {
+            return Ok(Success::new("found", project_json(&project)));
+        }
+
+        let budget = self.lead().await.map_err(database_error)?.requirements;
+        let all = self.store.all_projects().await.map_err(database_error)?;
+        let similar = similar(&project, all, budget.max_price_lakh);
+        Ok(Success {
+            note: format!("sold, {} similar", similar.len()),
+            cards: similar.iter().map(|p| Card::property(p, &[])).collect(),
+            output: json!({
+                "name": project.name,
+                "type": project.kind.name(),
+                "area": project.area,
+                "property_status": project.status.name(),
+                "similar_available": similar.iter().map(project_json).collect::<Vec<_>>(),
+            }),
+        })
+    }
+
+    /// The property with this exact name. A Hidden one counts as not found.
+    async fn find_project(&self, args: &Value) -> Result<Project, String> {
+        let wanted = args["project_name"].as_str().unwrap_or_default();
+        self.store
+            .find_project(wanted)
+            .await
+            .map_err(database_error)?
+            .filter(|project| project.status != Availability::Hidden)
+            .ok_or(NO_SUCH_PROJECT.to_string())
+    }
+
+    /// Buyers often write "Lake View" for "Demo Lake View". The AI can't look up the
+    /// full name of a sold one, because a search doesn't return it. Only used to answer
+    /// questions, and only if exactly one property fits.
+    async fn find_by_part(&self, args: &Value) -> Result<Option<Project>, String> {
+        let wanted = one_line(args["project_name"].as_str().unwrap_or_default()).to_lowercase();
+        if wanted.chars().count() < MIN_NAME_PART {
+            return Ok(None);
+        }
+        let mut found = self.store.all_projects().await.map_err(database_error)?;
+        found.retain(|project| {
+            project.status != Availability::Hidden && project.name.to_lowercase().contains(&wanted)
+        });
+        Ok(if found.len() == 1 { found.pop() } else { None })
     }
 
     async fn save_requirements(&self, args: &Value) -> Result<Success, String> {
         // Check everything first, so one wrong field means nothing is saved.
+        let kind = optional(&args["type"], parse_kind)?;
         let area = optional(&args["area"], parse_area)?;
         let bhk = optional(&args["bhk"], parse_bhk)?;
         let max_price_lakh = optional(&args["max_price_lakh"], parse_budget)?;
 
-        if area.is_none() && bhk.is_none() && max_price_lakh.is_none() {
-            return Err("Give at least one of area, bhk or max_price_lakh.".to_string());
+        if kind.is_none() && area.is_none() && bhk.is_none() && max_price_lakh.is_none() {
+            return Err("Give at least one of type, area, bhk or max_price_lakh.".to_string());
         }
 
         // A new value replaces the old one. A missing value keeps the old one.
         let old = self.lead().await.map_err(database_error)?.requirements;
         let wants = Requirements {
+            kind: kind.or(old.kind),
             area: area.or(old.area),
             bhk: bhk.or(old.bhk),
             max_price_lakh: max_price_lakh.or(old.max_price_lakh),
@@ -164,20 +306,47 @@ impl<S: LeadStore> Toolbox<S> {
         Ok(Success::new("saved", json!({ "saved_contact": contact })))
     }
 
+    /// Saves the answer to one of the builder's own questions.
+    async fn save_answer(&self, args: &Value) -> Result<Success, String> {
+        let settings = self.store.settings().await.map_err(database_error)?;
+        let asked = args["question"].as_str().unwrap_or_default();
+        let question = settings
+            .buyer_questions
+            .into_iter()
+            .find(|question| same(question, asked))
+            .ok_or("question must be copied exactly from buyer_questions.")?;
+        let answer = one_line(args["answer"].as_str().unwrap_or_default());
+        if answer.is_empty() || answer.chars().count() > MAX_ANSWER_CHARS {
+            return Err(format!(
+                "answer must have 1 to {MAX_ANSWER_CHARS} characters."
+            ));
+        }
+        if is_forbidden(&question) || is_forbidden(&answer) {
+            return Err("Not saved: never save anything about caste or religion.".to_string());
+        }
+
+        let answer = Answer { question, answer };
+        self.store
+            .save_answer(self.lead_id, &answer)
+            .await
+            .map_err(database_error)?;
+        Ok(Success::new("saved", json!({ "saved_answer": answer })))
+    }
+
     /// Checks the details and saves them for the buyer to confirm. Books nothing.
     async fn propose_site_visit(
         &self,
         args: &Value,
         now: NaiveDateTime,
     ) -> Result<Success, String> {
-        let wanted = args["project_name"].as_str().unwrap_or_default().trim();
-        let project = self
-            .store
-            .find_project(wanted)
-            .await
-            .map_err(database_error)?
-            .ok_or("There is no project with that name. Use an exact name from search_projects.")?;
-
+        let project = self.find_project(args).await?;
+        if project.status == Availability::Sold {
+            return Err(
+                "This property is sold, so there are no visits. Tell the buyer, and call \
+                 get_project to offer similar ones."
+                    .to_string(),
+            );
+        }
         let date = args["date"]
             .as_str()
             .and_then(|text| NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok())
@@ -188,12 +357,22 @@ impl<S: LeadStore> Toolbox<S> {
             .ok_or("time must look like 16:30 (24-hour HH:MM).")?;
         let visit = Visit {
             project_name: project.name,
+            project_status: project.status,
             date,
             time,
         };
 
         let lead = self.lead().await.map_err(database_error)?;
-        check_visit(&visit, &lead, now)?;
+        let settings = self.store.settings().await.map_err(database_error)?;
+        check_visit(&visit, &lead, &settings, now)?;
+        // The yes is the last step, so everything else must be ready before it.
+        if !has_contact(&lead) {
+            return Err(
+                "Not ready yet: the buyer's name and phone are needed first. Ask for what is \
+                 missing, use save_contact, then call propose_site_visit again."
+                    .to_string(),
+            );
+        }
         self.store
             .propose_visit(self.lead_id, &visit, now)
             .await
@@ -203,24 +382,52 @@ impl<S: LeadStore> Toolbox<S> {
             "waiting for the buyer",
             json!({
                 "pending_visit": visit_json(&visit),
-                "contact_saved": has_contact(&lead),
-                "status": "NOT booked yet. Tell the buyer these details and ask them to confirm."
+                "status": "Not booked yet. The buyer sees these details on a card. Ask them \
+                    naturally, for example: Shall I book this visit?"
             }),
         ))
     }
 
     /// Books the pending visit. It takes no inputs, so the AI can't change the
     /// details the buyer saw.
-    async fn book_site_visit(&self, now: NaiveDateTime) -> Result<Success, String> {
+    async fn book_site_visit(
+        &self,
+        now: NaiveDateTime,
+        buyer_text: &str,
+    ) -> Result<Success, String> {
         let lead = self.lead().await.map_err(database_error)?;
-        let pending = lead.pending_visit(now).ok_or(
+        let pending = lead.recent_proposal(now).ok_or(
             "Not booked: no visit is waiting for a yes, or it is over 24 hours old. \
              Use propose_site_visit first.",
         )?;
+        match pending.visit.project_status {
+            Availability::Available => {}
+            Availability::Sold => {
+                return Err(
+                    "Not booked: this property has just been sold. Tell the buyer, and call \
+                     get_project to offer similar ones."
+                        .to_string(),
+                );
+            }
+            Availability::Hidden => {
+                return Err(
+                    "Not booked: that property is not available any more. Say only that, \
+                     without its name or a reason, and offer to look for other properties."
+                        .to_string(),
+                );
+            }
+        }
         if !pending.answered {
             return Err(
-                "Not booked: the buyer has not answered yet. Tell them the pending details, \
-                 ask them to confirm and wait for their next message."
+                "Not booked: the buyer has not answered yet. Tell them the visit details, \
+                 ask if you should book it and wait for their next message."
+                    .to_string(),
+            );
+        }
+        if is_unclear(buyer_text) {
+            return Err(
+                "Not booked: the buyer asked a question or is not sure. Answer them first, then ask again if \
+                 you should book the visit."
                     .to_string(),
             );
         }
@@ -232,8 +439,9 @@ impl<S: LeadStore> Toolbox<S> {
             );
         }
         let visit = &pending.visit;
-        // Check again, because a day may have passed since the proposal.
-        check_visit(visit, &lead, now)?;
+        // Check again, because a day may have passed or the settings may have changed.
+        let settings = self.store.settings().await.map_err(database_error)?;
+        check_visit(visit, &lead, &settings, now)?;
 
         let alert = NewAlert {
             reason: VISIT_BOOKED.to_string(),
@@ -304,15 +512,34 @@ impl<S: LeadStore> Toolbox<S> {
     }
 }
 
+/// True if the message is a question or shows doubt, so it can't count as a yes.
+fn is_unclear(text: &str) -> bool {
+    let text = text.to_lowercase().replace('’', "'");
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || ",.!;:।".contains(c))
+        .filter(|word| !word.is_empty())
+        .collect();
+
+    text.contains(['?', '？'])
+        || words.iter().any(|word| UNCLEAR_WORDS.contains(word))
+        || words
+            .first()
+            .is_some_and(|word| UNCLEAR_FIRST_WORDS.contains(word))
+        || UNCLEAR_PHRASES.iter().any(|phrase| text.contains(phrase))
+}
+
 /// The rules for any visit, used both when it is proposed and when it is booked.
-fn check_visit(visit: &Visit, lead: &Lead, now: NaiveDateTime) -> Result<(), String> {
+fn check_visit(
+    visit: &Visit,
+    lead: &Lead,
+    settings: &Settings,
+    now: NaiveDateTime,
+) -> Result<(), String> {
     let today = now.date();
     if visit.date <= today {
         return Err(format!("date must be after today ({today})."));
     }
-    if !(FIRST_VISIT..=LAST_VISIT).contains(&visit.time) {
-        return Err("time must be between 10:00 and 18:00.".to_string());
-    }
+    settings.check_visit(visit.date, visit.time)?;
     // Visits that already happened don't count, so the buyer can go again.
     let existing = lead
         .visits
@@ -351,14 +578,39 @@ pub fn lead_json(lead: &Lead, now: NaiveDateTime) -> Value {
     json!({
         "contact": lead.contact,
         "requirements": lead.requirements,
+        "answers": lead.answers,
         "booked_visits": visits,
-        "pending_visit": lead.pending_visit(now).map(|p| visit_json(&p.visit)),
+        "pending_visit": lead.recent_proposal(now).map(|p| visit_json(&p.visit)),
         "alerts_sent": alerts
+    })
+}
+
+/// A property for the AI. Missing details are null, so the AI can see they are unknown.
+fn project_json(project: &Project) -> Value {
+    let features: serde_json::Map<String, Value> = project
+        .features
+        .iter()
+        .map(|f| (f.field.name.clone(), json!(f.value)))
+        .collect();
+    json!({
+        "name": project.name,
+        "type": project.kind.name(),
+        "area": project.area,
+        "bhk": project.bhk,
+        "price_lakh": project.price_lakh,
+        "size_sqft": project.size_sqft,
+        "possession_date": project.possession_date.map(long_date),
+        "features": features,
     })
 }
 
 /// Describes the tools to the AI. The AI never runs them, it only asks us to.
 pub fn definitions() -> Vec<Tool> {
+    let kind = json!({
+        "type": "string",
+        "enum": Kind::ALL.map(|kind| kind.name()),
+        "description": "Type of property"
+    });
     let area = json!({ "type": "string", "description": "Area name, e.g. Baner" });
     let bhk = json!({ "type": "integer", "description": "Number of bedrooms, e.g. 2" });
     let max_price_lakh = json!({
@@ -374,12 +626,52 @@ pub fn definitions() -> Vec<Tool> {
         },
         Tool {
             name: "search_projects",
-            description: "Find projects in one area with an exact BHK, at or below a maximum \
-                price. Use only when the buyer's area, BHK and budget are all known.",
+            description: "Find properties in one area, at or below a maximum price. Area and \
+                budget are always needed. bhk is needed for flats and villas, and type for \
+                plots, shops and offices. Use only what the buyer told you.",
             parameters: Some(json!({
                 "type": "object",
-                "properties": { "area": area, "bhk": bhk, "max_price_lakh": max_price_lakh },
-                "required": ["area", "bhk", "max_price_lakh"]
+                "properties": {
+                    "type": kind,
+                    "area": area,
+                    "bhk": bhk,
+                    "max_price_lakh": max_price_lakh,
+                    "features": {
+                        "type": "array",
+                        "description": "Only features the buyer says they need, from \
+                            searchable_features",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "Exact feature name" },
+                                "value": {
+                                    "type": "string",
+                                    "description": "For yes_no: yes or no. For text: a word to \
+                                        find. For list: items with commas between them"
+                                },
+                                "min": { "type": "number", "description": "For numbers: at least" },
+                                "max": { "type": "number", "description": "For numbers: at most" }
+                            },
+                            "required": ["name"]
+                        }
+                    }
+                },
+                "required": ["area", "max_price_lakh"]
+            })),
+        },
+        Tool {
+            name: "get_project",
+            description: "Get all saved details of one property, to answer a question about it. \
+                Also says if it is sold, with similar ones that are available.",
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "project_name": {
+                        "type": "string",
+                        "description": "Project name, as the buyer or search_projects gave it"
+                    }
+                },
+                "required": ["project_name"]
             })),
         },
         Tool {
@@ -388,7 +680,12 @@ pub fn definitions() -> Vec<Tool> {
                 the others keep their saved values.",
             parameters: Some(json!({
                 "type": "object",
-                "properties": { "area": area, "bhk": bhk, "max_price_lakh": max_price_lakh }
+                "properties": {
+                    "type": kind,
+                    "area": area,
+                    "bhk": bhk,
+                    "max_price_lakh": max_price_lakh
+                }
             })),
         },
         Tool {
@@ -407,9 +704,29 @@ pub fn definitions() -> Vec<Tool> {
             })),
         },
         Tool {
+            name: "save_answer",
+            description: "Save the buyer's answer to one of the buyer_questions. A new answer \
+                replaces the old one.",
+            parameters: Some(json!({
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "The question, copied exactly from buyer_questions"
+                    },
+                    "answer": {
+                        "type": "string",
+                        "description": "What the buyer said, in a few words"
+                    }
+                },
+                "required": ["question", "answer"]
+            })),
+        },
+        Tool {
             name: "propose_site_visit",
-            description: "Check a site visit and save it for the buyer to confirm. This does not \
-                book it. Use it again for any change of project, date or time.",
+            description: "Check a site visit and show it to the buyer to confirm. This does not \
+                book it. The buyer's name and phone must be saved first. Use it again for any \
+                change of project, date or time.",
             parameters: Some(json!({
                 "type": "object",
                 "properties": {
@@ -420,7 +737,7 @@ pub fn definitions() -> Vec<Tool> {
                     "date": { "type": "string", "description": "A date after today, as YYYY-MM-DD" },
                     "time": {
                         "type": "string",
-                        "description": "24-hour HH:MM, from 10:00 to 18:00"
+                        "description": "24-hour HH:MM, within visit_hours"
                     }
                 },
                 "required": ["project_name", "date", "time"]
@@ -429,7 +746,8 @@ pub fn definitions() -> Vec<Tool> {
         Tool {
             name: "book_site_visit",
             description: "Book the pending visit, exactly as proposed. Use only after the buyer \
-                said yes to it in a later message and their name and phone are saved.",
+                clearly said yes to it in a later message. Never use it when they asked a \
+                question or are unsure.",
             parameters: None,
         },
         Tool {
@@ -486,12 +804,22 @@ pub fn visit_text(visit: &Visit) -> String {
     )
 }
 
+/// A visit for the AI. Sold is told openly, but a Hidden property loses its name here.
 fn visit_json(visit: &Visit) -> Value {
-    json!({
+    let mut json = json!({
         "project_name": visit.project_name,
         "date": long_date(visit.date),
         "time": visit.time.format("%H:%M").to_string()
-    })
+    });
+    match visit.project_status {
+        Availability::Available => {}
+        Availability::Sold => json["property_status"] = json!("Sold"),
+        Availability::Hidden => {
+            json["project_name"] = Value::Null;
+            json["property_status"] = json!("Not available");
+        }
+    }
+    json
 }
 
 /// Includes the weekday, e.g. "Wednesday, 23 December 2026".
@@ -519,7 +847,7 @@ fn parse_name(value: &Value) -> Result<String, String> {
 
 /// Accepts the usual ways to write a number and returns one format, such as
 /// +919800000000. Without a country code it must be an Indian mobile number.
-fn parse_phone(value: &Value) -> Result<String, String> {
+pub fn parse_phone(value: &Value) -> Result<String, String> {
     let error =
         "phone must be a 10-digit Indian mobile number, or start with + and a country code.";
 
@@ -558,6 +886,79 @@ fn parse_area(value: &Value) -> Result<String, String> {
         Some(area) if !area.is_empty() => Ok(area.to_string()),
         _ => Err("area must be a non-empty area name.".to_string()),
     }
+}
+
+fn parse_kind(value: &Value) -> Result<Kind, String> {
+    value.as_str().and_then(Kind::from_name).ok_or(format!(
+        "type must be one of: {}.",
+        Kind::ALL.map(|kind| kind.name()).join(", ")
+    ))
+}
+
+/// Turns the features the AI sent into search rules for the builder's own fields.
+fn parse_wishes(value: &Value, fields: &[CustomField]) -> Result<Vec<FeatureWish>, String> {
+    let wishes = match value {
+        Value::Null => return Ok(vec![]),
+        Value::Array(wishes) => wishes,
+        _ => return Err("features must be a list.".to_string()),
+    };
+    wishes
+        .iter()
+        .map(|wish| {
+            let name = wish["name"].as_str().unwrap_or_default();
+            let field = fields
+                .iter()
+                .find(|field| field.active && field.searchable && same(&field.name, name))
+                .ok_or(
+                    "A feature is not in searchable_features, so buyers can't search by it. \
+                     Search without it and use the details of the results.",
+                )?;
+            Ok(FeatureWish {
+                field_id: field.id,
+                wish: parse_wish(wish, field.kind)?,
+            })
+        })
+        .collect()
+}
+
+fn parse_wish(wish: &Value, kind: FieldKind) -> Result<Wish, String> {
+    let text = wish["value"].as_str().unwrap_or_default().trim();
+    match kind {
+        FieldKind::Number => {
+            // Accept an exact number in value too, sent as a number or as text.
+            let exact = wish["value"].as_f64().or_else(|| text.parse().ok());
+            let (min, max) = (
+                wish["min"].as_f64().or(exact),
+                wish["max"].as_f64().or(exact),
+            );
+            if min.is_none() && max.is_none() {
+                return Err("A number feature needs min or max.".to_string());
+            }
+            Ok(Wish::Number { min, max })
+        }
+        FieldKind::YesNo => {
+            let yes = wish["value"]
+                .as_bool()
+                .or(match text.to_lowercase().as_str() {
+                    "yes" | "true" => Some(true),
+                    "no" | "false" => Some(false),
+                    _ => None,
+                });
+            yes.map(Wish::YesNo)
+                .ok_or("A yes_no feature needs the value yes or no.".to_string())
+        }
+        FieldKind::Text if !text.is_empty() => Ok(Wish::Text(text.to_string())),
+        FieldKind::List if !text.is_empty() => Ok(Wish::List(split_list(text))),
+        _ => Err("This feature needs a value.".to_string()),
+    }
+}
+
+/// "Gym, Pool" becomes ["Gym", "Pool"].
+pub fn split_list(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(one_line)
+        .filter(|item| !item.is_empty())
+        .collect()
 }
 
 fn parse_bhk(value: &Value) -> Result<u8, String> {
@@ -604,6 +1005,36 @@ mod tests {
         }
         assert_eq!(parse_bhk(&json!(2.0)), Ok(2));
         assert_eq!(parse_budget(&json!(90)), Ok(90));
+    }
+
+    #[test]
+    fn questions_and_doubts_are_not_a_yes() {
+        for text in [
+            "Ok, but is there parking?",
+            "is there parking",
+            "yes but what about parking",
+            "I'm not sure",
+            "Let me ask my wife",
+            "Maybe tomorrow",
+            "I don’t know",
+            "No, thanks",
+            "parking hai kya",
+            "sochna padega",
+            "शायद",
+            "पार्किंग है क्या",
+        ] {
+            assert!(is_unclear(text), "accepted {text}");
+        }
+        for text in [
+            "Yes",
+            "ok book it",
+            "Haan, kar do",
+            "हाँ",
+            "Sure, please do",
+            "Yes, please book my visit to Demo Lake View on Thursday, 24 December 2026 at 16:30.",
+        ] {
+            assert!(!is_unclear(text), "refused {text}");
+        }
     }
 
     #[test]

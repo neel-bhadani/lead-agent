@@ -17,17 +17,27 @@
     <section class="panel">
       <h2>Requirements</h2>
       <dl>
+        <dt>Type</dt><dd>{{ lead.kind }}</dd>
         <dt>Area</dt><dd>{{ lead.area }}</dd>
         <dt>BHK</dt><dd>{{ lead.bhk }}</dd>
         <dt>Budget</dt><dd>{{ lead.budget }}</dd>
       </dl>
     </section>
+    {% if !answers.is_empty() %}
+    <section class="panel">
+      <h2>Your questions</h2>
+      <dl class="answers">
+        {% for (question, answer) in answers %}<dt>{{ question }}</dt><dd>{% if let Some(answer) = answer %}{{ answer }}{% else %}<span class="muted">Not answered yet</span>{% endif %}</dd>
+        {% endfor %}
+      </dl>
+    </section>
+    {% endif %}
     <section class="panel">
       <h2>Visits</h2>
       {% if let Some(visit) = pending %}<p><strong>Not booked, waiting for the buyer:</strong> {{ visit }}</p>{% endif %}
       {% if visits.is_empty() %}<p class="muted">No booked visits yet.</p>{% else %}
       <ul class="plain">
-        {% for visit in visits %}<li><strong>{{ visit.project_name }}</strong><br>{{ visit.date }} at {{ visit.time }}{% if visit.past %} <span class="muted">(past)</span>{% endif %}</li>
+        {% for visit in visits %}<li><strong>{{ visit.project_name }}</strong><br>{{ visit.date }} at {{ visit.time }}{% if visit.past %} <span class="muted">(past)</span>{% endif %}{% if let Some(problem) = visit.problem %}<br><span class="badge attention">{{ problem }}</span> Please contact the buyer about this visit.{% endif %}</li>
         {% endfor %}
       </ul>
       {% endif %}

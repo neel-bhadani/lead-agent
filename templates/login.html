@@ -11,7 +11,7 @@
 <body>
   <main class="login">
     <div class="login-box">
-      <span class="monogram" aria-hidden="true">{{ crate::brand::initial() }}</span>
+      <span class="monogram" aria-hidden="true">{{ initial }}</span>
       <h1>{{ brand }}</h1>
       <p class="muted">Sales dashboard</p>
       {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}

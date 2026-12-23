@@ -1,11 +1,14 @@
 mod agent;
-mod brand;
 mod cards;
 mod chat;
 mod dashboard;
+mod form;
 mod llm;
 mod projects;
+mod properties_page;
 mod report;
+mod settings;
+mod settings_page;
 mod sqlite;
 mod store;
 mod token;
@@ -23,7 +26,7 @@ use chat::ChatService;
 use dashboard::Dashboard;
 use llm::Gemini;
 use sqlite::SqliteStore;
-use store::{FAKE_LEAD_ID, LeadStore};
+use store::{FAKE_LEAD_ID, LeadStore, SettingsStore};
 use tools::Toolbox;
 
 /// Only this computer can connect directly. Codespaces forwards the port for us.
@@ -74,6 +77,7 @@ async fn chat() -> Result<(), Box<dyn Error>> {
     let store = open_database().await?;
     store.seed().await?;
 
+    let settings = store.settings().await?;
     let toolbox = Toolbox {
         store,
         lead_id: FAKE_LEAD_ID,
@@ -82,7 +86,7 @@ async fn chat() -> Result<(), Box<dyn Error>> {
 
     println!(
         "{} AI assistant (you are chatting with an AI).",
-        brand::BUILDER_NAME
+        settings.builder_name
     );
     println!("Type a buyer message, or \"exit\" to stop.");
 
