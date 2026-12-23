@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}{% endblock %}: {{ layout.brand }}</title>
-  <link rel="stylesheet" href="/brand.css">
+  <link rel="stylesheet" href="/dashboard/brand.css">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/dashboard.css">
   <script src="/dashboard.js" defer></script>
@@ -20,16 +20,19 @@
           <a href="/dashboard/visits"{% if layout.active == "visits" %} aria-current="page"{% endif %}>Visits</a>
           <a href="/dashboard/alerts"{% if layout.active == "alerts" %} aria-current="page"{% endif %}>Alerts{% if layout.open_alerts > 0 %} <span class="count">{{ layout.open_alerts }}<span class="visually-hidden"> open</span></span>{% endif %}</a>
           <a href="/dashboard/properties"{% if layout.active == "properties" %} aria-current="page"{% endif %}>Properties</a>
-          <a href="/dashboard/connection"{% if layout.active == "connection" %} aria-current="page"{% endif %}>Connection</a>
+          {% if layout.owner %}<a href="/dashboard/connection"{% if layout.active == "connection" %} aria-current="page"{% endif %}>Connection</a>
           <a href="/dashboard/settings"{% if layout.active == "settings" %} aria-current="page"{% endif %}>Settings</a>
+          <a href="/dashboard/users"{% if layout.active == "users" %} aria-current="page"{% endif %}>Users</a>{% endif %}
         </nav>
-        <form method="post" action="/dashboard/logout">
+        <form method="post" action="/logout">
           <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+          <p class="who">{{ layout.user }}, <a href="/password">change password</a></p>
           <button class="outline">Log out</button>
         </form>
       </div>
     </header>
     <main class="content">
+      {% if layout.switched_off %}<div class="errors" role="alert"><strong>Your chat link is switched off.</strong><p>Buyers see a message to contact you directly. Please ask the platform admin.</p></div>{% endif %}
       {% block content %}{% endblock %}
     </main>
   </div>

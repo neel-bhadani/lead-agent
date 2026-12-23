@@ -9,10 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{NaiveDateTime, TimeDelta};
+use reqwest::Url;
 use tokio::sync::Mutex;
 
 use crate::crm::{Change, Connection, Crm, CrmError, Job, QueueItem, build_request};
 use crate::projects::{Availability, CustomField, Project, Search};
+use crate::secrets::MasterKey;
 use crate::settings::Settings;
 use crate::sqlite::SqliteStore;
 use crate::store::{
@@ -30,17 +32,24 @@ const MAX_WAIT_SECONDS: i64 = 60 * 60;
 
 /// What the Connection page needs.
 pub trait ConnectionStore: Send + Sync {
-    /// If CRM_API_KEY is set. The key itself never leaves crm.rs.
-    fn has_key(&self) -> bool;
+    /// If a CRM on this computer is allowed.
+    fn dev_mode(&self) -> bool;
+    /// If there is a master key to lock CRM keys with.
+    fn can_save_keys(&self) -> bool;
+    /// If a key is saved that works for this address. The key itself is never returned.
+    fn has_key(&self, address: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
     fn connection(&self) -> impl Future<Output = Result<Connection, StoreError>> + Send;
     fn save_connection(
         &self,
         connection: &Connection,
+        key: KeyChange,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
-    /// Reads the properties without saving anything. Returns a note for the page.
+    /// Reads the properties without saving anything. Returns a note for the page. Without
+    /// `new_key` the saved one is used.
     fn test_connection(
         &self,
         connection: &Connection,
+        new_key: Option<&str>,
     ) -> impl Future<Output = Result<Result<String, CrmError>, StoreError>> + Send;
     /// Copies the properties now and sends everything that waits. The result is in
     /// `connection()` and `queue()`.
@@ -86,38 +95,99 @@ impl std::fmt::Display for PropertyCheck {
     }
 }
 
+/// What all builders' connections share. The keys themselves are in the database, locked
+/// with the master key.
+#[derive(Clone)]
+pub struct CrmAccess {
+    /// Has no key.
+    pub client: Crm,
+    /// None if MASTER_KEY is not set. Then no CRM key can be saved or used.
+    pub master_key: Option<MasterKey>,
+}
+
+/// What to do with the saved CRM key. It has no `Debug` on purpose.
+pub enum KeyChange {
+    Keep,
+    Replace(String),
+    Remove,
+}
+
+/// A saved key only opens for the same builder and the same server. So a new address
+/// can't be used to send somebody the old key.
+fn key_label(builder_id: u32, address: &str) -> String {
+    let server = Url::parse(address).map(|url| url.origin().ascii_serialization());
+    format!("{builder_id} {}", server.unwrap_or_default())
+}
+
+/// One builder's store with the CRM behind it. Each builder has their own, so waiting
+/// for one CRM never holds up another builder.
+///
 /// Cheap to clone: every clone shares the same database and queue.
 #[derive(Clone)]
 pub struct Connector {
     local: SqliteStore,
-    crm: Crm,
+    access: CrmAccess,
     clock: fn() -> NaiveDateTime,
     /// Held while one change is sent, so that two tasks never send the same one.
     sending: Arc<Mutex<()>>,
 }
 
 impl Connector {
-    pub fn new(local: SqliteStore, crm: Crm, clock: fn() -> NaiveDateTime) -> Self {
+    pub fn new(local: SqliteStore, access: CrmAccess, clock: fn() -> NaiveDateTime) -> Self {
         Self {
             local,
-            crm,
+            access,
             clock,
             sending: Arc::default(),
         }
     }
 
+    /// The parts that have nothing to do with a CRM: users and usage.
+    pub fn local(&self) -> &SqliteStore {
+        &self.local
+    }
+
+    /// The CRM client with this builder's key. Read from the database every time, so a
+    /// new key works at once.
+    async fn crm(&self, address: &str) -> Result<Crm, StoreError> {
+        let locked = self.local.locked_key().await?;
+        let key = locked.zip(self.access.master_key.as_ref());
+        let key = key.and_then(|(locked, master)| {
+            master.unlock(&key_label(self.local.builder_id(), address), &locked)
+        });
+        Ok(self.access.client.with_key(key.as_deref()))
+    }
+
+    /// Takes over CRM_API_KEY, which was in .env before there were several builders.
+    /// Only once, so a key that is removed later doesn't come back. True if it was used.
+    pub async fn import_key(&self, key: &str) -> Result<bool, StoreError> {
+        let connection = self.local.connection().await?;
+        if key.trim().is_empty()
+            || connection.url.is_empty()
+            || self.access.master_key.is_none()
+            || self.local.locked_key().await?.is_some()
+            || !self.local.start_seed("crm key from .env").await?
+        {
+            return Ok(false);
+        }
+        let key = KeyChange::Replace(key.trim().to_string());
+        self.save_connection(&connection, key).await?;
+        Ok(true)
+    }
+
     /// Runs next to the web server for as long as it runs.
     pub async fn work(self) {
+        let id = self.local.builder_id();
         let mut next_sync = Instant::now();
         loop {
             if Instant::now() >= next_sync {
                 if let Err(error) = self.sync().await {
-                    eprintln!("Could not copy the CRM's properties. {error}");
+                    eprintln!("Builder {id}: could not copy the CRM's properties. {error}");
                 }
                 next_sync = Instant::now() + SYNC_EVERY;
             }
             if let Err(error) = self.send_waiting(None, None).await {
-                eprintln!("Could not send changes to the CRM. {error}");
+                eprintln!("Builder {id}: could not send changes to the CRM. {error}");
             }
             tokio::time::sleep(SEND_EVERY).await;
         }
@@ -131,7 +201,12 @@ impl Connector {
         }
         let source = connection.source();
         let fields = self.local.custom_fields().await?;
-        match self.crm.properties(&connection, &fields).await {
+        match self
+            .crm(&connection.url)
+            .await?
+            .properties(&connection, &fields)
+            .await
+        {
             Ok(listing) => {
                 self.local.save_copies(source, &listing.properties).await?;
                 let now = (self.clock)();
@@ -142,10 +217,17 @@ impl Connector {
                     // The CRM is back, so don't wait any longer.
                     self.local.wake_queue(None).await?;
                 }
-                println!("[crm] {}", listing.note());
+                println!(
+                    "[crm] Builder {}: {}",
+                    self.local.builder_id(),
+                    listing.note()
+                );
             }
             Err(error) => {
-                eprintln!("[crm] Properties were not copied. {error}");
+                eprintln!(
+                    "[crm] Builder {}: properties were not copied. {error}",
+                    self.local.builder_id()
+                );
                 let note = error.to_string();
                 self.local.save_sync(source, None, &note).await?;
             }
@@ -175,7 +257,12 @@ impl Connector {
             return Ok(PropertyCheck::Missing);
         };
         let fields = self.local.custom_fields().await?;
-        let project = match self.crm.property(connection, &fields, &crm_id).await {
+        let project = match self
+            .crm(&connection.url)
+            .await?
+            .property(connection, &fields, &crm_id)
+            .await
+        {
             Ok(project) => project,
             Err(error) => return Ok(PropertyCheck::failed(error)),
         };
@@ -270,7 +357,12 @@ impl Connector {
             }
         };
 
-        let crm_id = match self.crm.send(connection, &request, &job.request_id).await {
+        let crm_id = match self
+            .crm(&connection.url)
+            .await?
+            .send(connection, &request, &job.request_id)
+            .await
+        {
             Ok(crm_id) => crm_id,
             Err(error) => return Ok(Err(error)),
         };
@@ -303,26 +395,54 @@ fn wait_after(attempts: u32) -> TimeDelta {
 }
 
 impl ConnectionStore for Connector {
-    fn has_key(&self) -> bool {
-        self.crm.has_key()
+    fn dev_mode(&self) -> bool {
+        self.access.client.dev_mode()
+    }
+
+    fn can_save_keys(&self) -> bool {
+        self.access.master_key.is_some()
+    }
+
+    async fn has_key(&self, address: &str) -> Result<bool, StoreError> {
+        Ok(self.crm(address).await?.has_key())
     }
 
     async fn connection(&self) -> Result<Connection, StoreError> {
         self.local.connection().await
     }
 
-    async fn save_connection(&self, connection: &Connection) -> Result<(), StoreError> {
+    async fn save_connection(
+        &self,
+        connection: &Connection,
+        key: KeyChange,
+    ) -> Result<(), StoreError> {
         // Not while a change is being sent with the old address.
         let _sending = self.sending.lock().await;
+        match key {
+            KeyChange::Keep => {}
+            KeyChange::Remove => self.local.save_locked_key(None).await?,
+            KeyChange::Replace(key) => {
+                let label = key_label(self.local.builder_id(), &connection.url);
+                let master = self.access.master_key.as_ref();
+                let locked = master.and_then(|master| master.lock(&label, &key));
+                let locked = locked.ok_or(StoreError("the CRM key can't be saved".to_string()))?;
+                self.local.save_locked_key(Some(&locked)).await?;
+            }
+        }
         self.local.save_connection(connection).await
     }
 
     async fn test_connection(
         &self,
         connection: &Connection,
+        new_key: Option<&str>,
     ) -> Result<Result<String, CrmError>, StoreError> {
         let fields = self.local.custom_fields().await?;
-        let listing = self.crm.properties(connection, &fields).await;
+        let crm = match new_key {
+            Some(_) => self.access.client.with_key(new_key),
+            None => self.crm(&connection.url).await?,
+        };
+        let listing = crm.properties(connection, &fields).await;
         Ok(listing.map(|listing| listing.note()))
     }
 
@@ -513,13 +633,42 @@ impl SessionStore for Connector {
         self.local.lead_for_session(token_hash).await
     }
 
-    async fn start_session(&self, token_hash: &str, now: NaiveDateTime) -> Result<u32, StoreError> {
-        self.local.start_session(token_hash, now).await
+    async fn start_session(
+        &self,
+        token_hash: &str,
+        now: NaiveDateTime,
+        chat: bool,
+    ) -> Result<Option<u32>, StoreError> {
+        self.local.start_session(token_hash, now, chat).await
+    }
+
+    async fn may_chat(
+        &self,
+        lead_id: u32,
+        now: NaiveDateTime,
+        start: bool,
+    ) -> Result<bool, StoreError> {
+        self.local.may_chat(lead_id, now, start).await
+    }
+}
+
+/// Helpers for tests in any file.
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+
+    /// With a master key, and with the fake CRM on this computer allowed.
+    pub fn access() -> CrmAccess {
+        CrmAccess {
+            client: Crm::new(true).unwrap(),
+            master_key: crate::secrets::testing::master_key(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::testing::access;
     use super::*;
     use crate::fake_crm::testing::{DOWN, FINE, KEY, LOSES_ANSWERS, Running, connection};
     use crate::llm::ToolCall;
@@ -555,7 +704,7 @@ mod tests {
     async fn world() -> World {
         let dir = temp_dir();
         let crm = Running::start(&dir, 0).await;
-        let store = store_in(&dir, KEY).await;
+        let store = store_in(&dir).await;
         connect(&store, &crm.url).await;
         store.sync().await.unwrap();
         World {
@@ -565,14 +714,21 @@ mod tests {
         }
     }
 
-    async fn store_in(dir: &TempDir, key: &str) -> Connector {
-        Connector::new(open_in(dir).await, Crm::new(Some(key)).unwrap(), clock)
+    async fn store_in(dir: &TempDir) -> Connector {
+        Connector::new(open_in(dir).await, access(), clock)
+    }
+
+    fn new_key(key: &str) -> KeyChange {
+        KeyChange::Replace(key.to_string())
     }
 
     async fn connect(store: &Connector, url: &str) {
         let fields = store.custom_fields().await.unwrap();
         let connection = connection(url, &fields);
-        store.save_connection(&connection).await.unwrap();
+        store
+            .save_connection(&connection, new_key(KEY))
+            .await
+            .unwrap();
     }
 
     async fn call(store: &Connector, tool: &str, args: Value) -> Value {
@@ -658,7 +814,10 @@ mod tests {
         let mut connection = store.connection().await.unwrap();
         assert_eq!(connection.last_sync_at, Some(clock()));
         connection.connected = false;
-        store.save_connection(&connection).await.unwrap();
+        store
+            .save_connection(&connection, KeyChange::Keep)
+            .await
+            .unwrap();
         assert_eq!(store.all_projects().await.unwrap().len(), 10);
         assert_eq!(store.find_project("Fake Lotus Heights").await, Ok(None));
     }
@@ -873,7 +1032,7 @@ mod tests {
     #[tokio::test]
     async fn a_crm_that_starts_later_gets_the_newest_details_once() {
         let dir = temp_dir();
-        let store = store_in(&dir, KEY).await;
+        let store = store_in(&dir).await;
         // Finds a free port, where nothing listens yet.
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = free.local_addr().unwrap().port();
@@ -901,15 +1060,21 @@ mod tests {
         for key in ["not-the-right-key", ""] {
             let dir = temp_dir();
             let crm = Running::start(&dir, 0).await;
-            let store = store_in(&dir, key).await;
+            let store = store_in(&dir).await;
             connect(&store, &crm.url).await;
+            let connection = store.connection().await.unwrap();
+            let change = match key {
+                "" => KeyChange::Remove,
+                key => new_key(key),
+            };
+            store.save_connection(&connection, change).await.unwrap();
             store.sync().await.unwrap();
             call(&store, "save_contact", json!({ "name": "Asha Test" })).await;
             send(&store).await;
 
             let connection = store.connection().await.unwrap();
             assert!(!connection.sync_ok && connection.last_sync_at.is_none());
-            assert!(connection.sync_note.contains("CRM_API_KEY"));
+            assert!(connection.sync_note.contains("CRM key"));
             assert_eq!(store.all_projects().await, Ok(vec![]));
             // It is sent once the key is right.
             let queue = store.queue().await.unwrap();
@@ -918,7 +1083,10 @@ mod tests {
             let everything = format!("{connection:?} {queue:?}");
             assert!(!everything.contains("not-the-right-key"));
 
-            let store = store_in(&dir, KEY).await;
+            store
+                .save_connection(&connection, new_key(KEY))
+                .await
+                .unwrap();
             wait(5);
             send(&store).await;
             assert_eq!(crm.count("contacts").await, 1);
@@ -934,7 +1102,10 @@ mod tests {
         let names = &mut wrong.mapping.names;
         names.insert("lead_name".to_string(), "customer".to_string());
         names.insert("type".to_string(), "no_such_field".to_string());
-        store.save_connection(&wrong).await.unwrap();
+        store
+            .save_connection(&wrong, KeyChange::Keep)
+            .await
+            .unwrap();
 
         store.sync().await.unwrap();
         call(store, "save_contact", json!({ "name": "Asha Test" })).await;
@@ -949,7 +1120,7 @@ mod tests {
         assert!(error.contains("Check the field mapping"));
         send(store).await; // failed ones are not sent again by themselves
 
-        store.save_connection(&good).await.unwrap();
+        store.save_connection(&good, KeyChange::Keep).await.unwrap();
         store.try_again().await.unwrap();
         assert_eq!(store.queue().await, Ok(vec![]));
         assert_eq!(crm.count("contacts").await, 1);
@@ -959,7 +1130,7 @@ mod tests {
     async fn built_in_mode_sends_nothing() {
         let dir = temp_dir();
         let crm = Running::start(&dir, 0).await;
-        let store = store_in(&dir, KEY).await;
+        let store = store_in(&dir).await;
         let visit =
             json!({ "project_name": "Demo Green Heights", "date": "2026-12-23", "time": "16:30" });
         call(
@@ -1006,7 +1177,11 @@ mod tests {
         let mut connection = world.store.connection().await.unwrap();
         connection.url = url;
 
-        let result = world.store.test_connection(&connection).await.unwrap();
+        let result = world
+            .store
+            .test_connection(&connection, Some(KEY))
+            .await
+            .unwrap();
 
         assert_eq!(result, Err(CrmError::Redirect));
     }
@@ -1037,5 +1212,56 @@ mod tests {
         assert!((60..=66).contains(&seconds(2)));
         assert!((240..=264).contains(&seconds(4)));
         assert!((3600..=3960).contains(&seconds(500)));
+    }
+
+    #[tokio::test]
+    async fn a_key_is_saved_encrypted_and_only_for_its_own_server() {
+        let dir = temp_dir();
+        let store = store_in(&dir).await;
+        connect(&store, "http://localhost:4000/api").await;
+
+        let locked = store.local.locked_key().await.unwrap().unwrap();
+        let text = String::from_utf8_lossy(&locked);
+        assert!(!text.contains(KEY) && !format!("{locked:?}").contains(KEY));
+        assert_eq!(store.has_key("http://localhost:4000/v2").await, Ok(true));
+        assert_eq!(store.has_key("http://localhost:5000/api").await, Ok(false));
+        assert_eq!(store.has_key("https://evil.example.com").await, Ok(false));
+
+        // Without the master key it can't be used, and no other key can be saved.
+        let mut without = store.clone();
+        without.access.master_key = None;
+        let url = "http://localhost:4000/api";
+        assert_eq!(without.has_key(url).await, Ok(false));
+        let connection = without.connection().await.unwrap();
+        let saved = without
+            .save_connection(&connection, new_key("another"))
+            .await;
+        assert!(saved.is_err());
+        assert_eq!(store.has_key(url).await, Ok(true));
+    }
+
+    #[tokio::test]
+    async fn the_old_key_from_env_is_taken_over_once() {
+        let dir = temp_dir();
+        let store = store_in(&dir).await;
+        assert_eq!(store.import_key(KEY).await, Ok(false)); // no CRM address yet
+        connect(&store, "http://localhost:4000/api").await;
+        let connection = store.connection().await.unwrap();
+        store
+            .save_connection(&connection, KeyChange::Remove)
+            .await
+            .unwrap();
+
+        assert_eq!(store.import_key("").await, Ok(false));
+        assert_eq!(store.import_key(KEY).await, Ok(true));
+        assert_eq!(store.has_key(&connection.url).await, Ok(true));
+        assert!(store.connection().await.unwrap().connected);
+
+        store
+            .save_connection(&connection, KeyChange::Remove)
+            .await
+            .unwrap();
+        assert_eq!(store.import_key(KEY).await, Ok(false));
+        assert_eq!(store.has_key(&connection.url).await, Ok(false));
     }
 }

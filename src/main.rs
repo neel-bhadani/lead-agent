@@ -1,3 +1,5 @@
+mod address;
+mod admin_page;
 mod agent;
 mod cards;
 mod chat;
@@ -9,35 +11,44 @@ mod dashboard;
 mod end_to_end;
 mod fake_crm;
 mod form;
+#[cfg(test)]
+mod isolation;
 mod llm;
+mod login_page;
 mod money;
 mod projects;
 mod properties_page;
 mod report;
+mod secrets;
 mod settings;
 mod settings_page;
 mod sqlite;
 mod store;
 mod token;
 mod tools;
+mod usage;
+mod users;
+mod users_page;
 mod web;
 
 use std::error::Error;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::process::ExitCode;
 
 use chrono::{FixedOffset, NaiveDateTime, Utc};
 
 use agent::Agent;
-use chat::ChatService;
-use connector::Connector;
+use connector::{Connector, CrmAccess};
 use crm::Crm;
-use dashboard::Dashboard;
 use fake_crm::FakeCrm;
 use llm::Gemini;
-use sqlite::SqliteStore;
-use store::{FAKE_LEAD_ID, LeadStore, SettingsStore};
+use secrets::MasterKey;
+use sqlite::{Database, NewUser};
+use store::{FAKE_LEAD_ID, FIRST_BUILDER_ID, LeadStore, SettingsStore};
 use tools::Toolbox;
+use usage::Counted;
+use web::App;
 
 /// Only this computer can connect directly. Codespaces forwards the port for us.
 const WEB_ADDRESS: &str = "127.0.0.1:3000";
@@ -63,21 +74,63 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let command = std::env::args().nth(1);
     match command.as_deref() {
         None => chat().await,
-        Some("report") => {
-            let leads = open_database().await?.all_leads().await?;
-            println!("{}", report::report(&leads));
-            Ok(())
-        }
+        Some("report") => report(std::env::args().nth(2)).await,
+        Some("create-admin") => create_admin().await,
         Some("web") => serve_web().await,
         Some("fake-crm") => serve_fake_crm().await,
-        Some(_) => {
-            Err("Unknown command. Use: cargo run, or cargo run -- web, report or fake-crm".into())
-        }
+        Some(_) => Err(
+            "Unknown command. Use: cargo run, or cargo run -- web, create-admin, report or \
+                fake-crm"
+                .into(),
+        ),
     }
 }
 
-async fn open_database() -> Result<SqliteStore, Box<dyn Error>> {
-    Ok(SqliteStore::open(&setting("DATABASE_URL", DEFAULT_DATABASE_URL)).await?)
+async fn open_database() -> Result<Database, Box<dyn Error>> {
+    Ok(Database::open(&setting("DATABASE_URL", DEFAULT_DATABASE_URL)).await?)
+}
+
+/// Prints one builder's leads. `slug` is the name in the chat link.
+async fn report(slug: Option<String>) -> Result<(), Box<dyn Error>> {
+    let database = open_database().await?;
+    let slug = slug.unwrap_or("demo-homes".to_string());
+    let builder = database.builder_by_slug(&slug).await?;
+    let builder = builder.ok_or("There is no builder with this chat link.")?;
+    let leads = database.builder(builder.id).all_leads().await?;
+    println!("{}\n", builder.name);
+    println!("{}", report::report(&leads));
+    Ok(())
+}
+
+/// Adds a platform admin, or gives an existing one a new password. Only somebody with
+/// access to the server can run this.
+async fn create_admin() -> Result<(), Box<dyn Error>> {
+    let database = open_database().await?;
+    print!("Email: ");
+    io::stdout().flush()?;
+    let mut email = String::new();
+    io::stdin().read_line(&mut email)?;
+    let email = users::check_email(&email).ok_or("Email must look like name@example.com.")?;
+
+    println!(
+        "The password needs at least {} characters.",
+        users::MIN_PASSWORD
+    );
+    let password = rpassword::prompt_password("Password (it is not shown): ")?;
+    users::check_password(&password, &email)?;
+    if rpassword::prompt_password("The same password again: ")? != password {
+        return Err("The two passwords are not the same. Nothing was saved.".into());
+    }
+    let admin = NewUser {
+        name: "Platform admin".to_string(),
+        email,
+        password_hash: users::hash_password(&password).await?,
+    };
+    if !database.save_admin(&admin).await? {
+        return Err("This email address belongs to a builder's user. Use another one.".into());
+    }
+    println!("Saved. Log in at http://localhost:3000/login");
+    Ok(())
 }
 
 /// A setting from .env, or `default` if it is missing or blank.
@@ -89,22 +142,39 @@ fn setting(name: &str, default: &str) -> String {
     }
 }
 
-/// The store that the chat and the web server use, with the CRM behind it.
-async fn open_store() -> Result<Connector, Box<dyn Error>> {
+/// The database with both fake builders, and what is needed to reach a CRM.
+async fn prepare() -> Result<(Database, CrmAccess), Box<dyn Error>> {
+    let dev_mode = match setting("DEV_MODE", "off").to_lowercase().as_str() {
+        "on" | "true" | "1" => true,
+        "off" | "false" | "0" => false,
+        _ => return Err("DEV_MODE must be on or off.".into()),
+    };
+    let access = CrmAccess {
+        client: Crm::new(dev_mode)?,
+        master_key: MasterKey::new(&setting("MASTER_KEY", ""))?,
+    };
     let database = open_database().await?;
-    // This also keeps lead 1 for the terminal chat, so no web visitor can get it.
     database.seed().await?;
-    let key = std::env::var("CRM_API_KEY").ok();
-    Ok(Connector::new(
-        database,
-        Crm::new(key.as_deref())?,
+
+    let first = Connector::new(
+        database.builder(FIRST_BUILDER_ID),
+        access.clone(),
         india_now,
-    ))
+    );
+    if first.import_key(&setting("CRM_API_KEY", "")).await? {
+        println!("The CRM key of Demo Homes is now saved encrypted in the database.");
+        println!("You can remove CRM_API_KEY from .env.");
+    }
+    Ok((database, access))
 }
 
+/// The terminal chat is always a buyer of the first builder, Demo Homes.
 async fn chat() -> Result<(), Box<dyn Error>> {
     let model = Gemini::from_env()?;
-    let store = open_store().await?;
+    let (database, access) = prepare().await?;
+    let store = database.builder(FIRST_BUILDER_ID);
+    let model = Counted::new(model, store.clone(), india_now);
+    let store = Connector::new(store, access, india_now);
 
     let settings = store.settings().await?;
     let toolbox = Toolbox {
@@ -151,26 +221,39 @@ async fn chat() -> Result<(), Box<dyn Error>> {
 
 async fn serve_web() -> Result<(), Box<dyn Error>> {
     let model = Gemini::from_env()?;
-    let store = open_store().await?;
+    let (database, access) = prepare().await?;
+    let no_master_key = access.master_key.is_none();
+    let dev_mode = access.client.dev_mode();
+    let has_admin = database.has_admin().await?;
+    let builders = database.builders().await?;
 
-    let password = std::env::var("DASHBOARD_PASSWORD").ok();
-    let dashboard = Dashboard::new(password.as_deref());
-    let dashboard_note = match &dashboard {
-        Some(_) => "http://localhost:3000/dashboard",
-        None => "off (set DASHBOARD_PASSWORD in .env to turn it on)",
-    };
-
-    let worker = store.clone();
-    let app = web::router(ChatService::new(model, store, india_now), dashboard);
+    let app = App::new(database, model, access, india_now);
+    let router = web::router(app.clone());
     let listener = tokio::net::TcpListener::bind(WEB_ADDRESS)
         .await
         .map_err(|error| format!("Could not start on {WEB_ADDRESS}: {error}"))?;
 
-    println!("Chat: http://localhost:3000");
-    println!("Dashboard: {dashboard_note}");
+    for builder in builders {
+        println!(
+            "Chat of {}: http://localhost:3000/c/{}",
+            builder.name, builder.slug
+        );
+    }
+    println!("Log in: http://localhost:3000/login");
+    if !has_admin {
+        println!("Nobody can add builders yet. Run: cargo run -- create-admin");
+    }
+    if no_master_key {
+        println!("MASTER_KEY is not set, so CRM keys can't be saved or used.");
+    }
+    if dev_mode {
+        println!("DEV_MODE is on: a CRM on this computer is allowed. Never use it for real.");
+    }
     println!("Press Ctrl+C to stop.");
-    // Copies properties and sends waiting changes, in Connected mode only.
-    tokio::spawn(worker.work());
+    // Copies properties and sends waiting changes, for builders in Connected mode.
+    tokio::spawn(app.work());
+    // The login limits need the visitor's address.
+    let app = router.into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app).await?;
     Ok(())
 }

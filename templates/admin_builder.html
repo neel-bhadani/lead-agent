@@ -1,0 +1,74 @@
+{% extends "admin_layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}{{ row.builder.name }}{% endblock %}
+{% block content %}
+<a class="back" href="/admin">Back to all builders</a>
+<h1>{{ row.builder.name }}</h1>
+{% call ui::messages(errors, saved) %}{% endcall %}
+{% if let Some(new) = starting %}{% call ui::starting_password(new) %}{% endcall %}{% endif %}
+{% for warning in warnings %}<p class="errors" role="alert"><strong>{{ warning }}</strong></p>{% endfor %}
+<div class="numbers">
+  <p><strong>{{ row.leads }}</strong> Leads</p>
+  <p><strong>{{ row.visits }}</strong> Booked visits</p>
+  <p><strong>{{ row.usage.ai_calls }}</strong> AI requests this month</p>
+</div>
+<p class="hint usage">You see only numbers here. Leads, phone numbers and chats are private to the builder.</p>
+
+<h2>Chat link</h2>
+<form class="switch" method="post" action="/admin/builders/{{ row.builder.id }}/switch">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="active" value="{% if row.builder.active %}no{% else %}yes{% endif %}">
+  <p><a href="/c/{{ row.builder.slug }}">/c/{{ row.builder.slug }}</a> is <strong>{% if row.builder.active %}on{% else %}off{% endif %}</strong>.</p>
+  <button class="outline">{% if row.builder.active %}Switch off{% else %}Switch on{% endif %}</button>
+  <p class="hint">When it is off, buyers see a polite message. The builder can still log in, so visits that are already booked are not forgotten.</p>
+</form>
+
+<h2>Monthly limits</h2>
+<form class="edit" method="post" action="/admin/builders/{{ row.builder.id }}/limits">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <fieldset>
+    <div class="fields">
+      <label>New chats <input name="leads" type="number" min="0" max="1000000" required value="{{ row.builder.monthly_leads }}"></label>
+      <label>AI requests <input name="ai_calls" type="number" min="0" max="10000000" required value="{{ row.builder.monthly_ai_calls }}"></label>
+      <p class="wide hint">One answer to a buyer usually needs 1 to 5 AI requests.</p>
+    </div>
+  </fieldset>
+  <div class="actions"><button>Save limits</button></div>
+</form>
+
+<h2>Owners</h2>
+<p class="hint">If you make a new starting password, the owner must change it at the next login. The date and your email address are recorded, and the builder's owners can see them.</p>
+{% if owners.is_empty() %}
+<div class="empty"><h3>No owner yet</h3><p>Add one, so somebody can log in for this builder.</p></div>
+{% else %}
+<table>
+  <thead><tr><th>Name</th><th>Email</th><th>Status</th><th>Change</th></tr></thead>
+  <tbody>
+    {% for user in owners %}
+    <tr>
+      <td class="title">{{ user.name }}</td>
+      <td data-label="Email">{{ user.email }}</td>
+      <td data-label="Status"><span class="badge">{% if !user.active %}Switched off{% else if user.must_change %}Must choose a password{% else %}Active{% endif %}</span></td>
+      <td data-label="Change">
+        <form method="post" action="/admin/builders/{{ row.builder.id }}/owners/{{ user.id }}/password">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button class="link">New starting password<span class="visually-hidden"> for {{ user.name }}</span></button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+<h2>Add an owner</h2>
+<form class="edit" method="post" action="/admin/builders/{{ row.builder.id }}/owners">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <fieldset>
+    <div class="fields">
+      <label>Name <input name="name" maxlength="80" required value="{{ name }}"></label>
+      <label>Email <input name="email" type="email" maxlength="200" autocomplete="off" required value="{{ email }}"></label>
+    </div>
+  </fieldset>
+  <div class="actions"><button>Add owner</button></div>
+</form>
+{% endblock %}

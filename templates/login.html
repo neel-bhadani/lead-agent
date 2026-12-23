@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Log in: {{ brand }}</title>
+  <title>Log in</title>
   <link rel="stylesheet" href="/brand.css">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/dashboard.css">
@@ -11,13 +11,14 @@
 <body>
   <main class="login">
     <div class="login-box">
-      <span class="monogram" aria-hidden="true">{{ initial }}</span>
-      <h1>{{ brand }}</h1>
-      <p class="muted">Sales dashboard</p>
+      <h1>Log in</h1>
+      <p class="muted">For builders and their sales teams</p>
       {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
-      <form method="post" action="/dashboard/login">
+      <form method="post" action="/login">
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" maxlength="200" autocomplete="username" required autofocus>
         <label for="password">Password</label>
-        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+        <input id="password" name="password" type="password" maxlength="200" autocomplete="current-password" required>
         <button>Log in</button>
       </form>
     </div>

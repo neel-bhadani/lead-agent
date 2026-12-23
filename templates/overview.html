@@ -6,7 +6,12 @@
 {% call ui::visit_warning(visits_to_check, true) %}{% endcall %}
 {% if waiting + failed > 0 %}
 <div class="errors" role="alert"><strong>Not in the CRM yet: {{ waiting }} waiting, {{ failed }} failed.</strong>
-  <p>They are saved here. Waiting ones are sent again automatically. <a href="/dashboard/connection">See the details</a></p>
+  <p>They are saved here. Waiting ones are sent again automatically.{% if layout.owner %} <a href="/dashboard/connection">See the details</a>{% endif %}</p>
+</div>
+{% endif %}
+{% if !warnings.is_empty() %}
+<div class="errors" role="alert">{% for warning in warnings %}<strong>{{ warning }}</strong>{% endfor %}
+  <p>At a limit, open chats can go on, but new buyers see a contact form instead of the AI. Please ask the platform admin for a higher limit.</p>
 </div>
 {% endif %}
 <div class="numbers">
@@ -20,4 +25,5 @@
 {% else %}
 {% call ui::lead_table(latest) %}{% endcall %}
 {% endif %}
+<p class="hint usage">Chat link: <a href="/c/{{ layout.slug }}">/c/{{ layout.slug }}</a>. This month: {{ usage.leads }} of {{ usage.monthly_leads }} new chats and {{ usage.ai_calls }} of {{ usage.monthly_ai_calls }} AI requests.</p>
 {% endblock %}

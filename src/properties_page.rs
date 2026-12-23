@@ -9,15 +9,17 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 
 use crate::cards::{price_text, size_text};
+use crate::connector::Connector;
 use crate::dashboard::{Layout, MissingPage, Saved, check_form, page, problem, start};
 use crate::form::{self, Errors, FormData};
 use crate::money::parse_lakh;
 use crate::projects::{
     Availability, CustomField, Feature, FieldKind, FieldValue, Kind, LAKH, Project, same,
 };
-use crate::store::StoreError;
+use crate::store::{LeadStore, PropertyStore, StoreError};
 use crate::tools::{one_line, split_list};
-use crate::web::{App, WebModel, WebStore};
+use crate::users::Role;
+use crate::web::{App, WebModel};
 
 const MAX_FIELDS: usize = 40;
 const NAME_USED: &str = "This name is already used. Please choose another one.";
@@ -27,7 +29,9 @@ const NAME_USED: &str = "This name is already used. Please choose another one.";
 struct PropertiesPage {
     layout: Layout,
     /// True if the properties are copies from the CRM.
-    read_only: bool,
+    from_crm: bool,
+    /// Only owners can change properties, and never the copies from a CRM.
+    can_edit: bool,
     rows: Vec<PropertyRow>,
     saved: bool,
 }
@@ -68,7 +72,9 @@ impl From<Project> for PropertyRow {
 #[template(path = "property.html")]
 struct PropertyPage {
     layout: Layout,
-    read_only: bool,
+    from_crm: bool,
+    /// Only owners can change properties, and never the copies from a CRM.
+    can_edit: bool,
     /// None for a new property.
     id: Option<u32>,
     form: PropertyForm,
@@ -254,25 +260,26 @@ fn feature_value(kind: FieldKind, text: &str) -> Result<FieldValue, &'static str
     }
 }
 
-pub async fn list<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn list<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Query(query): Query<Saved>,
 ) -> Response {
-    let layout = match start(&app, &cookies, "properties").await {
-        Ok(start) => start.layout,
+    let (layout, store) = match start(&app, &cookies, Role::Staff, "properties").await {
+        Ok(start) => (start.layout, start.store),
         Err(response) => return *response,
     };
-    let read_only = match app.chat.store.properties_are_read_only().await {
-        Ok(read_only) => read_only,
+    let from_crm = match store.properties_are_read_only().await {
+        Ok(from_crm) => from_crm,
         Err(error) => return problem(&error),
     };
-    match app.chat.store.all_projects().await {
+    match store.all_projects().await {
         Ok(projects) => page(
             StatusCode::OK,
             PropertiesPage {
+                can_edit: layout.owner && !from_crm,
                 layout,
-                read_only,
+                from_crm,
                 rows: projects.into_iter().map(PropertyRow::from).collect(),
                 saved: query.saved,
             },
@@ -281,44 +288,43 @@ pub async fn list<M: WebModel, S: WebStore>(
     }
 }
 
-pub async fn new<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
-    cookies: CookieJar,
-) -> Response {
+pub async fn new<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: CookieJar) -> Response {
     show(&app, &cookies, None).await
 }
 
-pub async fn edit<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn edit<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Path(id): Path<u32>,
 ) -> Response {
     show(&app, &cookies, Some(id)).await
 }
 
-async fn show<M: WebModel, S: WebStore>(
-    app: &App<M, S>,
-    cookies: &CookieJar,
-    id: Option<u32>,
-) -> Response {
-    let layout = match start(app, cookies, "properties").await {
-        Ok(start) => start.layout,
+async fn show<M: WebModel>(app: &App<M>, cookies: &CookieJar, id: Option<u32>) -> Response {
+    // Staff may look at a property, but adding one is for owners.
+    let role = match id {
+        Some(_) => Role::Staff,
+        None => Role::Owner,
+    };
+    let (layout, store) = match start(app, cookies, role, "properties").await {
+        Ok(start) => (start.layout, start.store),
         Err(response) => return *response,
     };
-    let (project, fields) = match find(app, id).await {
+    let (project, fields) = match find(&store, id).await {
         Ok(found) => found,
         Err(error) => return problem(&error),
     };
-    let read_only = match app.chat.store.properties_are_read_only().await {
-        Ok(read_only) => read_only,
+    let from_crm = match store.properties_are_read_only().await {
+        Ok(from_crm) => from_crm,
         Err(error) => return problem(&error),
     };
-    if (id.is_some() || read_only) && project.is_none() {
+    if (id.is_some() || from_crm) && project.is_none() {
         return page(StatusCode::NOT_FOUND, MissingPage { layout });
     }
     let template = PropertyPage {
+        can_edit: layout.owner && !from_crm,
         layout,
-        read_only,
+        from_crm,
         id,
         form: PropertyForm::of(project, fields),
         kinds: Kind::ALL,
@@ -329,25 +335,25 @@ async fn show<M: WebModel, S: WebStore>(
 }
 
 /// The property with this id, if there is one, and all custom fields.
-async fn find<M: WebModel, S: WebStore>(
-    app: &App<M, S>,
+async fn find(
+    store: &Connector,
     id: Option<u32>,
 ) -> Result<(Option<Project>, Vec<CustomField>), StoreError> {
-    let projects = app.chat.store.all_projects().await?;
+    let projects = store.all_projects().await?;
     let project = projects.into_iter().find(|project| Some(project.id) == id);
-    Ok((project, app.chat.store.custom_fields().await?))
+    Ok((project, store.custom_fields().await?))
 }
 
-pub async fn create<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn create<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Form(data): Form<Vec<(String, String)>>,
 ) -> Response {
     save(&app, &cookies, None, FormData(data)).await
 }
 
-pub async fn update<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn update<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Path(id): Path<u32>,
     Form(data): Form<Vec<(String, String)>>,
@@ -355,20 +361,20 @@ pub async fn update<M: WebModel, S: WebStore>(
     save(&app, &cookies, Some(id), FormData(data)).await
 }
 
-async fn save<M: WebModel, S: WebStore>(
-    app: &App<M, S>,
+async fn save<M: WebModel>(
+    app: &App<M>,
     cookies: &CookieJar,
     id: Option<u32>,
     data: FormData,
 ) -> Response {
-    if let Err(response) = check_form(app, cookies, &data.get("csrf")).await {
+    if let Err(response) = check_form(app, cookies, Role::Owner, &data.get("csrf")).await {
         return *response;
     }
-    let layout = match start(app, cookies, "properties").await {
-        Ok(start) => start.layout,
+    let (layout, store) = match start(app, cookies, Role::Owner, "properties").await {
+        Ok(start) => (start.layout, start.store),
         Err(response) => return *response,
     };
-    match app.chat.store.properties_are_read_only().await {
+    match store.properties_are_read_only().await {
         Ok(false) => {}
         Ok(true) => {
             let message = "Properties come from your CRM. Please change them there.";
@@ -376,14 +382,14 @@ async fn save<M: WebModel, S: WebStore>(
         }
         Err(error) => return problem(&error),
     }
-    let projects = match app.chat.store.all_projects().await {
+    let projects = match store.all_projects().await {
         Ok(projects) => projects,
         Err(error) => return problem(&error),
     };
     if id.is_some() && !projects.iter().any(|project| Some(project.id) == id) {
         return page(StatusCode::NOT_FOUND, MissingPage { layout });
     }
-    let fields = match app.chat.store.custom_fields().await {
+    let fields = match store.custom_fields().await {
         Ok(fields) => fields,
         Err(error) => return problem(&error),
     };
@@ -399,7 +405,7 @@ async fn save<M: WebModel, S: WebStore>(
         {
             vec![NAME_USED.to_string()]
         }
-        Ok(project) => match app.chat.store.save_project(id, &project).await {
+        Ok(project) => match store.save_project(id, &project).await {
             Ok(true) => return Redirect::to("/dashboard/properties?saved=true").into_response(),
             Ok(false) => vec![NAME_USED.to_string()],
             Err(error) => return problem(&error),
@@ -408,7 +414,8 @@ async fn save<M: WebModel, S: WebStore>(
     };
     let template = PropertyPage {
         layout,
-        read_only: false,
+        from_crm: false,
+        can_edit: true,
         id,
         form,
         kinds: Kind::ALL,
@@ -430,25 +437,25 @@ struct FeaturesPage {
     saved: bool,
 }
 
-pub async fn features<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn features<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Query(query): Query<Saved>,
 ) -> Response {
     show_features(&app, &cookies, vec![], query.saved).await
 }
 
-async fn show_features<M: WebModel, S: WebStore>(
-    app: &App<M, S>,
+async fn show_features<M: WebModel>(
+    app: &App<M>,
     cookies: &CookieJar,
     errors: Vec<String>,
     saved: bool,
 ) -> Response {
-    let layout = match start(app, cookies, "properties").await {
-        Ok(start) => start.layout,
+    let (layout, store) = match start(app, cookies, Role::Owner, "properties").await {
+        Ok(start) => (start.layout, start.store),
         Err(response) => return *response,
     };
-    let fields = match app.chat.store.custom_fields().await {
+    let fields = match store.custom_fields().await {
         Ok(fields) => fields,
         Err(error) => return problem(&error),
     };
@@ -467,16 +474,16 @@ async fn show_features<M: WebModel, S: WebStore>(
     page(status, template)
 }
 
-pub async fn add_feature<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn add_feature<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Form(data): Form<Vec<(String, String)>>,
 ) -> Response {
     save_feature(&app, &cookies, None, FormData(data)).await
 }
 
-pub async fn update_feature<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn update_feature<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Path(id): Path<u32>,
     Form(data): Form<Vec<(String, String)>>,
@@ -484,16 +491,17 @@ pub async fn update_feature<M: WebModel, S: WebStore>(
     save_feature(&app, &cookies, Some(id), FormData(data)).await
 }
 
-async fn save_feature<M: WebModel, S: WebStore>(
-    app: &App<M, S>,
+async fn save_feature<M: WebModel>(
+    app: &App<M>,
     cookies: &CookieJar,
     id: Option<u32>,
     data: FormData,
 ) -> Response {
-    if let Err(response) = check_form(app, cookies, &data.get("csrf")).await {
-        return *response;
-    }
-    let fields = match app.chat.store.custom_fields().await {
+    let store = match check_form(app, cookies, Role::Owner, &data.get("csrf")).await {
+        Ok(login) => login.store,
+        Err(response) => return *response,
+    };
+    let fields = match store.custom_fields().await {
         Ok(fields) => fields,
         Err(error) => return problem(&error),
     };
@@ -530,7 +538,7 @@ async fn save_feature<M: WebModel, S: WebStore>(
             // A new feature is always on.
             active: id.is_none() || !data.get("active").is_empty(),
         };
-        match app.chat.store.save_field(id, &field).await {
+        match store.save_field(id, &field).await {
             Ok(true) => {
                 return Redirect::to("/dashboard/properties/features?saved=true").into_response();
             }

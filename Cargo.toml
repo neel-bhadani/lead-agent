@@ -4,14 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+argon2 = "0.6.0"
 askama = "0.16.1"
 axum = "0.8.9"
 axum-extra = { version = "0.12.7", features = ["cookie"] }
+chacha20poly1305 = "0.11.0"
 chrono = { version = "0.4.46", default-features = false, features = ["std", "now", "serde"] }
 dotenvy = "0.15.7"
 fastrand = "2.5.0"
 getrandom = "0.4.4"
 reqwest = { version = "0.13.5", features = ["json"] }
+rpassword = "7.5.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -21,3 +24,9 @@ tokio = { version = "1.55.0", features = ["full"] }
 [dev-dependencies]
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
+
+# Password hashing is slow on purpose. Without this it takes seconds in a debug build.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

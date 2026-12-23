@@ -6,14 +6,14 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::chat::ChatService;
 use crate::chat::testing::fixed_time;
-use crate::connector::{ConnectionStore, Connector};
-use crate::crm::Crm;
+use crate::connector::testing::access;
+use crate::connector::{ConnectionStore, Connector, KeyChange};
 use crate::fake_crm::testing::{ALL_UNKNOWN, DOWN, FINE, KEY, ODD_ANSWERS, Running, connection};
 use crate::llm::{ChatModel, LlmError, Message, Reply, Tool, ToolCall};
 use crate::sqlite::testing::{open_in, temp_dir};
 use crate::store::{LeadStore, VisitState};
+use crate::web::App;
 
 /// A tool's name and inputs.
 type Call = (&'static str, Value);
@@ -59,28 +59,26 @@ impl World {
     async fn start(connected: bool) -> Self {
         let dir = temp_dir();
         let crm = Running::start(&dir, 0).await;
-        let store = Connector::new(
-            open_in(&dir).await,
-            Crm::new(Some(KEY)).unwrap(),
-            fixed_time,
-        );
+        let ai = ScriptedAi::default();
+        let database = open_in(&dir).await.database();
+        let app = App::new(database, ai.clone(), access(), fixed_time);
+        let store = app.site(1).chat.store.clone();
         if connected {
             let fields = store.custom_fields().await.unwrap();
             store
-                .save_connection(&connection(&crm.url, &fields))
+                .save_connection(
+                    &connection(&crm.url, &fields),
+                    KeyChange::Replace(KEY.to_string()),
+                )
                 .await
                 .unwrap();
             store.sync_now().await.unwrap();
         }
-        let ai = ScriptedAi::default();
-        let app = crate::web::router(
-            ChatService::new(ai.clone(), store.clone(), fixed_time),
-            None,
-        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(store.clone().work());
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        let url = format!("http://{}/c/demo-homes", listener.local_addr().unwrap());
+        let router = crate::web::router(app.clone());
+        tokio::spawn(app.work());
+        tokio::spawn(async move { axum::serve(listener, router).await });
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let answer = http

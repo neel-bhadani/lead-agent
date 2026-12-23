@@ -1,14 +1,15 @@
 {% extends "layout.html" %}
 {% import "macros.html" as ui %}
-{% block title %}{% if read_only %}Property{% else if id.is_some() %}Edit property{% else %}Add property{% endif %}{% endblock %}
+{% block title %}{% if !can_edit %}Property{% else if id.is_some() %}Edit property{% else %}Add property{% endif %}{% endblock %}
 {% block content %}
 <a class="back" href="/dashboard/properties">Back to properties</a>
-<h1>{% if read_only %}Property{% else if id.is_some() %}Edit property{% else %}Add property{% endif %}</h1>
+<h1>{% if !can_edit %}Property{% else if id.is_some() %}Edit property{% else %}Add property{% endif %}</h1>
 {% call ui::messages(errors, false) %}{% endcall %}
-{% if read_only %}<p class="hint">Copied from your CRM. Please change it there.</p>{% endif %}
+{% if !layout.owner %}<p class="hint">Only an owner can change a property.</p>
+{% else if from_crm %}<p class="hint">Copied from your CRM. Please change it there.</p>{% endif %}
 <form class="edit" method="post" action="/dashboard/properties{% if let Some(id) = id %}/{{ id }}{% endif %}">
   <input type="hidden" name="csrf" value="{{ layout.csrf }}">
-  <fieldset{% if read_only %} disabled{% endif %}>
+  <fieldset{% if !can_edit %} disabled{% endif %}>
     <legend>Details</legend>
     <div class="fields">
       <label class="wide">Name <input name="name" maxlength="80" required value="{{ form.name }}"></label>
@@ -30,10 +31,10 @@
       <label>Possession date <input name="possession_date" type="date" value="{{ form.possession_date }}"></label>
     </div>
   </fieldset>
-  <fieldset{% if read_only %} disabled{% endif %}>
+  <fieldset{% if !can_edit %} disabled{% endif %}>
     <legend>Custom features</legend>
     <div class="fields">
-      <p class="wide hint">Leave empty what doesn't apply or isn't known. The assistant then tells buyers it doesn't have that detail. <a href="/dashboard/properties/features">Change the list of features</a></p>
+      <p class="wide hint">Leave empty what doesn't apply or isn't known. The assistant then tells buyers it doesn't have that detail.{% if layout.owner %} <a href="/dashboard/properties/features">Change the list of features</a>{% endif %}</p>
       {% for input in form.features %}
       <label>{{ input.field.name }}
         {% match input.field.kind.key() %}
@@ -54,6 +55,6 @@
       {% endfor %}
     </div>
   </fieldset>
-  {% if !read_only %}<div class="actions"><button>Save property</button><a class="button outline" href="/dashboard/properties">Cancel</a></div>{% endif %}
+  {% if can_edit %}<div class="actions"><button>Save property</button><a class="button outline" href="/dashboard/properties">Cancel</a></div>{% endif %}
 </form>
 {% endblock %}

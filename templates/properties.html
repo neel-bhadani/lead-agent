@@ -4,14 +4,17 @@
 {% block content %}
 <div class="head">
   <h1>Properties</h1>
-  <div class="head-links">
+  {% if layout.owner %}<div class="head-links">
     <a class="button outline" href="/dashboard/properties/features">Custom features</a>
-    {% if !read_only %}<a class="button" href="/dashboard/properties/new">Add property</a>{% endif %}
-  </div>
+    {% if can_edit %}<a class="button" href="/dashboard/properties/new">Add property</a>{% endif %}
+  </div>{% endif %}
 </div>
 {% if saved %}<p class="saved" role="status">Saved</p>{% endif %}
-{% if read_only %}<p class="hint">These properties are copied from your CRM. Please change them there. <a href="/dashboard/connection">Sync now or see the connection</a></p>{% endif %}
-{% if rows.is_empty() && read_only %}
+{% if !layout.owner %}<p class="hint">You can look at the properties. Only an owner can change them.</p>
+{% else if from_crm %}<p class="hint">These properties are copied from your CRM. Please change them there. <a href="/dashboard/connection">Sync now or see the connection</a></p>{% endif %}
+{% if rows.is_empty() && !layout.owner %}
+<div class="empty"><h3>No properties yet</h3><p>An owner can add them.</p></div>
+{% else if rows.is_empty() && from_crm %}
 <div class="empty"><h3>No properties yet</h3><p>Nothing was copied from your CRM yet. Look at the Connection page.</p></div>
 {% else if rows.is_empty() %}
 <div class="empty"><h3>No properties yet</h3><p>Add your first property, so the assistant can suggest it to buyers.</p></div>

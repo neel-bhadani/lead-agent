@@ -1,14 +1,18 @@
 //! The website: turns HTTP requests into calls to `ChatService` and back.
 //! Like routes/web.php and a controller in Laravel.
+//!
+//! Which builder a request belongs to is decided in only two places: `open_chat` reads
+//! it from the chat link, and `login` in dashboard.rs from the logged-in user.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use askama::Template;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, extract::Request};
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
@@ -17,24 +21,34 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::agent::AgentReply;
-use crate::chat::{ChatError, ChatService, RecentTimes, lock};
-use crate::connector::ConnectionStore;
-use crate::dashboard::{self, Dashboard};
+use crate::chat::{ChatError, ChatService, MAX_MESSAGE_CHARS, RecentTimes, lock};
+use crate::connector::{Connector, CrmAccess};
+use crate::dashboard;
 use crate::llm::ChatModel;
-use crate::store::{LeadStore, PropertyStore, Sender, SessionStore, SettingsStore, StoreError};
-use crate::token;
-use crate::{connection_page, properties_page, settings_page};
+use crate::settings::Settings;
+use crate::sqlite::{Builder, Database};
+use crate::store::{Contact, LeadStore, NewAlert, Sender, SessionStore, SettingsStore, StoreError};
+use crate::tools::{one_line, parse_phone};
+use crate::usage::Counted;
+use crate::users::LoginLimits;
+use crate::users_page;
+use crate::{admin_page, connection_page, login_page, properties_page, settings_page, token};
 
-/// The `__Host-` start makes browsers insist on HTTPS and this exact website.
-const CHAT_COOKIE: &str = "__Host-chat";
-/// For all visitors together. Without it, a script could skip the message limit
-/// by asking for a new cookie each time.
+/// The `__Host-` start makes browsers insist on HTTPS and this exact website. The
+/// builder's id follows, so each builder's chat has its own cookie.
+const CHAT_COOKIE: &str = "__Host-chat-";
+/// For all visitors of one builder together. Without it, a script could skip the
+/// message limit by asking for a new cookie each time.
 const MAX_NEW_VISITORS_PER_MINUTE: usize = 30;
 /// Far more than the longest allowed message needs.
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 
 /// Many long FAQs in Hindi need much more, because of how forms are sent.
 const MAX_SETTINGS_BYTES: usize = 512 * 1024;
+/// How often we look if there is a new builder that needs a worker.
+const LOOK_FOR_BUILDERS_EVERY: Duration = Duration::from_secs(5);
+/// The alert for somebody who left their details while the AI chat was closed.
+pub const CONTACT_FORM: &str = "contact_form";
 
 /// Only our own files may run or load. Even if some unsafe text got into a page,
 /// the browser would refuse to run it as a script.
@@ -42,34 +56,87 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
 style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; \
 frame-ancestors 'none'";
 
-/// Short names for what every page function below needs.
+/// A short name for what every page function below needs.
 pub trait WebModel: ChatModel + Clone + 'static {}
 impl<T: ChatModel + Clone + 'static> WebModel for T {}
-pub trait WebStore:
-    LeadStore + SettingsStore + PropertyStore + SessionStore + ConnectionStore + Clone + 'static
-{
-}
-impl<T> WebStore for T where
-    T: LeadStore + SettingsStore + PropertyStore + SessionStore + ConnectionStore + Clone + 'static
-{
-}
 
-/// Everything the pages need. Shared by all requests, unlike in PHP.
-pub struct App<M, S> {
-    pub chat: ChatService<M, S>,
-    /// None if DASHBOARD_PASSWORD is not set.
-    pub dashboard: Option<Dashboard>,
+/// One builder's own part of the app: store, chats and limits. Nothing in here is
+/// shared with another builder except the database file and the AI service.
+pub struct BuilderSite<M> {
+    pub chat: ChatService<Counted<M>, Connector>,
     new_visitors: Mutex<RecentTimes>,
 }
 
-pub fn router<M, S>(chat: ChatService<M, S>, dashboard: Option<Dashboard>) -> Router
-where
-    M: WebModel,
-    S: WebStore,
-{
-    let mut routes = Router::new()
-        .route("/", get(chat_page::<M, S>))
-        .route("/brand.css", get(brand_css::<M, S>))
+/// Everything the pages need. Shared by all requests, unlike in PHP.
+pub struct App<M> {
+    pub database: Database,
+    pub clock: fn() -> NaiveDateTime,
+    pub logins: LoginLimits,
+    model: M,
+    access: CrmAccess,
+    sites: Mutex<HashMap<u32, Arc<BuilderSite<M>>>>,
+}
+
+impl<M: WebModel> App<M> {
+    pub fn new(
+        database: Database,
+        model: M,
+        access: CrmAccess,
+        clock: fn() -> NaiveDateTime,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            database,
+            clock,
+            logins: LoginLimits::default(),
+            model,
+            access,
+            sites: Mutex::default(),
+        })
+    }
+
+    /// The part of one builder, made the first time it is needed.
+    pub fn site(&self, builder_id: u32) -> Arc<BuilderSite<M>> {
+        let mut sites = lock(&self.sites);
+        let site = sites.entry(builder_id).or_insert_with(|| {
+            let store = self.database.builder(builder_id);
+            let model = Counted::new(self.model.clone(), store.clone(), self.clock);
+            let store = Connector::new(store, self.access.clone(), self.clock);
+            Arc::new(BuilderSite {
+                chat: ChatService::new(model, store, self.clock),
+                new_visitors: Mutex::default(),
+            })
+        });
+        site.clone()
+    }
+
+    /// Runs next to the web server. Every builder gets their own worker, so a slow or
+    /// broken CRM only holds up its own builder. A switched-off builder keeps theirs,
+    /// because visits that were booked before still have to reach the CRM.
+    pub async fn work(self: Arc<Self>) {
+        let mut working = std::collections::HashSet::new();
+        loop {
+            match self.database.builders().await {
+                Ok(builders) => {
+                    for builder in builders {
+                        if working.insert(builder.id) {
+                            tokio::spawn(self.site(builder.id).chat.store.clone().work());
+                        }
+                    }
+                }
+                Err(error) => eprintln!("Could not read the builders. {error}"),
+            }
+            tokio::time::sleep(LOOK_FOR_BUILDERS_EVERY).await;
+        }
+    }
+}
+
+pub fn router<M: WebModel>(app: Arc<App<M>>) -> Router {
+    Router::new()
+        .route("/", get(home))
+        .route(
+            "/brand.css",
+            get(|| async { file(CSS, Settings::default().css()) }),
+        )
         .route(
             "/style.css",
             get(|| async { file(CSS, include_str!("../static/style.css")) }),
@@ -82,82 +149,119 @@ where
             "/chat.js",
             get(|| async { file(JS, include_str!("../static/chat.js")) }),
         )
-        .route("/session", post(start_session::<M, S>))
         .route(
-            "/messages",
-            get(show_messages::<M, S>).post(send_message::<M, S>),
-        );
-    // Without a password these pages don't exist at all.
-    if dashboard.is_some() {
-        routes = routes
-            .route(
-                "/dashboard.css",
-                get(|| async { file(CSS, include_str!("../static/dashboard.css")) }),
-            )
-            .route(
-                "/dashboard.js",
-                get(|| async { file(JS, include_str!("../static/dashboard.js")) }),
-            )
-            .route("/dashboard", get(dashboard::overview::<M, S>))
-            .route("/dashboard/leads", get(dashboard::leads::<M, S>))
-            .route("/dashboard/leads/{id}", get(dashboard::lead::<M, S>))
-            .route("/dashboard/visits", get(dashboard::visits::<M, S>))
-            .route("/dashboard/alerts", get(dashboard::alerts::<M, S>))
-            .route(
-                "/dashboard/alerts/{id}/done",
-                post(dashboard::alert_done::<M, S>),
-            )
-            .route(
-                "/dashboard/properties",
-                get(properties_page::list::<M, S>).post(properties_page::create::<M, S>),
-            )
-            .route(
-                "/dashboard/properties/new",
-                get(properties_page::new::<M, S>),
-            )
-            .route(
-                "/dashboard/properties/{id}",
-                get(properties_page::edit::<M, S>).post(properties_page::update::<M, S>),
-            )
-            .route(
-                "/dashboard/properties/features",
-                get(properties_page::features::<M, S>).post(properties_page::add_feature::<M, S>),
-            )
-            .route(
-                "/dashboard/properties/features/{id}",
-                post(properties_page::update_feature::<M, S>),
-            )
-            .route(
-                "/dashboard/connection",
-                get(connection_page::show::<M, S>).post(connection_page::save::<M, S>),
-            )
-            .route(
-                "/dashboard/connection/sync",
-                post(connection_page::sync_now::<M, S>),
-            )
-            .route(
-                "/dashboard/connection/retry",
-                post(connection_page::try_again::<M, S>),
-            )
-            .route(
-                "/dashboard/settings",
-                get(settings_page::show::<M, S>)
-                    .post(settings_page::save::<M, S>)
-                    .layer(DefaultBodyLimit::max(MAX_SETTINGS_BYTES)),
-            )
-            .route("/dashboard/login", post(dashboard::log_in::<M, S>))
-            .route("/dashboard/logout", post(dashboard::log_out::<M, S>));
-    }
-
-    routes
+            "/dashboard.css",
+            get(|| async { file(CSS, include_str!("../static/dashboard.css")) }),
+        )
+        .route(
+            "/dashboard.js",
+            get(|| async { file(JS, include_str!("../static/dashboard.js")) }),
+        )
+        // For buyers
+        .route("/c/{slug}", get(chat_page::<M>))
+        .route("/c/{slug}/brand.css", get(brand_css::<M>))
+        .route("/c/{slug}/session", post(start_session::<M>))
+        .route(
+            "/c/{slug}/messages",
+            get(show_messages::<M>).post(send_message::<M>),
+        )
+        .route("/c/{slug}/contact", post(leave_contact::<M>))
+        // For everybody with an account
+        .route(
+            "/login",
+            get(login_page::show::<M>).post(login_page::log_in::<M>),
+        )
+        .route("/logout", post(login_page::log_out::<M>))
+        .route(
+            "/password",
+            get(login_page::password::<M>).post(login_page::change_password::<M>),
+        )
+        // For staff and owners
+        .route("/dashboard", get(dashboard::overview::<M>))
+        .route("/dashboard/brand.css", get(dashboard::brand_css::<M>))
+        .route("/dashboard/leads", get(dashboard::leads::<M>))
+        .route("/dashboard/leads/{id}", get(dashboard::lead::<M>))
+        .route("/dashboard/visits", get(dashboard::visits::<M>))
+        .route("/dashboard/alerts", get(dashboard::alerts::<M>))
+        .route(
+            "/dashboard/alerts/{id}/done",
+            post(dashboard::alert_done::<M>),
+        )
+        // Only for owners
+        .route(
+            "/dashboard/properties",
+            get(properties_page::list::<M>).post(properties_page::create::<M>),
+        )
+        .route("/dashboard/properties/new", get(properties_page::new::<M>))
+        .route(
+            "/dashboard/properties/{id}",
+            get(properties_page::edit::<M>).post(properties_page::update::<M>),
+        )
+        .route(
+            "/dashboard/properties/features",
+            get(properties_page::features::<M>).post(properties_page::add_feature::<M>),
+        )
+        .route(
+            "/dashboard/properties/features/{id}",
+            post(properties_page::update_feature::<M>),
+        )
+        .route(
+            "/dashboard/connection",
+            get(connection_page::show::<M>).post(connection_page::save::<M>),
+        )
+        .route(
+            "/dashboard/connection/sync",
+            post(connection_page::sync_now::<M>),
+        )
+        .route(
+            "/dashboard/connection/retry",
+            post(connection_page::try_again::<M>),
+        )
+        .route(
+            "/dashboard/connection/key/remove",
+            post(connection_page::remove_key::<M>),
+        )
+        .route(
+            "/dashboard/settings",
+            get(settings_page::show::<M>)
+                .post(settings_page::save::<M>)
+                .layer(DefaultBodyLimit::max(MAX_SETTINGS_BYTES)),
+        )
+        .route(
+            "/dashboard/users",
+            get(users_page::show::<M>).post(users_page::add::<M>),
+        )
+        .route(
+            "/dashboard/users/{id}/switch",
+            post(users_page::switch::<M>),
+        )
+        .route(
+            "/dashboard/users/{id}/password",
+            post(users_page::new_password::<M>),
+        )
+        // Only for the platform admin
+        .route(
+            "/admin",
+            get(admin_page::list::<M>).post(admin_page::add::<M>),
+        )
+        .route("/admin/builders/{id}", get(admin_page::builder::<M>))
+        .route("/admin/builders/{id}/switch", post(admin_page::switch::<M>))
+        .route(
+            "/admin/builders/{id}/limits",
+            post(admin_page::save_limits::<M>),
+        )
+        .route(
+            "/admin/builders/{id}/owners",
+            post(admin_page::add_owner::<M>),
+        )
+        .route(
+            "/admin/builders/{id}/owners/{user}/password",
+            post(admin_page::new_password::<M>),
+        )
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn(refuse_other_websites))
         .layer(middleware::from_fn(add_security_headers))
-        .with_state(Arc::new(App {
-            chat,
-            dashboard,
-            new_visitors: Mutex::default(),
-        }))
+        .with_state(app)
 }
 
 const CSS: &str = "text/css; charset=utf-8";
@@ -172,33 +276,183 @@ fn file(kind: &'static str, content: impl IntoResponse) -> impl IntoResponse {
     response
 }
 
+/// The builder's main colour as a stylesheet.
+pub fn colour_file(settings: &Settings) -> Response {
+    file(CSS, settings.css()).into_response()
+}
+
+/// A page with only a title and a text.
+#[derive(Template)]
+#[template(path = "note.html")]
+struct NotePage {
+    /// The address of the stylesheet with the colour.
+    colour: String,
+    brand: String,
+    initial: char,
+    text: String,
+    login: bool,
+}
+
+/// It doesn't list the builders: who they are is nobody else's business.
+async fn home() -> Response {
+    let template = NotePage {
+        colour: "/brand.css".to_string(),
+        brand: "Property assistant".to_string(),
+        initial: 'P',
+        text: "To chat, please open the link that you got from your builder.".to_string(),
+        login: true,
+    };
+    dashboard::page(StatusCode::OK, template)
+}
+
+fn no_such_chat() -> Response {
+    let template = NotePage {
+        colour: "/brand.css".to_string(),
+        brand: "Chat not found".to_string(),
+        initial: '?',
+        text: "This chat link doesn't exist. Please check it, or ask your builder for the link."
+            .to_string(),
+        login: false,
+    };
+    dashboard::page(StatusCode::NOT_FOUND, template)
+}
+
+fn switched_off(slug: &str, settings: Settings) -> Response {
+    let template = NotePage {
+        colour: format!("/c/{slug}/brand.css"),
+        initial: settings.initial(),
+        text: format!(
+            "Our chat is closed at the moment. Please contact {} directly. Thank you for \
+             your understanding.",
+            settings.builder_name
+        ),
+        brand: settings.builder_name,
+        login: false,
+    };
+    dashboard::page(StatusCode::OK, template)
+}
+
+/// The builder of a chat link. This is the only place that decides it for buyers.
+async fn find_builder<M: WebModel>(
+    app: &App<M>,
+    slug: &str,
+) -> Result<Option<(Builder, Arc<BuilderSite<M>>)>, StoreError> {
+    let builder = app.database.builder_by_slug(slug).await?;
+    Ok(builder.map(|builder| {
+        let site = app.site(builder.id);
+        (builder, site)
+    }))
+}
+
+/// The builder of a chat link, if they are switched on.
+async fn open_chat<M: WebModel>(
+    app: &App<M>,
+    slug: &str,
+) -> Result<(Builder, Arc<BuilderSite<M>>), WebError> {
+    match find_builder(app, slug).await? {
+        None => Err(WebError::NoBuilder),
+        Some((builder, _)) if !builder.active => Err(WebError::SwitchedOff),
+        Some(found) => Ok(found),
+    }
+}
+
 #[derive(Template)]
 #[template(path = "chat.html")]
 struct ChatPage {
+    slug: String,
     brand: String,
     initial: char,
     agent_name: String,
     welcome: String,
 }
 
-async fn chat_page<M: WebModel, S: WebStore>(State(app): State<Arc<App<M, S>>>) -> Response {
-    let settings = match app.chat.store.settings().await {
-        Ok(settings) => settings,
-        Err(error) => return dashboard::problem(&error),
-    };
-    let template = ChatPage {
-        initial: settings.initial(),
-        brand: settings.builder_name,
-        agent_name: settings.agent_name,
-        welcome: settings.welcome_message,
-    };
-    dashboard::page(StatusCode::OK, template)
+/// Instead of the chat when the builder's monthly limit is reached.
+#[derive(Template)]
+#[template(path = "contact.html")]
+struct ContactPage {
+    slug: String,
+    brand: String,
+    initial: char,
+    sent: bool,
+    error: String,
+    name: String,
+    phone: String,
+    message: String,
 }
 
-/// The builder's main colour.
-async fn brand_css<M: WebModel, S: WebStore>(State(app): State<Arc<App<M, S>>>) -> Response {
-    match app.chat.store.settings().await {
-        Ok(settings) => file(CSS, settings.css()).into_response(),
+impl ContactPage {
+    fn new(slug: String, settings: Settings) -> Self {
+        Self {
+            slug,
+            initial: settings.initial(),
+            brand: settings.builder_name,
+            sent: false,
+            error: String::new(),
+            name: String::new(),
+            phone: String::new(),
+            message: String::new(),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Sent {
+    #[serde(default)]
+    sent: bool,
+}
+
+async fn chat_page<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
+    Path(slug): Path<String>,
+    cookies: CookieJar,
+    Query(query): Query<Sent>,
+) -> Response {
+    let made = async {
+        let Some((builder, site)) = find_builder(&app, &slug).await? else {
+            return Ok(no_such_chat());
+        };
+        let store = &site.chat.store;
+        let settings = store.settings().await?;
+        if !builder.active {
+            return Ok(switched_off(&builder.slug, settings));
+        }
+        let now = (app.clock)();
+        let open = match current_lead(store, builder.id, &cookies).await? {
+            Some(lead_id) => store.may_chat(lead_id, now, false).await?,
+            None => store.local().usage(now).await?.has_room(),
+        };
+        if query.sent || !open {
+            let template = ContactPage {
+                sent: query.sent,
+                ..ContactPage::new(builder.slug, settings)
+            };
+            return Ok(dashboard::page(StatusCode::OK, template));
+        }
+        let template = ChatPage {
+            slug: builder.slug,
+            initial: settings.initial(),
+            brand: settings.builder_name,
+            agent_name: settings.agent_name,
+            welcome: settings.welcome_message,
+        };
+        Ok::<_, StoreError>(dashboard::page(StatusCode::OK, template))
+    };
+    made.await
+        .unwrap_or_else(|error| dashboard::problem(&error))
+}
+
+/// The builder's main colour. Also for a switched-off builder, whose page has it too.
+async fn brand_css<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
+    Path(slug): Path<String>,
+) -> Response {
+    let site = match find_builder(&app, &slug).await {
+        Ok(Some((_, site))) => site,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return dashboard::problem(&error),
+    };
+    match site.chat.store.settings().await {
+        Ok(settings) => colour_file(&settings),
         Err(error) => dashboard::problem(&error),
     }
 }
@@ -236,7 +490,7 @@ pub async fn add_security_headers(request: Request, next: Next) -> Response {
 }
 
 /// A cookie that scripts can't read and that goes away when the browser closes.
-pub fn session_cookie(name: &'static str, token: String) -> Cookie<'static> {
+pub fn session_cookie(name: String, token: String) -> Cookie<'static> {
     Cookie::build((name, token))
         .path("/")
         .http_only(true)
@@ -246,57 +500,70 @@ pub fn session_cookie(name: &'static str, token: String) -> Cookie<'static> {
 }
 
 /// The only place that decides which lead a browser is. It uses nothing but the
-/// secret cookie, so a visitor can't ask for another lead.
-async fn current_lead<S: SessionStore>(
-    store: &S,
+/// secret cookie, so a visitor can't ask for another lead. `store` only finds leads of
+/// its own builder, whatever cookie is sent.
+async fn current_lead(
+    store: &impl SessionStore,
+    builder_id: u32,
     cookies: &CookieJar,
 ) -> Result<Option<u32>, StoreError> {
-    match cookies.get(CHAT_COOKIE) {
+    match cookies.get(&format!("{CHAT_COOKIE}{builder_id}")) {
         Some(cookie) => store.lead_for_session(&token::hash(cookie.value())).await,
         None => Ok(None),
     }
 }
 
-/// Called by the page just before a message is sent. A new browser gets a new
-/// lead and a cookie; a known browser keeps its own.
-async fn start_session<M, S>(
-    State(app): State<Arc<App<M, S>>>,
-    cookies: CookieJar,
-) -> Result<Response, WebError>
-where
-    M: WebModel,
-    S: WebStore,
-{
-    let store = &app.chat.store;
-    if current_lead(store, &cookies).await?.is_some() {
-        return Ok(StatusCode::NO_CONTENT.into_response());
-    }
-    if !lock(&app.new_visitors).allow(MAX_NEW_VISITORS_PER_MINUTE, Instant::now()) {
-        eprintln!("Too many new visitors this minute.");
+/// Creates a lead for a new browser. Returns the lead's id and its cookie.
+async fn new_lead<M: WebModel>(
+    app: &App<M>,
+    builder: &Builder,
+    site: &BuilderSite<M>,
+    chat: bool,
+) -> Result<(u32, Cookie<'static>), WebError> {
+    if !lock(&site.new_visitors).allow(MAX_NEW_VISITORS_PER_MINUTE, Instant::now()) {
+        eprintln!("Builder {}: too many new visitors this minute.", builder.id);
         return Err(ChatError::Unavailable.into());
     }
-
     let token = token::new_token();
-    store
-        .start_session(&token::hash(&token), (app.chat.clock)())
-        .await?;
-    let cookies = cookies.add(session_cookie(CHAT_COOKIE, token));
-    Ok((StatusCode::NO_CONTENT, cookies).into_response())
+    let store = &site.chat.store;
+    let lead_id = store
+        .start_session(&token::hash(&token), (app.clock)(), chat)
+        .await?
+        .ok_or(WebError::LimitReached)?;
+    let name = format!("{CHAT_COOKIE}{}", builder.id);
+    Ok((lead_id, session_cookie(name, token)))
 }
 
-async fn show_messages<M, S>(
-    State(app): State<Arc<App<M, S>>>,
+/// Called by the page just before a message is sent. A new browser gets a new
+/// lead and a cookie; a known browser keeps its own.
+async fn start_session<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
+    Path(slug): Path<String>,
     cookies: CookieJar,
-) -> Result<Response, WebError>
-where
-    M: WebModel,
-    S: WebStore,
-{
-    let Some(lead_id) = current_lead(&app.chat.store, &cookies).await? else {
+) -> Result<Response, WebError> {
+    let (builder, site) = open_chat(&app, &slug).await?;
+    let store = &site.chat.store;
+    if let Some(lead_id) = current_lead(store, builder.id, &cookies).await? {
+        return match store.may_chat(lead_id, (app.clock)(), true).await? {
+            true => Ok(StatusCode::NO_CONTENT.into_response()),
+            false => Err(WebError::LimitReached),
+        };
+    }
+    let (_, cookie) = new_lead(&app, &builder, &site, true).await?;
+    Ok((StatusCode::NO_CONTENT, cookies.add(cookie)).into_response())
+}
+
+async fn show_messages<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
+    Path(slug): Path<String>,
+    cookies: CookieJar,
+) -> Result<Response, WebError> {
+    let (builder, site) = open_chat(&app, &slug).await?;
+    let Some(lead_id) = current_lead(&site.chat.store, builder.id, &cookies).await? else {
         return Ok(Json(json!({ "messages": [], "pending": false })).into_response());
     };
-    let messages = app.chat.history(lead_id).await?;
-    let today = (app.chat.clock)().date();
+    let messages = site.chat.history(lead_id).await?;
+    let today = (app.clock)().date();
     let list: Vec<_> = messages
         .iter()
         .map(|saved| {
@@ -314,7 +581,7 @@ where
             })
         })
         .collect();
-    let pending = app.chat.has_pending_visit(lead_id).await?;
+    let pending = site.chat.has_pending_visit(lead_id).await?;
     Ok(Json(json!({ "messages": list, "pending": pending })).into_response())
 }
 
@@ -343,27 +610,130 @@ struct NewMessage {
     text: String,
 }
 
-async fn send_message<M, S>(
-    State(app): State<Arc<App<M, S>>>,
+async fn send_message<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
+    Path(slug): Path<String>,
     cookies: CookieJar,
     Json(message): Json<NewMessage>,
-) -> Result<Response, WebError>
-where
-    M: WebModel,
-    S: WebStore,
-{
-    let lead_id = current_lead(&app.chat.store, &cookies)
+) -> Result<Response, WebError> {
+    let (builder, site) = open_chat(&app, &slug).await?;
+    let store = &site.chat.store;
+    let lead_id = current_lead(store, builder.id, &cookies)
         .await?
         .ok_or(WebError::NoSession)?;
-    let reply = app.chat.send(lead_id, &message.text, &message.id).await?;
-    let pending = app.chat.has_pending_visit(lead_id).await?;
+    if !store.may_chat(lead_id, (app.clock)(), true).await? {
+        return Err(WebError::LimitReached);
+    }
+    let reply = site.chat.send(lead_id, &message.text, &message.id).await?;
+    let pending = site.chat.has_pending_visit(lead_id).await?;
     Ok(Json(json!({ "reply": reply_json(&reply), "pending": pending })).into_response())
+}
+
+#[derive(Deserialize)]
+struct ContactForm {
+    name: String,
+    phone: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// The form that new buyers see at the monthly limit. No AI is used here.
+async fn leave_contact<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
+    Path(slug): Path<String>,
+    cookies: CookieJar,
+    Form(form): Form<ContactForm>,
+) -> Response {
+    match save_contact(&app, &slug, cookies, form).await {
+        Ok(response) => response,
+        Err(WebError::NoBuilder) => no_such_chat(),
+        // The page itself says that the chat is closed.
+        Err(WebError::SwitchedOff) => Redirect::to(&format!("/c/{slug}")).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Sorry, your details could not be saved. Please go back and try again in a few \
+             minutes.",
+        )
+            .into_response(),
+    }
+}
+
+async fn save_contact<M: WebModel>(
+    app: &App<M>,
+    slug: &str,
+    cookies: CookieJar,
+    form: ContactForm,
+) -> Result<Response, WebError> {
+    let (builder, site) = open_chat(app, slug).await?;
+    let store = &site.chat.store;
+    let name = one_line(&form.name);
+    let message = one_line(&form.message);
+    let error = if name.is_empty() || name.chars().count() > 80 {
+        "Please type your name, with at most 80 characters.".to_string()
+    } else if message.chars().count() > MAX_MESSAGE_CHARS {
+        format!("Please keep your message under {MAX_MESSAGE_CHARS} characters.")
+    } else {
+        String::new()
+    };
+    let phone = parse_phone(&json!(form.phone.trim()));
+    let (Ok(phone), true) = (phone, error.is_empty()) else {
+        let error = match error.is_empty() {
+            true => "Please type a 10-digit mobile number, or start with + and a country code."
+                .to_string(),
+            false => error,
+        };
+        let template = ContactPage {
+            error,
+            name: form.name,
+            phone: form.phone,
+            message: form.message,
+            ..ContactPage::new(builder.slug, store.settings().await?)
+        };
+        return Ok(dashboard::page(StatusCode::UNPROCESSABLE_ENTITY, template));
+    };
+
+    let (lead_id, cookies) = match current_lead(store, builder.id, &cookies).await? {
+        Some(lead_id) => (lead_id, cookies),
+        None => {
+            let (lead_id, cookie) = new_lead(app, &builder, &site, false).await?;
+            (lead_id, cookies.add(cookie))
+        }
+    };
+    let contact = Contact {
+        name: Some(name),
+        phone: Some(phone),
+    };
+    store.save_contact(lead_id, &contact).await?;
+    // Sending the form twice is not another job for the team.
+    let summary = match message.is_empty() {
+        true => "Please call the buyer.".to_string(),
+        false => format!("Please call the buyer. They wrote: {message}"),
+    };
+    let lead = store.lead(lead_id).await?;
+    let known = lead.is_some_and(|lead| {
+        let mut alerts = lead.alerts.iter().filter(|alert| alert.done_at.is_none());
+        alerts.any(|alert| alert.reason == CONTACT_FORM && alert.summary == summary)
+    });
+    if !known {
+        let alert = NewAlert {
+            reason: CONTACT_FORM.to_string(),
+            summary,
+            created_at: (app.clock)(),
+        };
+        store.add_alert(lead_id, &alert).await?;
+    }
+    let done = Redirect::to(&format!("/c/{}?sent=true", builder.slug));
+    Ok((cookies, done).into_response())
 }
 
 /// A problem, turned into a status code and a friendly message for the page.
 pub enum WebError {
     Chat(ChatError),
     NoSession,
+    NoBuilder,
+    SwitchedOff,
+    /// The page then loads again and shows the contact form.
+    LimitReached,
 }
 
 impl From<ChatError> for WebError {
@@ -381,11 +751,24 @@ impl From<StoreError> for WebError {
 
 impl IntoResponse for WebError {
     fn into_response(self) -> Response {
+        let reload = matches!(self, Self::LimitReached | Self::SwitchedOff);
         let (status, message) = match self {
             Self::NoSession => (
                 StatusCode::UNAUTHORIZED,
                 "Your browser didn't keep our cookie. Please allow cookies and try again."
                     .to_string(),
+            ),
+            Self::NoBuilder => (
+                StatusCode::NOT_FOUND,
+                "This chat link doesn't exist.".to_string(),
+            ),
+            Self::SwitchedOff => (
+                StatusCode::FORBIDDEN,
+                "Our chat is closed at the moment.".to_string(),
+            ),
+            Self::LimitReached => (
+                StatusCode::FORBIDDEN,
+                "Please leave your details, and our team will contact you.".to_string(),
             ),
             Self::Chat(error) => {
                 let status = match error {
@@ -399,74 +782,88 @@ impl IntoResponse for WebError {
                 (status, error.to_string())
             }
         };
-        (status, Json(json!({ "error": message }))).into_response()
+        (status, Json(json!({ "error": message, "reload": reload }))).into_response()
     }
 }
 
+/// Helpers for tests in any file.
 #[cfg(test)]
-mod tests {
+pub mod testing {
     use super::*;
-    use crate::chat::MAX_MESSAGE_CHARS;
     use crate::chat::testing::{FakeAi, fixed_time};
-    use crate::connector::Connector;
-    use crate::crm::Crm;
-    use crate::fake_crm::testing::{KEY, Running, connection};
-    use crate::sqlite::SqliteStore;
+    use crate::connector::testing::access;
+    use crate::fake_crm::testing::{KEY, connection};
     use crate::sqlite::testing::{open_in, temp_dir};
-    use crate::store::{self, Contact, Requirements};
+    use crate::sqlite::{NewUser, SqliteStore};
+    use crate::users::{Role, hash_password};
     use axum::body::{Body, to_bytes};
-    use serde_json::Value;
     use tempfile::TempDir;
     use tower::ServiceExt;
 
-    const PASSWORD: &str = "fake-test-password";
+    pub const PASSWORD: &str = "fake-test-password";
 
     /// The website with a fake AI and its own temporary database.
-    struct Site {
-        router: Router,
-        store: SqliteStore,
-        ai: FakeAi,
-        _dir: TempDir,
+    pub struct Site {
+        pub router: Router,
+        pub store: SqliteStore,
+        pub ai: FakeAi,
+        pub _dir: TempDir,
     }
 
-    struct Answer {
-        status: StatusCode,
+    pub struct Answer {
+        pub status: StatusCode,
         /// The Set-Cookie header, or "" if there was none.
-        set_cookie: String,
-        headers: axum::http::HeaderMap,
-        body: String,
+        pub set_cookie: String,
+        pub headers: axum::http::HeaderMap,
+        pub body: String,
     }
 
     impl Answer {
         /// The part of Set-Cookie that a browser sends back.
-        fn cookie(&self) -> String {
+        pub fn cookie(&self) -> String {
             self.set_cookie.split(';').next().unwrap().to_string()
         }
     }
 
-    async fn site_with(password: Option<&str>) -> Site {
+    pub const OWNER: &str = "owner@example.com";
+
+    /// Adds a person who already chose the password PASSWORD.
+    pub async fn add_person(store: &SqliteStore, role: Role, email: &str) {
+        static HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+        let hash = HASH.get_or_init(async || hash_password(PASSWORD).await.unwrap());
+        let user = NewUser {
+            name: format!("Test {}", role.label()),
+            email: email.to_string(),
+            password_hash: hash.await.clone(),
+        };
+        let database = store.database();
+        if role == Role::Admin {
+            assert!(database.save_admin(&user).await.unwrap());
+            return;
+        }
+        assert!(store.add_user(role, &user).await.unwrap());
+        let (saved, _) = database.user_by_email(email).await.unwrap().unwrap();
+        let changed = database.change_password(saved.id, &user.password_hash);
+        changed.await.unwrap();
+    }
+
+    /// Demo Homes with one owner.
+    pub async fn site() -> Site {
         let dir = temp_dir();
         let store = open_in(&dir).await;
+        add_person(&store, Role::Owner, OWNER).await;
         let ai = FakeAi::new();
-        let chat = ChatService::new(
-            ai.clone(),
-            Connector::new(store.clone(), Crm::new(Some(KEY)).unwrap(), fixed_time),
-            fixed_time,
-        );
+        let app = App::new(store.database(), ai.clone(), access(), fixed_time);
         Site {
-            router: router(chat, Dashboard::new(password)),
+            router: router(app),
             store,
             ai,
             _dir: dir,
         }
     }
 
-    async fn site() -> Site {
-        site_with(Some(PASSWORD)).await
-    }
-
     impl Site {
-        async fn request(
+        pub async fn request(
             &self,
             method: &str,
             path: &str,
@@ -498,48 +895,137 @@ mod tests {
             }
         }
 
-        async fn get(&self, path: &str, cookie: &str) -> Answer {
+        pub async fn get(&self, path: &str, cookie: &str) -> Answer {
             self.request("GET", path, cookie, "", String::new()).await
         }
 
         /// Opens the chat in a new browser and returns its cookie.
-        async fn new_visitor(&self) -> String {
+        pub async fn new_visitor(&self) -> String {
             let answer = self
-                .request("POST", "/session", "", "", String::new())
+                .request("POST", "/c/demo-homes/session", "", "", String::new())
                 .await;
             assert_eq!(answer.status, StatusCode::NO_CONTENT);
             answer.cookie()
         }
 
-        async fn say(&self, cookie: &str, text: &str) -> Answer {
+        pub async fn say(&self, cookie: &str, text: &str) -> Answer {
             self.say_with_id(cookie, text, &token::new_token()).await
         }
 
-        async fn say_with_id(&self, cookie: &str, text: &str, id: &str) -> Answer {
+        pub async fn say_with_id(&self, cookie: &str, text: &str, id: &str) -> Answer {
             let body = json!({ "id": id, "text": text }).to_string();
-            self.request("POST", "/messages", cookie, "application/json", body)
-                .await
+            self.request(
+                "POST",
+                "/c/demo-homes/messages",
+                cookie,
+                "application/json",
+                body,
+            )
+            .await
         }
 
         /// The CSRF token from the hidden field in the dashboard's forms.
-        async fn csrf(&self, cookie: &str) -> String {
+        pub async fn csrf(&self, cookie: &str) -> String {
             let page = self.get("/dashboard", cookie).await.body;
             let start = page.find("name=\"csrf\" value=\"").unwrap() + 19;
             page[start..start + 64].to_string()
         }
 
-        async fn submit(&self, path: &str, cookie: &str, body: String) -> Answer {
+        pub async fn submit(&self, path: &str, cookie: &str, body: String) -> Answer {
             let kind = "application/x-www-form-urlencoded";
             self.request("POST", path, cookie, kind, body).await
         }
 
-        async fn log_in(&self, password: &str) -> Answer {
-            let kind = "application/x-www-form-urlencoded";
-            let body = format!("password={password}");
-            self.request("POST", "/dashboard/login", "", kind, body)
-                .await
+        pub async fn log_in(&self, password: &str) -> Answer {
+            self.log_in_as(OWNER, password).await
+        }
+
+        pub async fn log_in_as(&self, email: &str, password: &str) -> Answer {
+            let form = encode(&[("email", email), ("password", password)]);
+            self.submit("/login", "", form).await
         }
     }
+
+    /// Turns inputs into the text that a browser sends for a form.
+    pub fn encode(inputs: &[(&str, &str)]) -> String {
+        let encode = |text: &str| -> String {
+            text.bytes()
+                .map(|byte| match byte {
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => (byte as char).to_string(),
+                    _ => format!("%{byte:02X}"),
+                })
+                .collect()
+        };
+        let pairs: Vec<_> = inputs
+            .iter()
+            .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
+            .collect();
+        pairs.join("&")
+    }
+
+    /// The Settings form with everything filled in. `changes` replace single inputs.
+    pub fn settings_form(csrf: &str, changes: &[(&str, &str)]) -> String {
+        let mut inputs = vec![
+            ("csrf", csrf),
+            ("builder_name", "Test Builders"),
+            ("main_colour", "#1d4e89"),
+            ("agent_name", "Tara"),
+            ("welcome_message", "Namaste! How can I help?"),
+            ("tone", "formal"),
+            ("languages", "English\nMarathi"),
+            ("locations", "Baner"),
+            ("buyer_questions", "When do you want to move in?"),
+            ("visit_day", "0"),
+            ("visit_day", "3"),
+            ("visit_from", "11:00"),
+            ("visit_to", "17:00"),
+            ("holiday", "2026-12-25"),
+            ("holiday", ""),
+            ("contact_name", "Ravi Test"),
+            ("contact_phone", "98000 00099"),
+            ("faq_question", "Do you have a loan desk?"),
+            ("faq_answer", "Yes, at the site office."),
+        ];
+        for (name, value) in changes {
+            inputs.retain(|(input, _)| input != name);
+            inputs.push((name, value));
+        }
+        encode(&inputs)
+    }
+
+    /// The Connection form, filled in for the fake CRM.
+    pub async fn connection_form(site: &Site, csrf: &str, url: &str, action: &str) -> String {
+        let fields = site.store.custom_fields().await.unwrap();
+        let mapping = connection(url, &fields).mapping;
+        let mut inputs = vec![
+            ("csrf".to_string(), csrf.to_string()),
+            ("mode".to_string(), "connected".to_string()),
+            ("url".to_string(), url.to_string()),
+            ("crm_key".to_string(), KEY.to_string()),
+            ("price_unit".to_string(), "rupees".to_string()),
+            ("action".to_string(), action.to_string()),
+        ];
+        inputs.extend(mapping.names);
+        let features = mapping.features.into_iter();
+        inputs.extend(features.map(|(id, name)| (format!("feature_{id}"), name)));
+        let inputs: Vec<_> = inputs
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        encode(&inputs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{PASSWORD, connection_form, encode, settings_form, site};
+    use super::*;
+    use crate::fake_crm::testing::{KEY, Running};
+    use crate::store::{self, Contact, Requirements};
+    use crate::users::TRIES_PER_ACCOUNT;
+    use axum::body::Body;
+    use serde_json::Value;
+    use tower::ServiceExt;
 
     // The chat
 
@@ -547,7 +1033,7 @@ mod tests {
     async fn the_chat_page_opens_and_says_it_is_an_ai() {
         let site = site().await;
 
-        let page = site.get("/", "").await;
+        let page = site.get("/c/demo-homes", "").await;
 
         assert_eq!(page.status, StatusCode::OK);
         assert!(page.body.contains("AI assistant"));
@@ -561,19 +1047,19 @@ mod tests {
     #[tokio::test]
     async fn the_cookie_is_random_and_protected() {
         let site = site().await;
-        let new = || site.request("POST", "/session", "", "", String::new());
+        let new = || site.request("POST", "/c/demo-homes/session", "", "", String::new());
 
         let (first, second) = (new().await, new().await);
 
         assert_ne!(first.cookie(), second.cookie());
-        assert_eq!(first.cookie().len(), "__Host-chat=".len() + 64);
+        assert_eq!(first.cookie().len(), "__Host-chat-1=".len() + 64);
         for part in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/"] {
             assert!(first.set_cookie.contains(part), "{part} is missing");
         }
         assert!(!first.set_cookie.contains("Max-Age"));
 
         // The database must hold only the hash, never the cookie itself.
-        let token = first.cookie().replace("__Host-chat=", "");
+        let token = first.cookie().replace("__Host-chat-1=", "");
         assert_eq!(site.store.lead_for_session(&token).await, Ok(None));
     }
 
@@ -584,12 +1070,12 @@ mod tests {
         assert_eq!(site.say(&cookie, "Hello").await.status, StatusCode::OK);
 
         let again = site
-            .request("POST", "/session", &cookie, "", String::new())
+            .request("POST", "/c/demo-homes/session", &cookie, "", String::new())
             .await;
 
         assert_eq!(again.set_cookie, "");
         assert_eq!(site.store.count("SELECT COUNT(*) FROM leads").await, 2);
-        let history = site.get("/messages", &cookie).await.body;
+        let history = site.get("/c/demo-homes/messages", &cookie).await.body;
         let history: Value = serde_json::from_str(&history).unwrap();
         assert_eq!(history["messages"].as_array().unwrap().len(), 2);
         assert_eq!(history["messages"][0]["text"], "Hello");
@@ -612,7 +1098,7 @@ mod tests {
 
         // Not on the second visitor's page...
         assert!(answer.body.contains("You said: Hello"));
-        let history = site.get("/messages", &second).await.body;
+        let history = site.get("/c/demo-homes/messages", &second).await.body;
         assert!(history.contains("Hello") && !history.contains("secret"));
         assert!(!history.contains("Green Heights") && history.contains("\"pending\":false"));
         // ...not in what the AI was told about them...
@@ -646,8 +1132,8 @@ mod tests {
         let real = site.new_visitor().await;
         site.say(&real, "My secret plan").await;
 
-        for cookie in ["", "__Host-chat=1", "__Host-chat=", "chat=2"] {
-            let history = site.get("/messages", cookie).await;
+        for cookie in ["", "__Host-chat-1=1", "__Host-chat-1=", "chat=2"] {
+            let history = site.get("/c/demo-homes/messages", cookie).await;
             assert_eq!(history.body, r#"{"messages":[],"pending":false}"#);
             let answer = site.say(cookie, "Hello").await;
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
@@ -693,7 +1179,7 @@ mod tests {
         }
 
         let answer = site
-            .request("POST", "/session", "", "", String::new())
+            .request("POST", "/c/demo-homes/session", "", "", String::new())
             .await;
 
         assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -703,23 +1189,11 @@ mod tests {
     // The dashboard
 
     #[tokio::test]
-    async fn the_dashboard_is_off_without_a_password() {
-        for password in [None, Some(""), Some("  ")] {
-            let site = site_with(password).await;
-            assert_eq!(
-                site.get("/dashboard", "").await.status,
-                StatusCode::NOT_FOUND
-            );
-            assert_eq!(site.log_in("").await.status, StatusCode::NOT_FOUND);
-        }
-    }
-
-    #[tokio::test]
     async fn the_dashboard_needs_the_right_password() {
         let site = site().await;
         let visitor = site.new_visitor().await;
 
-        for cookie in ["", "__Host-dashboard=1", &visitor] {
+        for cookie in ["", "__Host-login=1", &visitor] {
             let page = site.get("/dashboard", cookie).await;
             assert_eq!(page.status, StatusCode::UNAUTHORIZED);
             assert!(!page.body.contains("Test Buyer"));
@@ -741,7 +1215,7 @@ mod tests {
         let cookie = site.log_in(PASSWORD).await.cookie();
 
         let csrf = site.csrf(&cookie).await;
-        site.submit("/dashboard/logout", &cookie, format!("csrf={csrf}"))
+        site.submit("/logout", &cookie, format!("csrf={csrf}"))
             .await;
 
         let page = site.get("/dashboard", &cookie).await;
@@ -751,7 +1225,7 @@ mod tests {
     #[tokio::test]
     async fn password_guessing_is_limited() {
         let site = site().await;
-        for _ in 0..dashboard::MAX_LOGINS_PER_MINUTE {
+        for _ in 0..TRIES_PER_ACCOUNT {
             site.log_in("wrong").await;
         }
 
@@ -781,14 +1255,14 @@ mod tests {
         site.store.save_contact(2, &contact).await.unwrap();
         site.store
             .run_sql(
-                "INSERT INTO alerts (lead_id, reason, summary, created_at)
-                 VALUES (2, 'upset', '<img src=x onerror=alert(1)>', '2026-12-22T14:30:00')",
+                "INSERT INTO alerts (builder_id, lead_id, reason, summary, created_at)
+                 VALUES (1, 2, 'upset', '<img src=x onerror=alert(1)>', '2026-12-22T14:30:00')",
             )
             .await;
         site.store
             .run_sql(
-                "INSERT INTO site_visits (lead_id, project_id, visit_date, visit_time)
-                 VALUES (2, 1, '2026-12-23', '16:30:00')",
+                "INSERT INTO site_visits (builder_id, lead_id, project_id, visit_date, visit_time)
+                 VALUES (1, 2, 1, '2026-12-23', '16:30:00')",
             )
             .await;
         let cookie = site.log_in(PASSWORD).await.cookie();
@@ -840,8 +1314,8 @@ mod tests {
         let site = site().await;
         site.store
             .run_sql(
-                "INSERT INTO alerts (lead_id, reason, summary, created_at)
-                 VALUES (1, 'upset', 'Waited too long.', '2026-12-22T14:30:00')",
+                "INSERT INTO alerts (builder_id, lead_id, reason, summary, created_at)
+                 VALUES (1, 1, 'upset', 'Waited too long.', '2026-12-22T14:30:00')",
             )
             .await;
         let cookie = site.log_in(PASSWORD).await.cookie();
@@ -874,7 +1348,7 @@ mod tests {
         ] {
             let request = Request::builder()
                 .method("POST")
-                .uri("/session")
+                .uri("/c/demo-homes/session")
                 .header("sec-fetch-site", from)
                 .body(Body::empty())
                 .unwrap();
@@ -905,7 +1379,7 @@ mod tests {
             "features": []
         }]);
         assert_eq!(answer["reply"]["cards"], cards);
-        let history = site.get("/messages", &cookie).await.body;
+        let history = site.get("/c/demo-homes/messages", &cookie).await.body;
         let history: Value = serde_json::from_str(&history).unwrap();
         assert_eq!(history["messages"][1]["cards"], cards);
     }
@@ -970,53 +1444,6 @@ mod tests {
 
     // Settings and properties
 
-    /// Turns inputs into the text that a browser sends for a form.
-    fn encode(inputs: &[(&str, &str)]) -> String {
-        let encode = |text: &str| -> String {
-            text.bytes()
-                .map(|byte| match byte {
-                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' => (byte as char).to_string(),
-                    _ => format!("%{byte:02X}"),
-                })
-                .collect()
-        };
-        let pairs: Vec<_> = inputs
-            .iter()
-            .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
-            .collect();
-        pairs.join("&")
-    }
-
-    /// The Settings form with everything filled in. `changes` replace single inputs.
-    fn settings_form(csrf: &str, changes: &[(&str, &str)]) -> String {
-        let mut inputs = vec![
-            ("csrf", csrf),
-            ("builder_name", "Test Builders"),
-            ("main_colour", "#1d4e89"),
-            ("agent_name", "Tara"),
-            ("welcome_message", "Namaste! How can I help?"),
-            ("tone", "formal"),
-            ("languages", "English\nMarathi"),
-            ("locations", "Baner"),
-            ("buyer_questions", "When do you want to move in?"),
-            ("visit_day", "0"),
-            ("visit_day", "3"),
-            ("visit_from", "11:00"),
-            ("visit_to", "17:00"),
-            ("holiday", "2026-12-25"),
-            ("holiday", ""),
-            ("contact_name", "Ravi Test"),
-            ("contact_phone", "98000 00099"),
-            ("faq_question", "Do you have a loan desk?"),
-            ("faq_answer", "Yes, at the site office."),
-        ];
-        for (name, value) in changes {
-            inputs.retain(|(input, _)| input != name);
-            inputs.push((name, value));
-        }
-        encode(&inputs)
-    }
-
     #[tokio::test]
     async fn saved_settings_apply_at_once() {
         let site = site().await;
@@ -1037,11 +1464,16 @@ mod tests {
         assert_eq!(saved.alert_contacts[0].phone, "+919800000099");
 
         // The same running server uses them for the page, the AI and the checks.
-        let page = site.get("/", "").await.body;
+        let page = site.get("/c/demo-homes", "").await.body;
         for part in ["Test Builders", "Tara", "Namaste!", "AI assistant"] {
             assert!(page.contains(part), "{part} is missing");
         }
-        assert!(site.get("/brand.css", "").await.body.contains("#1d4e89"));
+        assert!(
+            site.get("/c/demo-homes/brand.css", "")
+                .await
+                .body
+                .contains("#1d4e89")
+        );
         site.say(&visitor, "propose").await; // for Wednesday, which is now closed
         assert!(
             lock(&site.ai.seen)
@@ -1199,7 +1631,7 @@ mod tests {
         site.say(&pending, "contact").await;
         site.say(&pending, "propose").await;
         assert!(
-            site.get("/messages", &pending)
+            site.get("/c/demo-homes/messages", &pending)
                 .await
                 .body
                 .contains("\"pending\":true")
@@ -1239,7 +1671,7 @@ mod tests {
             // Nobody finds it any more, and Confirm is gone.
             let answer = site.say(&booked, "search").await.body;
             assert!(!answer.contains("Demo Green Heights"));
-            let chat = site.get("/messages", &pending).await.body;
+            let chat = site.get("/c/demo-homes/messages", &pending).await.body;
             assert!(chat.contains("\"pending\":false"));
         }
         site.say(&pending, "book").await;
@@ -1320,27 +1752,6 @@ mod tests {
     }
 
     // The connection to a CRM
-
-    /// The Connection form, filled in for the fake CRM.
-    async fn connection_form(site: &Site, csrf: &str, url: &str, action: &str) -> String {
-        let fields = site.store.custom_fields().await.unwrap();
-        let mapping = connection(url, &fields).mapping;
-        let mut inputs = vec![
-            ("csrf".to_string(), csrf.to_string()),
-            ("mode".to_string(), "connected".to_string()),
-            ("url".to_string(), url.to_string()),
-            ("price_unit".to_string(), "rupees".to_string()),
-            ("action".to_string(), action.to_string()),
-        ];
-        inputs.extend(mapping.names);
-        let features = mapping.features.into_iter();
-        inputs.extend(features.map(|(id, name)| (format!("feature_{id}"), name)));
-        let inputs: Vec<_> = inputs
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect();
-        encode(&inputs)
-    }
 
     #[tokio::test]
     async fn the_connection_page_tests_connects_and_makes_properties_read_only() {

@@ -78,7 +78,11 @@
       <p class="wide hint">In Connected mode, properties come from your CRM, and new changes to leads, visits and alerts are sent to it. Your own properties are kept and come back in Built-in mode.</p>
       <label class="wide">CRM address <span class="hint">Starts with https://</span>
         <input name="url" type="url" maxlength="200" value="{{ form.url }}" data-fake="http://localhost:4000/api"></label>
-      <p class="wide">CRM key: {% if has_key %}<strong>found in .env</strong>{% else %}<strong>missing</strong>. Add CRM_API_KEY to .env and restart.{% endif %} <span class="hint">It is never shown or saved here.</span></p>
+      <label class="wide">CRM key <span class="hint">{% if has_key %}A key is saved for this address. Leave this empty to keep it.{% else %}No key is saved for this address.{% endif %}</span>
+        <input name="crm_key" type="password" maxlength="1000" autocomplete="new-password" value=""></label>
+      <p class="wide hint">The key is saved encrypted and never shown again. For another address you need to type it again.</p>
+      {% if !can_save_keys %}<p class="wide error">Keys can't be saved yet. The platform admin must set MASTER_KEY first.</p>{% endif %}
+      {% if key_was_typed %}<p class="wide error">Please type the key again before you save. It was not saved, and this page never shows it.</p>{% endif %}
     </div>
   </fieldset>
   {% for group in form.groups %}
@@ -115,7 +119,14 @@
   <div class="actions">
     <button name="action" value="save">Save</button>
     <button class="outline" name="action" value="test">Test connection</button>
-    <button type="button" class="link" data-fill-fake>Fill in the fake CRM (for testing)</button>
+    {% if dev_mode %}<button type="button" class="link" data-fill-fake>Fill in the fake CRM (for testing)</button>{% endif %}
   </div>
 </form>
+{% if has_key %}
+<form class="remove-key" method="post" action="/dashboard/connection/key/remove">
+  <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+  <button class="outline">Remove the saved CRM key</button>
+  <span class="hint">New changes then wait here until you save a key again.</span>
+</form>
+{% endif %}
 {% endblock %}

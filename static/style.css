@@ -84,3 +84,11 @@ input, select, textarea {
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+/* A page with only a short text or a small form */
+.note-page { display: grid; gap: 14px; max-width: 480px; margin: 10vh auto 0; padding: 0 20px 40px; }
+.note-page form { display: grid; gap: 6px; }
+.note-page label { margin-top: 8px; font-weight: 600; }
+.note-page label .muted { font-weight: 400; }
+.note-page input, .note-page textarea { width: 100%; }
+.note-page button { margin-top: 12px; }

@@ -1,17 +1,20 @@
 //! The SQLite version of `LeadStore`. All SQL lives here and in `migrations/`.
 
 use std::collections::HashMap;
-use std::str::FromStr;
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
-use sqlx::sqlite::SqliteConnectOptions;
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use sqlx::{FromRow, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 mod crm;
+mod platform;
+mod users;
+
+pub use platform::{Builder, Database, NewUser, Usage, User};
+pub use users::PasswordReset;
 
 use crate::projects::{
     Availability, CustomField, FAKE_FIELDS, Feature, FieldKind, FieldValue, Kind, Project, Search,
-    first_fake_projects, more_fake_projects, same,
+    VILLA_FIELDS, fake_villas_and_plots, first_fake_projects, more_fake_projects, same,
 };
 use crate::settings::Settings;
 use crate::store::{
@@ -19,6 +22,9 @@ use crate::store::{
     NewAlert, NewMessage, PendingVisit, PropertyStore, Requirements, Sender, SessionStore,
     SettingsStore, StoreError, Visit, VisitState,
 };
+
+/// A chat counts as open until nobody wrote for this long.
+const OPEN_CHAT_HOURS: i64 = 24;
 
 impl From<sqlx::Error> for StoreError {
     fn from(error: sqlx::Error) -> Self {
@@ -180,24 +186,28 @@ fn unless_duplicate<T>(result: Result<T, sqlx::Error>) -> Result<Option<T>, Stor
 /// Returns false if another one of our own has the same name.
 async fn write_project(
     tx: &mut SqliteConnection,
+    builder_id: u32,
     id: Option<u32>,
     source: &str,
     crm_id: Option<&str>,
     project: &Project,
 ) -> Result<bool, StoreError> {
     let saved: Result<u32, _> = sqlx::query_scalar(
-        "INSERT INTO projects (id, source, crm_id, name, status, area, kind, bhk,
+        "INSERT INTO projects (id, builder_id, source, crm_id, name, status, area, kind, bhk,
              price_rupees, size_sqft, possession_date)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET name = excluded.name,
              status = excluded.status, area = excluded.area,
              kind = excluded.kind, bhk = excluded.bhk, price_rupees = excluded.price_rupees,
              size_sqft = excluded.size_sqft, possession_date = excluded.possession_date
-         -- A copy can never replace one of our own, or the other way round.
+         -- A copy can never replace one of our own, or the other way round. And nobody
+         -- can replace another builder's property.
          WHERE projects.source = excluded.source
+             AND projects.builder_id = excluded.builder_id
          RETURNING id",
     )
     .bind(id)
+    .bind(builder_id)
     .bind(source)
     .bind(crm_id)
     .bind(&project.name)
@@ -216,44 +226,43 @@ async fn write_project(
 
     // Values of switched off fields stay, so they are back when it is switched on.
     sqlx::query(
-        "DELETE FROM project_fields WHERE project_id = ?
-         AND field_id IN (SELECT id FROM custom_fields WHERE active)",
+        "DELETE FROM project_fields WHERE project_id = ?1 AND builder_id = ?2
+         AND field_id IN (SELECT id FROM custom_fields WHERE active AND builder_id = ?2)",
     )
     .bind(id)
+    .bind(builder_id)
     .execute(&mut *tx)
     .await?;
     for feature in &project.features {
         let value = serde_json::to_string(&feature.value)
             .map_err(|_| StoreError("a custom field can't be saved".to_string()))?;
-        sqlx::query("INSERT INTO project_fields (project_id, field_id, value) VALUES (?, ?, ?)")
-            .bind(id)
-            .bind(feature.field.id)
-            .bind(value)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO project_fields (builder_id, project_id, field_id, value)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(builder_id)
+        .bind(id)
+        .bind(feature.field.id)
+        .bind(value)
+        .execute(&mut *tx)
+        .await?;
     }
     Ok(true)
 }
 
+/// One builder's data. It can only be made with a builder id, by `Database::builder`,
+/// and every query in this file and in crm.rs is limited to that id. A test checks it.
+///
 /// Cheap to clone: every clone shares the same database connections.
 #[derive(Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
+    builder_id: u32,
 }
 
 impl SqliteStore {
-    /// Opens the database, creating the file if needed, and runs new migrations.
-    pub async fn open(url: &str) -> Result<Self, StoreError> {
-        // sqlx would treat something like mysql://... as a file name, so check first.
-        if !url.starts_with("sqlite:") {
-            let message = "DATABASE_URL must look like sqlite://lead-agent.db";
-            return Err(StoreError(message.to_string()));
-        }
-        let options = SqliteConnectOptions::from_str(url)?.create_if_missing(true);
-        let pool = SqlitePool::connect_with(options).await?;
-        sqlx::migrate!().run(&pool).await?;
-
-        Ok(Self { pool })
+    pub fn builder_id(&self) -> u32 {
+        self.builder_id
     }
 
     /// Starts a transaction that may write from the start. A plain one can fail with
@@ -278,10 +287,12 @@ impl SqliteStore {
         // moment ago.
         let pending = sqlx::query(
             "DELETE FROM pending_visits
-             WHERE lead_id = ? AND visit_date = ? AND visit_time = ?
-             AND project_id = (SELECT id FROM projects WHERE id = ? AND status = 'Available'
-                 AND source = (SELECT source FROM crm_connection))",
+             WHERE builder_id = ?1 AND lead_id = ?2 AND visit_date = ?3 AND visit_time = ?4
+             AND project_id = (SELECT id FROM projects
+                 WHERE id = ?5 AND status = 'Available' AND builder_id = ?1
+                 AND source = (SELECT source FROM crm_connection WHERE builder_id = ?1))",
         )
+        .bind(self.builder_id)
         .bind(lead_id)
         .bind(visit.date)
         .bind(visit.time)
@@ -296,13 +307,15 @@ impl SqliteStore {
 
         // Only a visit that was refused earlier may be tried again on the same day.
         let visit_id: Option<u32> = sqlx::query_scalar(
-            "INSERT INTO site_visits (lead_id, project_id, visit_date, visit_time, state)
-             VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO site_visits
+                 (builder_id, lead_id, project_id, visit_date, visit_time, state)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (lead_id, project_id, visit_date) DO UPDATE
                  SET visit_time = excluded.visit_time, state = excluded.state
                  WHERE site_visits.state = 'refused'
              RETURNING id",
         )
+        .bind(self.builder_id)
         .bind(lead_id)
         .bind(visit.project_id)
         .bind(visit.date)
@@ -315,12 +328,13 @@ impl SqliteStore {
         };
 
         let alert_id: i64 = sqlx::query_scalar(
-            "INSERT INTO alerts (lead_id, visit_id, reason, summary, created_at)
-             VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO alerts (builder_id, lead_id, visit_id, reason, summary, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (visit_id) DO UPDATE SET reason = excluded.reason,
                  summary = excluded.summary, created_at = excluded.created_at, done_at = NULL
              RETURNING id",
         )
+        .bind(self.builder_id)
         .bind(lead_id)
         .bind(visit_id)
         .bind(&alert.reason)
@@ -329,20 +343,24 @@ impl SqliteStore {
         .fetch_one(&mut *tx)
         .await?;
 
-        crm::queue_visit(&mut tx, lead_id, visit_id).await?;
-        crm::queue_alert(&mut tx, lead_id, alert_id).await?;
+        self.queue_visit(&mut tx, lead_id, visit_id).await?;
+        self.queue_alert(&mut tx, lead_id, alert_id).await?;
         tx.commit().await?;
         Ok(Some(visit_id))
     }
 
-    /// Adds the fake lead and properties. Safe to run again: each group is added only
-    /// once, so the builder's later changes are left alone.
-    pub async fn seed(&self) -> Result<(), StoreError> {
-        sqlx::query("INSERT INTO leads (id, name) VALUES (?, ?) ON CONFLICT (id) DO NOTHING")
-            .bind(FAKE_LEAD_ID)
-            .bind("Test Buyer")
-            .execute(&self.pool)
-            .await?;
+    /// Adds the fake lead and properties of Demo Homes. Safe to run again: each group is
+    /// added only once, so the builder's later changes are left alone.
+    pub async fn seed_demo_homes(&self) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO leads (id, builder_id, name) VALUES (?, ?, ?)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(FAKE_LEAD_ID)
+        .bind(self.builder_id)
+        .bind("Test Buyer")
+        .execute(&self.pool)
+        .await?;
 
         if self.start_seed("first properties").await? {
             for project in first_fake_projects() {
@@ -351,16 +369,7 @@ impl SqliteStore {
             }
         }
         if self.start_seed("six properties with features").await? {
-            for (name, kind, searchable) in FAKE_FIELDS {
-                let field = CustomField {
-                    id: 0,
-                    name: name.to_string(),
-                    kind,
-                    searchable,
-                    active: true,
-                };
-                self.save_field(None, &field).await?;
-            }
+            self.save_fake_fields(&FAKE_FIELDS).await?;
             for project in more_fake_projects(&self.custom_fields().await?) {
                 self.save_project(None, &project).await?;
             }
@@ -368,12 +377,41 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// The second fake builder: villas and plots, with its own look and questions.
+    pub async fn seed_demo_villas(&self) -> Result<(), StoreError> {
+        if self.start_seed("villas and plots").await? {
+            self.save_settings(&Settings::demo_villas()).await?;
+            self.save_fake_fields(&VILLA_FIELDS).await?;
+            for project in fake_villas_and_plots(&self.custom_fields().await?) {
+                self.save_project(None, &project).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn save_fake_fields(&self, fields: &[(&str, FieldKind, bool)]) -> Result<(), StoreError> {
+        for (name, kind, searchable) in fields {
+            let field = CustomField {
+                id: 0,
+                name: name.to_string(),
+                kind: *kind,
+                searchable: *searchable,
+                active: true,
+            };
+            self.save_field(None, &field).await?;
+        }
+        Ok(())
+    }
+
     /// Returns true the first time it is called with this name.
-    async fn start_seed(&self, name: &str) -> Result<bool, StoreError> {
-        let added = sqlx::query("INSERT INTO seeds (name) VALUES (?) ON CONFLICT DO NOTHING")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+    pub async fn start_seed(&self, name: &str) -> Result<bool, StoreError> {
+        let added = sqlx::query(
+            "INSERT INTO seeds (builder_id, name) VALUES (?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.builder_id)
+        .bind(name)
+        .execute(&self.pool)
+        .await?;
         Ok(added.rows_affected() > 0)
     }
 
@@ -381,15 +419,19 @@ impl SqliteStore {
     async fn load_projects(&self, name: Option<&str>) -> Result<Vec<Project>, StoreError> {
         let rows: Vec<ProjectRow> = sqlx::query_as(
             "SELECT id, name, status, area, kind, bhk, price_rupees, size_sqft, possession_date
-             FROM projects WHERE source = (SELECT source FROM crm_connection) ORDER BY name",
+             FROM projects WHERE builder_id = ?1
+             AND source = (SELECT source FROM crm_connection WHERE builder_id = ?1)
+             ORDER BY name",
         )
+        .bind(self.builder_id)
         .fetch_all(&self.pool)
         .await?;
         let features: Vec<FeatureRow> = sqlx::query_as(
             "SELECT v.project_id, v.field_id, f.name, f.kind, f.searchable, v.value
              FROM project_fields v JOIN custom_fields f ON f.id = v.field_id
-             WHERE f.active ORDER BY f.id",
+             WHERE v.builder_id = ? AND f.active ORDER BY f.id",
         )
+        .bind(self.builder_id)
         .fetch_all(&self.pool)
         .await?;
 
@@ -435,34 +477,39 @@ impl SqliteStore {
             "SELECT id, name, contact_name, phone, area, property_type, bhk,
                  budget_rupees, created_at,
                  (SELECT MAX(sent_at) FROM messages WHERE lead_id = leads.id) AS last_message_at
-             FROM leads WHERE ?1 IS NULL OR id = ?1 ORDER BY id",
+             FROM leads WHERE builder_id = ?2 AND (?1 IS NULL OR id = ?1) ORDER BY id",
         )
         .bind(lead_id)
+        .bind(self.builder_id)
         .fetch_all(&self.pool)
         .await?;
 
         let visits: Vec<VisitRow> = sqlx::query_as(
             "SELECT v.lead_id, v.project_id, p.name, p.status, v.state, v.visit_date, v.visit_time
              FROM site_visits v JOIN projects p ON p.id = v.project_id
-             WHERE ?1 IS NULL OR v.lead_id = ?1 ORDER BY v.visit_date, v.visit_time",
+             WHERE v.builder_id = ?2 AND (?1 IS NULL OR v.lead_id = ?1)
+             ORDER BY v.visit_date, v.visit_time",
         )
         .bind(lead_id)
+        .bind(self.builder_id)
         .fetch_all(&self.pool)
         .await?;
 
         let answers: Vec<(u32, String, String)> = sqlx::query_as(
             "SELECT lead_id, question, answer FROM lead_answers
-             WHERE ?1 IS NULL OR lead_id = ?1 ORDER BY rowid",
+             WHERE builder_id = ?2 AND (?1 IS NULL OR lead_id = ?1) ORDER BY rowid",
         )
         .bind(lead_id)
+        .bind(self.builder_id)
         .fetch_all(&self.pool)
         .await?;
 
         let alerts: Vec<AlertRow> = sqlx::query_as(
             "SELECT id, lead_id, reason, summary, created_at, done_at FROM alerts
-             WHERE ?1 IS NULL OR lead_id = ?1 ORDER BY id",
+             WHERE builder_id = ?2 AND (?1 IS NULL OR lead_id = ?1) ORDER BY id",
         )
         .bind(lead_id)
+        .bind(self.builder_id)
         .fetch_all(&self.pool)
         .await?;
 
@@ -471,7 +518,7 @@ impl SqliteStore {
         let pending: Vec<PendingRow> = sqlx::query_as(
             "SELECT w.lead_id, w.project_id, p.name,
                  -- After a change of mode, the other mode's properties are gone.
-                 CASE WHEN p.source = (SELECT source FROM crm_connection)
+                 CASE WHEN p.source = (SELECT source FROM crm_connection WHERE builder_id = ?2)
                      THEN p.status ELSE 'Hidden' END AS status,
                  w.visit_date, w.visit_time, w.proposed_at,
                  EXISTS (SELECT 1 FROM messages ai WHERE ai.lead_id = w.lead_id
@@ -481,9 +528,10 @@ impl SqliteStore {
                          SELECT MIN(ai.id) FROM messages ai WHERE ai.lead_id = w.lead_id
                          AND ai.sender = 'ai' AND ai.id > w.last_message_id)) AS answered
              FROM pending_visits w JOIN projects p ON p.id = w.project_id
-             WHERE ?1 IS NULL OR w.lead_id = ?1",
+             WHERE w.builder_id = ?2 AND (?1 IS NULL OR w.lead_id = ?1)",
         )
         .bind(lead_id)
+        .bind(self.builder_id)
         .fetch_all(&self.pool)
         .await?;
 
@@ -574,13 +622,14 @@ impl LeadStore for SqliteStore {
 
     async fn save_contact(&self, lead_id: u32, contact: &Contact) -> Result<(), StoreError> {
         let mut tx = self.begin().await?;
-        sqlx::query("UPDATE leads SET contact_name = ?, phone = ? WHERE id = ?")
+        sqlx::query("UPDATE leads SET contact_name = ?, phone = ? WHERE id = ? AND builder_id = ?")
             .bind(&contact.name)
             .bind(&contact.phone)
             .bind(lead_id)
+            .bind(self.builder_id)
             .execute(&mut *tx)
             .await?;
-        crm::queue_lead(&mut tx, lead_id).await?;
+        self.queue_lead(&mut tx, lead_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -594,17 +643,19 @@ impl LeadStore for SqliteStore {
         // REPLACE removes the lead's earlier pending visit, if there is one.
         let saved = sqlx::query(
             "REPLACE INTO pending_visits
-                 (lead_id, project_id, visit_date, visit_time, proposed_at, last_message_id)
-             SELECT ?1, id, ?2, ?3, ?4,
+                 (lead_id, builder_id, project_id, visit_date, visit_time, proposed_at,
+                  last_message_id)
+             SELECT ?1, builder_id, id, ?2, ?3, ?4,
                  (SELECT COALESCE(MAX(id), 0) FROM messages WHERE lead_id = ?1)
-             FROM projects WHERE id = ?5 AND status = 'Available'
-             AND source = (SELECT source FROM crm_connection)",
+             FROM projects WHERE id = ?5 AND status = 'Available' AND builder_id = ?6
+             AND source = (SELECT source FROM crm_connection WHERE builder_id = ?6)",
         )
         .bind(lead_id)
         .bind(visit.date)
         .bind(visit.time)
         .bind(now)
         .bind(visit.project_id)
+        .bind(self.builder_id)
         .execute(&self.pool)
         .await?;
         if saved.rows_affected() == 0 {
@@ -616,15 +667,17 @@ impl LeadStore for SqliteStore {
     async fn save_answer(&self, lead_id: u32, answer: &Answer) -> Result<(), StoreError> {
         let mut tx = self.begin().await?;
         sqlx::query(
-            "INSERT INTO lead_answers (lead_id, question, answer) VALUES (?, ?, ?)
-             ON CONFLICT (lead_id, question) DO UPDATE SET answer = excluded.answer",
+            "INSERT INTO lead_answers (builder_id, lead_id, question, answer) VALUES (?, ?, ?, ?)
+             ON CONFLICT (lead_id, question) DO UPDATE SET answer = excluded.answer
+                 WHERE lead_answers.builder_id = excluded.builder_id",
         )
+        .bind(self.builder_id)
         .bind(lead_id)
         .bind(&answer.question)
         .bind(&answer.answer)
         .execute(&mut *tx)
         .await?;
-        crm::queue_lead(&mut tx, lead_id).await?;
+        self.queue_lead(&mut tx, lead_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -636,7 +689,8 @@ impl LeadStore for SqliteStore {
     ) -> Result<(), StoreError> {
         let mut tx = self.begin().await?;
         sqlx::query(
-            "UPDATE leads SET property_type = ?, area = ?, bhk = ?, budget_rupees = ? WHERE id = ?",
+            "UPDATE leads SET property_type = ?, area = ?, bhk = ?, budget_rupees = ?
+             WHERE id = ? AND builder_id = ?",
         )
         .bind(wants.kind.map(|kind| kind.name()))
         .bind(&wants.area)
@@ -647,9 +701,10 @@ impl LeadStore for SqliteStore {
                 .map(|rupees| i64::try_from(rupees).unwrap_or(i64::MAX)),
         )
         .bind(lead_id)
+        .bind(self.builder_id)
         .execute(&mut *tx)
         .await?;
-        crm::queue_lead(&mut tx, lead_id).await?;
+        self.queue_lead(&mut tx, lead_id).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -682,10 +737,11 @@ impl LeadStore for SqliteStore {
                  failed_search_message = CASE WHEN ?2 THEN NULL ELSE m.id END
              FROM (SELECT MAX(id) AS id FROM messages
                  WHERE lead_id = ?1 AND sender = 'buyer') AS m
-             WHERE leads.id = ?1 RETURNING failed_searches",
+             WHERE leads.id = ?1 AND leads.builder_id = ?3 RETURNING failed_searches",
         )
         .bind(lead_id)
         .bind(found)
+        .bind(self.builder_id)
         .fetch_one(&self.pool)
         .await?;
         Ok(count)
@@ -696,9 +752,10 @@ impl LeadStore for SqliteStore {
         let (start, filter, seen) = sqlx::query_as(
             "SELECT list_start, list_filter,
                  EXISTS (SELECT 1 FROM messages WHERE reply_to = leads.list_message)
-             FROM leads WHERE id = ?",
+             FROM leads WHERE id = ? AND builder_id = ?",
         )
         .bind(lead_id)
+        .bind(self.builder_id)
         .fetch_one(&self.pool)
         .await?;
         Ok(LastList {
@@ -712,11 +769,12 @@ impl LeadStore for SqliteStore {
         sqlx::query(
             "UPDATE leads SET list_start = ?2, list_filter = ?3, list_message =
                  (SELECT MAX(id) FROM messages WHERE lead_id = ?1 AND sender = 'buyer')
-             WHERE id = ?1",
+             WHERE id = ?1 AND builder_id = ?4",
         )
         .bind(lead_id)
         .bind(start)
         .bind(filter)
+        .bind(self.builder_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -724,8 +782,10 @@ impl LeadStore for SqliteStore {
 
     async fn custom_fields(&self) -> Result<Vec<CustomField>, StoreError> {
         let rows: Vec<(u32, String, String, bool, bool)> = sqlx::query_as(
-            "SELECT id, name, kind, searchable, active FROM custom_fields ORDER BY id",
+            "SELECT id, name, kind, searchable, active FROM custom_fields
+             WHERE builder_id = ? ORDER BY id",
         )
+        .bind(self.builder_id)
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
@@ -753,25 +813,32 @@ impl LeadStore for SqliteStore {
     async fn add_alert(&self, lead_id: u32, alert: &NewAlert) -> Result<(), StoreError> {
         let mut tx = self.begin().await?;
         let saved = sqlx::query(
-            "INSERT INTO alerts (lead_id, reason, summary, created_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO alerts (builder_id, lead_id, reason, summary, created_at)
+             VALUES (?, ?, ?, ?, ?)",
         )
+        .bind(self.builder_id)
         .bind(lead_id)
         .bind(&alert.reason)
         .bind(&alert.summary)
         .bind(alert.created_at)
         .execute(&mut *tx)
         .await?;
-        crm::queue_alert(&mut tx, lead_id, saved.last_insert_rowid()).await?;
+        self.queue_alert(&mut tx, lead_id, saved.last_insert_rowid())
+            .await?;
         tx.commit().await?;
         Ok(())
     }
 
     async fn mark_alert_done(&self, alert_id: u32, now: NaiveDateTime) -> Result<bool, StoreError> {
-        let updated = sqlx::query("UPDATE alerts SET done_at = ? WHERE id = ? AND done_at IS NULL")
-            .bind(now)
-            .bind(alert_id)
-            .execute(&self.pool)
-            .await?;
+        let updated = sqlx::query(
+            "UPDATE alerts SET done_at = ?
+             WHERE id = ? AND builder_id = ? AND done_at IS NULL",
+        )
+        .bind(now)
+        .bind(alert_id)
+        .bind(self.builder_id)
+        .execute(&self.pool)
+        .await?;
         Ok(updated.rows_affected() > 0)
     }
 
@@ -785,9 +852,11 @@ impl LeadStore for SqliteStore {
             false => serde_json::to_string(&message.cards).ok(),
         };
         let id = sqlx::query_scalar(
-            "INSERT INTO messages (lead_id, sender, body, sent_at, client_id, reply_to, cards)
-             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO messages
+                 (builder_id, lead_id, sender, body, sent_at, client_id, reply_to, cards)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
+        .bind(self.builder_id)
         .bind(lead_id)
         .bind(sender)
         .bind(&message.text)
@@ -805,21 +874,25 @@ impl LeadStore for SqliteStore {
         lead_id: u32,
         client_id: &str,
     ) -> Result<Option<(ChatMessage, Option<ChatMessage>)>, StoreError> {
-        let message: Option<MessageRow> =
-            sqlx::query_as("SELECT * FROM messages WHERE lead_id = ? AND client_id = ?")
-                .bind(lead_id)
-                .bind(client_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let message: Option<MessageRow> = sqlx::query_as(
+            "SELECT * FROM messages WHERE builder_id = ? AND lead_id = ? AND client_id = ?",
+        )
+        .bind(self.builder_id)
+        .bind(lead_id)
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await?;
         let Some(message) = message.map(to_message) else {
             return Ok(None);
         };
-        let reply: Option<MessageRow> =
-            sqlx::query_as("SELECT * FROM messages WHERE lead_id = ? AND reply_to = ?")
-                .bind(lead_id)
-                .bind(message.id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let reply: Option<MessageRow> = sqlx::query_as(
+            "SELECT * FROM messages WHERE builder_id = ? AND lead_id = ? AND reply_to = ?",
+        )
+        .bind(self.builder_id)
+        .bind(lead_id)
+        .bind(message.id)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(Some((message, reply.map(to_message))))
     }
 
@@ -828,12 +901,14 @@ impl LeadStore for SqliteStore {
         lead_id: u32,
         limit: u32,
     ) -> Result<Vec<ChatMessage>, StoreError> {
-        let rows: Vec<MessageRow> =
-            sqlx::query_as("SELECT * FROM messages WHERE lead_id = ? ORDER BY id DESC LIMIT ?")
-                .bind(lead_id)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?;
+        let rows: Vec<MessageRow> = sqlx::query_as(
+            "SELECT * FROM messages WHERE builder_id = ? AND lead_id = ? ORDER BY id DESC LIMIT ?",
+        )
+        .bind(self.builder_id)
+        .bind(lead_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
 
         // The query returns the newest first, so turn the list around.
         Ok(rows.into_iter().rev().map(to_message).collect())
@@ -842,20 +917,29 @@ impl LeadStore for SqliteStore {
 
 impl SettingsStore for SqliteStore {
     async fn settings(&self) -> Result<Settings, StoreError> {
-        let data: Option<String> = sqlx::query_scalar("SELECT data FROM settings WHERE id = 1")
-            .fetch_optional(&self.pool)
-            .await?;
+        let (name, data): (String, Option<String>) = sqlx::query_as(
+            "SELECT b.name, s.data FROM builders b LEFT JOIN settings s ON s.builder_id = b.id
+             WHERE b.id = ? -- the builder_id",
+        )
+        .bind(self.builder_id)
+        .fetch_one(&self.pool)
+        .await?;
         match data {
             Some(data) => serde_json::from_str(&data)
                 .map_err(|_| StoreError("the saved settings can't be read".to_string())),
-            None => Ok(Settings::default()),
+            // Nothing was saved yet, so the name is the only thing we know.
+            None => Ok(Settings {
+                builder_name: name,
+                ..Settings::default()
+            }),
         }
     }
 
     async fn save_settings(&self, settings: &Settings) -> Result<(), StoreError> {
         let data = serde_json::to_string(settings)
             .map_err(|_| StoreError("the settings can't be saved".to_string()))?;
-        sqlx::query("REPLACE INTO settings (id, data) VALUES (1, ?)")
+        sqlx::query("REPLACE INTO settings (builder_id, data) VALUES (?, ?)")
+            .bind(self.builder_id)
             .bind(data)
             .execute(&self.pool)
             .await?;
@@ -870,7 +954,7 @@ impl PropertyStore for SqliteStore {
 
     async fn save_project(&self, id: Option<u32>, project: &Project) -> Result<bool, StoreError> {
         let mut tx = self.begin().await?;
-        let saved = write_project(&mut tx, id, "", None, project).await?;
+        let saved = write_project(&mut tx, self.builder_id, id, "", None, project).await?;
         tx.commit().await?;
         Ok(saved)
     }
@@ -879,22 +963,28 @@ impl PropertyStore for SqliteStore {
         let saved = match id {
             Some(id) => {
                 sqlx::query(
-                    "UPDATE custom_fields SET name = ?, searchable = ?, active = ? WHERE id = ?",
+                    "UPDATE custom_fields SET name = ?, searchable = ?, active = ?
+                     WHERE id = ? AND builder_id = ?",
                 )
                 .bind(&field.name)
                 .bind(field.searchable)
                 .bind(field.active)
                 .bind(id)
+                .bind(self.builder_id)
                 .execute(&self.pool)
                 .await
             }
             None => {
-                sqlx::query("INSERT INTO custom_fields (name, searchable, kind) VALUES (?, ?, ?)")
-                    .bind(&field.name)
-                    .bind(field.searchable)
-                    .bind(field.kind.key())
-                    .execute(&self.pool)
-                    .await
+                sqlx::query(
+                    "INSERT INTO custom_fields (builder_id, name, searchable, kind)
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(self.builder_id)
+                .bind(&field.name)
+                .bind(field.searchable)
+                .bind(field.kind.key())
+                .execute(&self.pool)
+                .await
             }
         };
         Ok(unless_duplicate(saved)?.is_some())
@@ -903,35 +993,94 @@ impl PropertyStore for SqliteStore {
 
 impl SessionStore for SqliteStore {
     async fn lead_for_session(&self, token_hash: &str) -> Result<Option<u32>, StoreError> {
-        let id = sqlx::query_scalar("SELECT lead_id FROM web_sessions WHERE token_hash = ?")
-            .bind(token_hash)
-            .fetch_optional(&self.pool)
-            .await?;
+        let id = sqlx::query_scalar(
+            "SELECT lead_id FROM web_sessions WHERE token_hash = ? AND builder_id = ?",
+        )
+        .bind(token_hash)
+        .bind(self.builder_id)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(id)
     }
 
-    async fn start_session(&self, token_hash: &str, now: NaiveDateTime) -> Result<u32, StoreError> {
-        let mut tx = self.pool.begin().await?;
+    async fn start_session(
+        &self,
+        token_hash: &str,
+        now: NaiveDateTime,
+        chat: bool,
+    ) -> Result<Option<u32>, StoreError> {
+        // The count and the new lead are in one writing transaction. So two visitors at
+        // the same moment can't both be the last one within the limit.
+        let mut tx = self.begin().await?;
+        if chat && !self.usage_in(&mut tx, now).await?.has_room() {
+            return Ok(None);
+        }
 
         // The number makes visitors easy to tell apart in alerts and the dashboard.
         let lead_id: u32 = sqlx::query_scalar(
-            "INSERT INTO leads (name, created_at)
-             SELECT 'Web visitor ' || (COALESCE(MAX(id), 0) + 1), ? FROM leads
+            "INSERT INTO leads (builder_id, name, created_at, chat_started_at)
+             SELECT ?1, 'Web visitor ' || (COUNT(*) + 1), ?2, CASE WHEN ?3 THEN ?2 END
+             FROM leads WHERE builder_id = ?1
              RETURNING id",
         )
+        .bind(self.builder_id)
         .bind(now)
+        .bind(chat)
         .fetch_one(&mut *tx)
         .await?;
 
-        sqlx::query("INSERT INTO web_sessions (token_hash, lead_id, created_at) VALUES (?, ?, ?)")
-            .bind(token_hash)
-            .bind(lead_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO web_sessions (token_hash, builder_id, lead_id, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(token_hash)
+        .bind(self.builder_id)
+        .bind(lead_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
-        Ok(lead_id)
+        Ok(Some(lead_id))
+    }
+
+    async fn may_chat(
+        &self,
+        lead_id: u32,
+        now: NaiveDateTime,
+        start: bool,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.begin().await?;
+        let started: Option<NaiveDateTime> =
+            sqlx::query_scalar("SELECT chat_started_at FROM leads WHERE id = ? AND builder_id = ?")
+                .bind(lead_id)
+                .bind(self.builder_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if self.usage_in(&mut tx, now).await?.has_room() {
+            if start && started.is_none() {
+                // A buyer who only used the contact form until now.
+                sqlx::query("UPDATE leads SET chat_started_at = ? WHERE id = ? AND builder_id = ?")
+                    .bind(now)
+                    .bind(lead_id)
+                    .bind(self.builder_id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
+            return Ok(true);
+        }
+
+        // At the limit, only a chat that is still going on may be finished.
+        let last: Option<NaiveDateTime> = sqlx::query_scalar(
+            "SELECT MAX(sent_at) FROM messages WHERE lead_id = ? AND builder_id = ?",
+        )
+        .bind(lead_id)
+        .bind(self.builder_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let open_until = |at: NaiveDateTime| at + TimeDelta::hours(OPEN_CHAT_HOURS);
+        Ok(started.is_some_and(|at| open_until(last.unwrap_or(at)) > now))
     }
 }
 
@@ -939,6 +1088,7 @@ impl SessionStore for SqliteStore {
 #[cfg(test)]
 pub mod testing {
     use super::*;
+    use crate::store::FIRST_BUILDER_ID;
     use tempfile::TempDir;
 
     /// A temporary folder for one test's database. It is deleted when dropped.
@@ -946,15 +1096,29 @@ pub mod testing {
         tempfile::tempdir().unwrap()
     }
 
-    /// Opens the database in `dir`. Calling it again is like restarting the app.
-    pub async fn open_in(dir: &TempDir) -> SqliteStore {
+    pub async fn database_in(dir: &TempDir) -> Database {
         let url = format!("sqlite://{}", dir.path().join("test.db").display());
-        let store = SqliteStore::open(&url).await.unwrap();
-        store.seed().await.unwrap();
+        Database::open(&url).await.unwrap()
+    }
+
+    /// Opens the database in `dir` for Demo Homes, without the second fake builder.
+    /// Calling it again is like restarting the app.
+    pub async fn open_in(dir: &TempDir) -> SqliteStore {
+        let store = database_in(dir).await.builder(FIRST_BUILDER_ID);
+        store.seed_demo_homes().await.unwrap();
         store
     }
 
     impl SqliteStore {
+        /// The whole database again, for tests with several builders.
+        pub fn database(&self) -> Database {
+            Database::of(self.pool.clone())
+        }
+
+        pub fn pool(&self) -> &SqlitePool {
+            &self.pool
+        }
+
         pub async fn run_sql(&self, sql: &'static str) {
             sqlx::query(sql).execute(&self.pool).await.unwrap();
         }
@@ -1039,7 +1203,7 @@ mod tests {
             .run_sql("UPDATE projects SET price_rupees = 8000000 WHERE name = 'Demo Green Heights'")
             .await;
 
-        store.seed().await.unwrap();
+        store.seed_demo_homes().await.unwrap();
 
         assert_eq!(store.count("SELECT COUNT(*) FROM projects").await, 10);
         assert_eq!(store.count("SELECT COUNT(*) FROM leads").await, 1);
@@ -1273,10 +1437,10 @@ mod tests {
         let store = open_in(&dir).await;
         let now = alert().created_at;
 
-        let first = store.start_session("hash-1", now).await.unwrap();
-        let second = store.start_session("hash-2", now).await.unwrap();
+        let first = store.start_session("hash-1", now, true).await.unwrap();
+        let second = store.start_session("hash-2", now, true).await.unwrap();
 
-        assert_eq!((first, second), (2, 3)); // 1 is the terminal chat's lead
+        assert_eq!((first, second), (Some(2), Some(3))); // 1 is the terminal chat's lead
         assert_eq!(store.lead_for_session("hash-1").await, Ok(Some(2)));
         assert_eq!(store.lead_for_session("hash-2").await, Ok(Some(3)));
         assert_eq!(store.lead_for_session("unknown").await, Ok(None));
@@ -1289,16 +1453,16 @@ mod tests {
         let dir = temp_dir();
         let store = open_in(&dir).await;
         let now = alert().created_at;
-        store.start_session("same", now).await.unwrap();
+        store.start_session("same", now, true).await.unwrap();
 
-        assert!(store.start_session("same", now).await.is_err());
+        assert!(store.start_session("same", now, true).await.is_err());
 
         assert_eq!(store.count("SELECT COUNT(*) FROM leads").await, 2);
     }
 
     #[tokio::test]
     async fn a_wrong_database_url_is_a_clear_error() {
-        let error = SqliteStore::open("mysql://localhost/x").await.err();
+        let error = Database::open("mysql://localhost/x").await.err();
         assert!(error.unwrap().0.contains("DATABASE_URL must look like"));
     }
 }

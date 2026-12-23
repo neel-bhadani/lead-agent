@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::FromRow;
 
+use crate::address::{self, PrivateAddress, PublicOnly, check_address};
 use crate::projects::{
     Availability, CustomField, Feature, FieldKind, FieldValue, Kind, LAKH, Project, same,
 };
@@ -173,6 +174,8 @@ impl Mapping {
 pub enum CrmError {
     NoKey,
     WrongKey,
+    /// The address is one of our own computer or network.
+    PrivateAddress,
     /// No connection at all, so it can't have received anything.
     Down,
     /// It may or may not have received the request.
@@ -197,8 +200,12 @@ pub enum CrmError {
 impl std::fmt::Display for CrmError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Self::NoKey => write!(f, "CRM_API_KEY is missing in .env. Add it and restart."),
-            Self::WrongKey => write!(f, "The CRM did not accept the key. Check CRM_API_KEY."),
+            Self::NoKey => write!(
+                f,
+                "There is no CRM key for this address. Type it on the Connection page."
+            ),
+            Self::WrongKey => write!(f, "The CRM did not accept the key. Check the CRM key."),
+            Self::PrivateAddress => write!(f, "{}", address::PRIVATE),
             Self::Down => write!(f, "The CRM can't be reached."),
             Self::NoAnswer => write!(f, "The CRM did not answer in time."),
             Self::Busy(status) => write!(f, "The CRM is busy ({status})."),
@@ -237,6 +244,7 @@ impl CrmError {
             self,
             Self::NoKey
                 | Self::WrongKey
+                | Self::PrivateAddress
                 | Self::Down
                 | Self::NoAnswer
                 | Self::Busy(_)
@@ -250,7 +258,7 @@ impl CrmError {
     pub fn is_unreachable(&self) -> bool {
         matches!(
             self,
-            Self::Down | Self::NoAnswer | Self::Busy(_) | Self::Broken(_)
+            Self::Down | Self::PrivateAddress | Self::NoAnswer | Self::Busy(_) | Self::Broken(_)
         )
     }
 
@@ -360,25 +368,22 @@ impl Listing {
     }
 }
 
-/// The HTTP client. It has no `Debug` on purpose, so the key can't be printed by accident.
+/// The HTTP client, with the key of one builder or without a key. It has no `Debug` on
+/// purpose, so the key can't be printed by accident.
 #[derive(Clone)]
 pub struct Crm {
     client: reqwest::Client,
     key: Option<HeaderValue>,
+    dev_mode: bool,
 }
 
 impl Crm {
-    /// `key` is CRM_API_KEY from .env.
-    pub fn new(key: Option<&str>) -> Result<Self, String> {
-        let key = match key.map(str::trim) {
-            None | Some("") => None,
-            Some(key) => {
-                let mut key = HeaderValue::from_str(&format!("Bearer {key}"))
-                    .map_err(|_| "CRM_API_KEY has a character that can't be used in a key.")?;
-                key.set_sensitive(true); // hides the value in reqwest's debug output
-                Some(key)
-            }
-        };
+    /// `dev_mode` allows a CRM on this computer.
+    pub fn new(dev_mode: bool) -> Result<Self, String> {
+        Self::with_lookup(dev_mode, address::lookup)
+    }
+
+    fn with_lookup(dev_mode: bool, lookup: address::Lookup) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
@@ -387,13 +392,30 @@ impl Crm {
             // Buyers' details go straight to the CRM, not through a proxy from the
             // computer's settings.
             .no_proxy()
+            .dns_resolver(PublicOnly { dev_mode, lookup })
             .build()
             .map_err(|_| "The connection to the CRM could not be prepared.")?;
-        Ok(Self { client, key })
+        Ok(Self {
+            client,
+            key: None,
+            dev_mode,
+        })
+    }
+
+    /// A copy that uses this key.
+    pub fn with_key(&self, key: Option<&str>) -> Self {
+        Self {
+            key: key.and_then(key_header),
+            ..self.clone()
+        }
     }
 
     pub fn has_key(&self) -> bool {
         self.key.is_some()
+    }
+
+    pub fn dev_mode(&self) -> bool {
+        self.dev_mode
     }
 
     /// Every property in the CRM.
@@ -489,7 +511,10 @@ impl Crm {
         request_id: Option<&str>,
     ) -> Result<Value, CrmError> {
         let key = self.key.clone().ok_or(CrmError::NoKey)?;
-        let url = join(&connection.url, path).ok_or(CrmError::CantBuild)?;
+        // Checked again, because it may have been saved while DEV_MODE was on.
+        let address =
+            check_address(&connection.url, self.dev_mode).map_err(|_| CrmError::PrivateAddress)?;
+        let url = join(&address, path).ok_or(CrmError::CantBuild)?;
         let reading = method == Method::GET;
         let mut request = self
             .client
@@ -504,7 +529,9 @@ impl Crm {
         }
 
         let mut response = request.send().await.map_err(|error| {
-            if error.is_connect() {
+            if is_private(&error) {
+                CrmError::PrivateAddress
+            } else if error.is_connect() {
                 CrmError::Down
             } else {
                 CrmError::NoAnswer
@@ -540,27 +567,23 @@ fn check_status(status: StatusCode) -> Result<(), CrmError> {
     }
 }
 
-/// Checks a CRM address from the dashboard and returns it without a / at the end.
-pub fn check_address(text: &str) -> Result<String, &'static str> {
-    let text = text.trim().trim_end_matches('/');
-    let url =
-        Url::parse(text).map_err(|_| "CRM address must look like https://crm.example.com.")?;
-    let host = url.host_str().unwrap_or_default();
-    let this_computer = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
-    if !(url.scheme() == "https" || (url.scheme() == "http" && this_computer)) {
-        return Err("CRM address must start with https://. Only localhost may use http://.");
+/// None if the key has a character that can't be used in a key.
+pub fn key_header(key: &str) -> Option<HeaderValue> {
+    let mut key = HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
+    key.set_sensitive(true); // hides the value in reqwest's debug output
+    Some(key)
+}
+
+/// If the connection failed because our own lookup refused the address.
+fn is_private(error: &reqwest::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = cause {
+        if error.is::<PrivateAddress>() {
+            return true;
+        }
+        cause = error.source();
     }
-    let is_number = host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok();
-    if is_number && !this_computer {
-        return Err("CRM address must have a name, not only numbers.");
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("Don't put a password in the CRM address. The key belongs in .env.");
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err("CRM address can't have a ? or #.");
-    }
-    Ok(url.as_str().trim_end_matches('/').to_string())
+    false
 }
 
 /// Adds the parts to the address. Each part is made safe, so an id such as
@@ -892,33 +915,25 @@ mod tests {
             "cost": "88,45,000", "stage": "open" })
     }
 
-    #[test]
-    fn only_safe_addresses_are_accepted() {
-        for (typed, saved) in [
-            (
-                "https://crm.example.com/api/",
-                "https://crm.example.com/api",
-            ),
-            ("http://localhost:4000/api", "http://localhost:4000/api"),
-            ("http://127.0.0.1:4000", "http://127.0.0.1:4000"),
-        ] {
-            assert_eq!(check_address(typed), Ok(saved.to_string()));
-        }
-        for wrong in [
-            "",
-            "crm.example.com",
-            "http://crm.example.com",
-            "http://localhost.example.com",
-            "http://localhost@example.com",
-            "https://user:secret@example.com",
-            "https://192.168.1.1",
-            "https://[fd00::1]/api",
-            "https://169.254.169.254/latest",
-            "ftp://localhost/file",
-            "https://example.com/?key=1",
-        ] {
-            assert!(check_address(wrong).is_err(), "accepted {wrong}");
-        }
+    #[tokio::test]
+    async fn a_public_name_with_a_private_address_is_never_contacted() {
+        let crm = Crm::with_lookup(false, |_| {
+            Box::pin(async { Ok(vec!["169.254.169.254:0".parse().unwrap()]) })
+        });
+        let crm = crm.unwrap().with_key(Some("fake-key"));
+        let mut connection = Connection {
+            url: "https://crm.example.com/api".to_string(),
+            mapping: mapping(),
+            ..Connection::default()
+        };
+
+        let answer = crm.properties(&connection, &[]).await;
+        assert_eq!(answer, Err(CrmError::PrivateAddress));
+
+        // An address that was saved while DEV_MODE was on.
+        connection.url = "http://localhost:4000/api".to_string();
+        let answer = crm.properties(&connection, &[]).await;
+        assert_eq!(answer, Err(CrmError::PrivateAddress));
     }
 
     #[test]

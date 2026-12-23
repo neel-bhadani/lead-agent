@@ -1033,7 +1033,7 @@ mod tests {
         .await;
         let store = &agent.toolbox.store;
         store
-            .run_sql("INSERT INTO leads (id, name) VALUES (2, 'Other Test Buyer')")
+            .run_sql("INSERT INTO leads (id, builder_id, name) VALUES (2, 1, 'Other Test Buyer')")
             .await;
 
         agent.say("Hi").await.unwrap();
@@ -1621,8 +1621,8 @@ mod tests {
         let store = &agent.toolbox.store;
         store
             .run_sql(
-                "INSERT INTO leads (id, name, contact_name, phone, area)
-                 VALUES (2, 'Other', 'Secret Person', '+919800000000', 'Secret Area')",
+                "INSERT INTO leads (id, builder_id, name, contact_name, phone, area)
+                 VALUES (2, 1, 'Other', 'Secret Person', '+919800000000', 'Secret Area')",
             )
             .await;
         let before = store.lead(2).await.unwrap();

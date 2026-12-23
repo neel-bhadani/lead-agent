@@ -135,6 +135,26 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The second fake builder.
+    pub fn demo_villas() -> Self {
+        let texts = |texts: &[&str]| texts.iter().map(|text| text.to_string()).collect();
+        Self {
+            builder_name: "Demo Villas".to_string(),
+            main_colour: "#8a3b12".to_string(),
+            welcome_message: "Welcome to Demo Villas! Are you looking for a villa or a plot?"
+                .to_string(),
+            languages: texts(&["English", "Marathi"]),
+            locations: texts(&["Bavdhan", "Mulshi"]),
+            buyer_questions: texts(&[
+                "Do you want to build soon or later?",
+                "Is it for living or for weekends?",
+            ]),
+            // Closed on Mondays.
+            visit_days: [false, true, true, true, true, true, true],
+            ..Self::default()
+        }
+    }
+
     /// Checks a visit against the days, hours and holidays. The error is for the AI.
     pub fn check_visit(&self, date: NaiveDate, time: NaiveTime) -> Result<(), String> {
         let day = date.weekday().num_days_from_monday() as usize;

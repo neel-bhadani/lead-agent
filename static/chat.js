@@ -5,6 +5,7 @@ const statusText = document.getElementById("status");
 const form = document.getElementById("form");
 const input = document.getElementById("text");
 
+const LINK = document.body.dataset.link; // this builder's chat, such as /c/demo-homes
 const PROBLEM = "Couldn't connect. Please check your internet.";
 let busy = false;
 
@@ -136,7 +137,7 @@ async function call(method, path, body) {
   let response;
   let data = {};
   try {
-    response = await fetch(path, {
+    response = await fetch(LINK + path, {
       method,
       headers: body ? { "Content-Type": "application/json" } : {},
       body: body ? JSON.stringify(body) : undefined,
@@ -147,6 +148,8 @@ async function call(method, path, body) {
     throw new Error(PROBLEM);
   }
   setOnline(true);
+  // The chat was closed meanwhile. The page then says so, or shows the contact form.
+  if (data.reload) location.reload();
   if (!response.ok) throw new Error(data.error || PROBLEM);
   return data;
 }

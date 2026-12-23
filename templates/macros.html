@@ -87,3 +87,10 @@
 </div>
 {% endif %}
 {% endmacro %}
+
+{% macro starting_password(new) %}
+<div class="saved" role="status">
+  <p>Starting password for {{ new.email }}: <code>{{ new.password }}</code></p>
+  <p class="hint">It is shown only now. Give it to them in a safe way. They must choose their own password when they log in.</p>
+</div>
+{% endmacro %}

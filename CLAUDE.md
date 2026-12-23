@@ -21,14 +21,14 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Tests never call real APIs. Run cargo test after every step.
 - I know PHP/Laravel and I'm new to Rust. Explain simply, and list what you did not test.
 
-## Steps (1-8 are done)
+## Steps (1-9 are done)
 
 ### Step 6: web chat and dashboard (done)
 - axum server, started with: cargo run -- web. Keep terminal chat and report working.
 - Chat page (/): mobile-friendly, message bubbles, "typing..." sign, friendly errors.
 - Each new browser session gets its own lead through a random, secure cookie.
 - One message at a time per lead. Limit message length and messages per minute.
-- /dashboard: leads, requirements, visits and alerts. Protected by DASHBOARD_PASSWORD, and off if it is missing.
+- /dashboard: leads, requirements, visits and alerts. Protected by a login (DASHBOARD_PASSWORD until step 9).
 - Show all text safely, so messages cannot run as HTML or scripts.
 - Test that two visitors cannot see each other's data.
 - Keep channel code separate for WhatsApp later.
@@ -51,10 +51,11 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Least access: read projects, create and update leads, create visits and alerts. Never delete.
 - If the CRM is down, save locally and retry without duplicates. Tell the buyer the visit is requested, not booked.
 
-### Step 9: many builders
+### Step 9: many builders (done)
 - Every table has builder_id, and every query is limited to it.
 - Separate login, settings, data, chat link and AI usage limit for each builder.
 - Test that no builder can reach another builder's data.
+- Roles: Platform admin, Builder owner and Sales staff. The admin sees numbers, never chats.
 
 ### Step 10: ad leads
 - A Campaigns page creates a separate chat link for each ad.
@@ -87,6 +88,30 @@ The agent and tools must not know which mode is used. All data goes through inte
 - If FALLBACK_MODEL fails too, the buyer gets the friendly message.
 - Each failed AI call logs the model name and status code in the terminal. Never log the key or the buyer's message there.
 - Tests use saved JSON in tests/fixtures.
+
+## Many builders
+- Database (src/sqlite/platform.rs) is for the whole platform: builders, users, logins and totals. Database::builder(id) is the only way to get a SqliteStore, which has all data of one builder and nothing else.
+- Every table with builder data has builder_id. Every query in src/sqlite.rs, src/sqlite/crm.rs and src/sqlite/users.rs must name builder_id; a test reads the source and checks it. Foreign keys include builder_id, so the database refuses a row that joins two builders.
+- The builder comes from the /c/name link for buyers and from the logged-in user for the dashboard. Never from a form, a query, the AI or a message.
+- App::site(builder_id) in src/web.rs keeps one BuilderSite per builder: its own Connector, ChatService, limits and queue worker. So a slow CRM or a busy builder only holds up itself.
+- Builder 1 is Demo Homes, which got all data from before step 9. Demo Villas is the second fake builder. A builder's name in the settings falls back to builders.name.
+- src/isolation.rs has the tests between two builders. A new route, tool or table must be added there, or a test fails.
+
+## Users and login
+- src/users.rs has the roles, password rules and login limits. src/login_page.rs has /login, /logout, /password and the cookie __Host-login (8 hours; the database has only its hash). Passwords use Argon2.
+- Every dashboard page starts with start(app, cookies, Role, ..) and every form with check_form(app, cookies, Role, csrf). Role is the lowest role that may use it: Staff for leads, visits, alerts and looking at properties, Owner for everything else and every change to a property.
+- An admin has no builder, so no dashboard page opens for them. src/admin_page.rs shows only numbers and the list of owners.
+- A new person gets a starting password, shown once. A starting or reset password must be changed at the next login, before anything opens. Nothing is emailed. An owner resets it on Users, the admin resets it for owners.
+- Every reset is saved in password_resets in the same transaction, with the date and who did it (admin or owner). Owners see the list on Users. Never change or remove these rows.
+- A changed or reset password and a switched-off person end all logins of that person. A builder always keeps one active owner.
+- 5 wrong tries per account and 30 tries per address in 15 minutes. X-Forwarded-For is only believed if the request comes from this computer (a proxy).
+
+## Limits
+- Each builder has their own limits, set by the platform admin: builders.monthly_leads for new chats and monthly_ai_calls for requests to the AI. The defaults are 200 and 5,000 (DEFAULT_MONTHLY_LEADS in src/sqlite/platform.rs).
+- AI requests are counted by Counted in src/usage.rs, with at most 5 at the same time per builder. Months are India time. The Overview warns at 80%.
+- All builders share one GEMINI_API_KEY, for testing only. Every admin page warns that a paid AI plan is needed before real builders join. Keep the warning until that is done.
+- At a limit, a chat with a message in the last 24 hours goes on. Others get the contact form at the same link, without AI. It makes a lead and a contact_form alert. leads.chat_started_at is empty for these leads, so they don't count as chats.
+- If a builder is switched off, the link shows a polite message. The builder can still log in, and the CRM queue goes on.
 
 ## Agent loop
 - src/agent.rs runs the loop: at most 5 AI calls per buyer message, then a polite message.
@@ -124,13 +149,13 @@ The agent and tools must not know which mode is used. All data goes through inte
 
 ## Web chat and dashboard
 - src/chat.rs (ChatService) handles messages for any channel: length, 10 messages per minute, one at a time, a 90 second limit and friendly errors. It knows nothing about HTTP. WhatsApp must use it too.
-- src/web.rs has the routes and cookies. src/dashboard.rs has the login and the dashboard pages.
-- The builder name and main colour come from the settings. CSS uses var(--main) from /brand.css.
+- src/web.rs has the routes and cookies. src/dashboard.rs has the dashboard pages.
+- The builder name and main colour come from the settings. CSS uses var(--main) from /c/name/brand.css or /dashboard/brand.css.
 - src/cards.rs has the cards. Card::add shows each property once per reply and drops closest options when there are real results. They are built from the database, never from the AI's text, and saved with the reply. Confirm and Change send a normal buyer message.
-- The lead comes only from the cookie, in current_lead in src/web.rs. The database keeps only a hash of the cookie.
-- The page calls POST /session before each message. A new browser gets its lead then, so opening the page alone creates no lead.
-- New visitors are limited to 30 per minute and logins to 5 per minute, for everybody together.
-- Limits and dashboard logins are kept in memory, so a restart clears them.
+- The lead comes only from the cookie, in current_lead in src/web.rs. The database keeps only a hash of the cookie. Each builder's link has its own cookie, __Host-chat-{builder id}, so one browser is a separate lead for each builder.
+- The page calls POST /c/name/session before each message. A new browser gets its lead then, so opening the page alone creates no lead.
+- New visitors are limited to 30 per minute for each builder.
+- These limits per minute and the login limits are kept in memory, so a restart clears them.
 - CSRF: every POST from another website is refused, and every form behind the login has a csrf field checked by check_form.
 - A lead's status is worked out in Status::of: Needs attention, Visit booked, Interested or New. Search and filters are in the address, so a refresh keeps them. static/dashboard.js keeps the scroll position.
 - templates/ has Askama pages (like Blade). {{ value }} is escaped. Never use the safe filter. In static/*.js always use textContent, never innerHTML.
@@ -138,7 +163,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - The server listens on 127.0.0.1:3000 only.
 
 ## Settings
-- src/settings.rs has the settings, their defaults and the visit day check. They are saved as JSON in one row. A new setting needs a default, so older saves still open.
+- src/settings.rs has the settings, their defaults and the visit day check. They are saved as JSON in one row per builder. A new setting needs a default, so older saves still open.
 - They are read from the database for every buyer message and page, so changes work without a restart. Don't keep a copy in memory.
 - The AI gets them as one JSON block marked as information, between SYSTEM_INSTRUCTION and REMINDER in src/agent.rs. Never put a builder's text into those two, a tool description or a tool error. Tone is a fixed list.
 - Alert contacts never go to the AI or to buyers. Nothing is sent to them yet.
@@ -172,9 +197,10 @@ The agent and tools must not know which mode is used. All data goes through inte
 ## CRM connection
 - src/connector.rs has Connector, the store that the chat, the dashboard and the worker use. In Built-in mode it only passes calls to SqliteStore. The agent and tools never learn the mode: they only see Booking (Booked, Requested, Refused, AlreadyBooked, NotAvailable).
 - src/crm.rs has the HTTP client, the field mapping (SLOTS) and the errors. It can only GET, POST and PATCH. Never add DELETE. src/connection_page.rs has the page. src/sqlite/crm.rs has the SQL.
-- CRM_API_KEY is sent as "Authorization: Bearer". It is only in Crm, which has no Debug. Never put it in Connection, the database, a page or a log.
-- check_address allows https with a host name, or http for localhost. No redirects, no proxy, 5 seconds to connect and 10 seconds per request.
-- crm_connection.source is empty in Built-in mode, or the CRM address. projects.source says which mode a property belongs to, so own properties come back after switching. Leads and visits are shared by both modes.
+- Each builder has their own CRM key, typed on the Connection page and sent as "Authorization: Bearer". It is saved encrypted (src/secrets.rs) with MASTER_KEY from .env, tied to the builder and the CRM's server, so it can't be used for another builder or address. Never show it, log it or put it in Connection. Without MASTER_KEY no key can be saved or used. If MASTER_KEY is lost, keys must be typed again.
+- CRM_API_KEY from before step 9 is taken over once for Demo Homes on start, if that builder has a CRM address. Then it can be removed from .env.
+- src/address.rs: https with a host name only. Private and internal addresses are refused, also after the DNS lookup (PublicOnly), and only the checked addresses are used. DEV_MODE=on allows http for localhost, for the fake CRM. Never switch it on for real use. No redirects, no proxy, 5 seconds to connect and 10 seconds per request.
+- crm_connection has one row per builder. Its source is empty in Built-in mode, or the CRM address. projects.source says which mode a property belongs to, so own properties come back after switching. A builder's leads and visits are shared by both modes.
 - Properties are copied every 5 minutes and with "Sync now". A property that is gone from the CRM becomes Hidden. An unknown status word is Hidden too. If nothing can be read, the old copies stay. CRM lists with several pages are refused, not half copied.
 - Changes to leads, visits and alerts are saved with a crm_queue row in the same transaction, and sent in order per lead. Only changes made in Connected mode are sent.
 - Every row has one request_id, sent as Idempotency-Key. The exact request is frozen while the CRM may already have it (CrmError::may_have_saved). A CRM must support this header, or a lost answer can create a duplicate.
@@ -190,12 +216,13 @@ The agent and tools must not know which mode is used. All data goes through inte
 ## Database
 - SQLite with sqlx. DATABASE_URL is in .env; the default is sqlite://lead-agent.db.
 - Migrations are in migrations/ and run on start. Never edit one that has already run; add a new file.
-- SqliteStore::seed adds the fake lead and projects on start. Each group is added once (seeds table), so a renamed property doesn't come back. Lead 1 is for the terminal chat only.
+- Database::seed adds the two fake builders' leads and projects on start. Each group is added once (seeds table), so a renamed property doesn't come back. Lead 1 is for the terminal chat only.
 - All dates and times are India time.
 - Tests use a temporary database, never lead-agent.db.
 
 ## Commands
-- cargo run: terminal chat
-- cargo run -- web: web chat and dashboard
+- cargo run: terminal chat of Demo Homes
+- cargo run -- web: web chats and dashboard
+- cargo run -- create-admin: adds a platform admin, or gives one a new password, without showing it
 - cargo run -- fake-crm: the fake CRM for testing, needs FAKE_CRM_API_KEY
-- cargo run -- report: prints leads, visits and alerts, without names and phones from the contact details
+- cargo run -- report demo-villas: (without a name: Demo Homes) prints leads, visits and alerts, without names and phones from the contact details

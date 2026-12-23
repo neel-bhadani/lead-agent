@@ -12,6 +12,8 @@ use crate::settings::Settings;
 
 /// The lead used in the terminal chat until real ones arrive.
 pub const FAKE_LEAD_ID: u32 = 1;
+/// Demo Homes, which has everything from before there were several builders.
+pub const FIRST_BUILDER_ID: u32 = 1;
 /// After this a pending visit no longer counts and must be proposed again.
 const PENDING_VISIT_HOURS: i64 = 24;
 
@@ -339,12 +341,22 @@ pub trait SessionStore: Send + Sync {
         &self,
         token_hash: &str,
     ) -> impl Future<Output = Result<Option<u32>, StoreError>> + Send;
-    /// Creates a new lead for a new browser and returns the lead's id.
+    /// Creates a new lead for a new browser and returns the lead's id. `chat` is false
+    /// for the contact form. None if a chat would be over the builder's monthly limit.
     fn start_session(
         &self,
         token_hash: &str,
         now: NaiveDateTime,
-    ) -> impl Future<Output = Result<u32, StoreError>> + Send;
+        chat: bool,
+    ) -> impl Future<Output = Result<Option<u32>, StoreError>> + Send;
+    /// If this lead may chat with the AI now. At the monthly limit only a chat that is
+    /// still open may go on. With `start`, a lead from the contact form becomes a chat.
+    fn may_chat(
+        &self,
+        lead_id: u32,
+        now: NaiveDateTime,
+        start: bool,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 }
 
 #[derive(Debug, PartialEq)]

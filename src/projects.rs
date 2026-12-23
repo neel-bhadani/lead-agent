@@ -397,26 +397,78 @@ pub fn first_fake_projects() -> Vec<Project> {
     ]
 }
 
+fn detailed(
+    fields: &[CustomField],
+    project: Project,
+    size: u32,
+    possession: &str,
+    features: &[(&str, FieldValue)],
+) -> Project {
+    let features = features
+        .iter()
+        .filter_map(|(name, value)| {
+            let field = fields.iter().find(|field| same(&field.name, name))?;
+            Some(Feature {
+                field: field.clone(),
+                value: value.clone(),
+            })
+        })
+        .collect();
+    Project {
+        size_sqft: Some(size),
+        possession_date: possession.parse().ok(),
+        features,
+        ..project
+    }
+}
+
+/// The custom fields of the second fake builder.
+pub const VILLA_FIELDS: [(&str, FieldKind, bool); 3] = [
+    ("Private garden", FieldKind::YesNo, true),
+    ("Clubhouse", FieldKind::YesNo, true),
+    ("Plot facing", FieldKind::Text, true),
+];
+
+/// The properties of the second fake builder. `fields` are the saved VILLA_FIELDS.
+pub fn fake_villas_and_plots(fields: &[CustomField]) -> Vec<Project> {
+    let yes = FieldValue::YesNo(true);
+    let facing = |text: &str| ("Plot facing", FieldValue::Text(text.to_string()));
+    let garden = ("Private garden", yes.clone());
+    let clubhouse = ("Clubhouse", yes);
+    vec![
+        detailed(
+            fields,
+            fake("Demo Hillside Villa", Kind::Villa, "Bavdhan", Some(4), 310),
+            3100,
+            "2027-08-31",
+            &[garden.clone(), clubhouse.clone()],
+        ),
+        detailed(
+            fields,
+            fake("Demo Garden Villa", Kind::Villa, "Mulshi", Some(3), 195),
+            2200,
+            "2027-05-31",
+            &[garden],
+        ),
+        detailed(
+            fields,
+            fake("Demo Valley Plot", Kind::Plot, "Mulshi", None, 48),
+            2000,
+            "2027-02-28",
+            &[facing("East")],
+        ),
+        detailed(
+            fields,
+            fake("Demo Lakeside Plot", Kind::Plot, "Mulshi", None, 72),
+            3000,
+            "2027-02-28",
+            &[facing("North"), clubhouse],
+        ),
+    ]
+}
+
 /// Six more, each with different custom features. `fields` are the saved FAKE_FIELDS.
 pub fn more_fake_projects(fields: &[CustomField]) -> Vec<Project> {
-    let detailed = |project: Project, size, possession: &str, features: &[(&str, FieldValue)]| {
-        let features = features
-            .iter()
-            .filter_map(|(name, value)| {
-                let field = fields.iter().find(|field| same(&field.name, name))?;
-                Some(Feature {
-                    field: field.clone(),
-                    value: value.clone(),
-                })
-            })
-            .collect();
-        Project {
-            size_sqft: Some(size),
-            possession_date: possession.parse().ok(),
-            features,
-            ..project
-        }
-    };
     let number = FieldValue::Number;
     let yes = FieldValue::YesNo(true);
     let text = |text: &str| FieldValue::Text(text.to_string());
@@ -424,6 +476,7 @@ pub fn more_fake_projects(fields: &[CustomField]) -> Vec<Project> {
 
     vec![
         detailed(
+            fields,
             fake("Demo Sunrise Homes", Kind::Flat, "Kharadi", Some(2), 92),
             1050,
             "2027-06-30",
@@ -434,6 +487,7 @@ pub fn more_fake_projects(fields: &[CustomField]) -> Vec<Project> {
             ],
         ),
         detailed(
+            fields,
             fake("Demo Riverside Flats", Kind::Flat, "Kharadi", Some(3), 118),
             1480,
             "2027-12-31",
@@ -444,6 +498,7 @@ pub fn more_fake_projects(fields: &[CustomField]) -> Vec<Project> {
             ],
         ),
         detailed(
+            fields,
             fake("Demo Orchard Villa", Kind::Villa, "Baner", Some(4), 275),
             2800,
             "2027-03-31",
@@ -454,6 +509,7 @@ pub fn more_fake_projects(fields: &[CustomField]) -> Vec<Project> {
             ],
         ),
         detailed(
+            fields,
             fake("Demo Meadow Plot", Kind::Plot, "Talegaon", None, 60),
             2400,
             "2027-01-31",
@@ -463,6 +519,7 @@ pub fn more_fake_projects(fields: &[CustomField]) -> Vec<Project> {
             ],
         ),
         detailed(
+            fields,
             fake("Demo Market Shop", Kind::Shop, "Hinjewadi", None, 80),
             450,
             "2027-04-30",
@@ -473,6 +530,7 @@ pub fn more_fake_projects(fields: &[CustomField]) -> Vec<Project> {
             ],
         ),
         detailed(
+            fields,
             fake("Demo Tech Office", Kind::Office, "Baner", None, 160),
             1200,
             "2027-09-30",

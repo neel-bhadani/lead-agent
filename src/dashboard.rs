@@ -1,9 +1,8 @@
 //! The builder's private page: leads, requirements, visits and alerts.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use askama::Template;
 use axum::extract::{Form, Path, Query, State};
@@ -14,79 +13,20 @@ use chrono::{Datelike, NaiveDateTime};
 use serde::Deserialize;
 
 use crate::cards::{Card, price_text};
-use crate::chat::{RecentTimes, lock};
+use crate::connector::{ConnectionStore, Connector};
+use crate::login_page::{please_log_in, visitor, wrong_csrf};
 use crate::projects::Availability;
 use crate::settings::Settings;
-use crate::store::{Lead, Sender, VisitState};
+use crate::sqlite::{Usage, User};
+use crate::store::{Lead, LeadStore, Sender, SettingsStore, StoreError, VisitState};
 use crate::token;
 use crate::tools::{VISIT_BOOKED, VISIT_REFUSED, VISIT_REQUESTED, visit_text};
-use crate::web::{App, WebModel, WebStore, session_cookie};
+use crate::users::Role;
+use crate::web::{App, CONTACT_FORM, WebModel, colour_file};
 
 const LATEST_LEADS: usize = 5;
-const COOKIE: &str = "__Host-dashboard";
-/// For everybody together, to stop password guessing.
-pub const MAX_LOGINS_PER_MINUTE: usize = 5;
-const STAY_LOGGED_IN: Duration = Duration::from_secs(8 * 60 * 60);
-
-struct Session {
-    ends: Instant,
-    /// A secret in every form, like @csrf in Laravel. Other websites can't read it.
-    csrf: String,
-}
-
-/// It has no `Debug` on purpose, so it can't be printed by accident.
-pub struct Dashboard {
-    password_hash: String,
-    /// Everybody who is logged in, found by the hash of their cookie.
-    /// Kept in memory, so restarting the app logs everybody out.
-    sessions: Mutex<HashMap<String, Session>>,
-    logins: Mutex<RecentTimes>,
-}
-
-impl Dashboard {
-    /// None if the password is missing or blank: then there is no dashboard.
-    pub fn new(password: Option<&str>) -> Option<Self> {
-        let password = password.unwrap_or_default().trim();
-        if password.is_empty() {
-            return None;
-        }
-        Some(Self {
-            password_hash: token::hash(password),
-            sessions: Mutex::default(),
-            logins: Mutex::default(),
-        })
-    }
-
-    /// The CSRF token of this browser's session, or None if it is not logged in.
-    fn session(&self, cookies: &CookieJar, now: Instant) -> Option<String> {
-        let cookie = cookies.get(COOKIE)?;
-        let mut sessions = lock(&self.sessions);
-        sessions.retain(|_, session| session.ends > now);
-        let session = sessions.get(&token::hash(cookie.value()))?;
-        Some(session.csrf.clone())
-    }
-
-    /// Returns the value for a new login cookie.
-    fn start_session(&self, now: Instant) -> String {
-        let token = token::new_token();
-        let session = Session {
-            ends: now + STAY_LOGGED_IN,
-            csrf: token::new_token(),
-        };
-        lock(&self.sessions).insert(token::hash(&token), session);
-        token
-    }
-}
 
 // The pages. Askama is like Blade: {{ value }} is always made safe for HTML.
-
-#[derive(Template)]
-#[template(path = "login.html")]
-struct LoginPage {
-    brand: String,
-    initial: char,
-    error: &'static str,
-}
 
 /// What layout.html needs on every page.
 pub struct Layout {
@@ -98,6 +38,12 @@ pub struct Layout {
     pub open_alerts: usize,
     /// The mode that is in use now.
     pub connected: bool,
+    /// Who is logged in, and if they may open the owner pages.
+    pub user: String,
+    pub owner: bool,
+    /// The builder's chat link.
+    pub slug: String,
+    pub switched_off: bool,
 }
 
 #[derive(Template)]
@@ -110,6 +56,8 @@ struct OverviewPage {
     /// Changes that are not in the CRM yet.
     waiting: usize,
     failed: usize,
+    usage: Usage,
+    warnings: Vec<String>,
     latest: Vec<LeadRow>,
 }
 
@@ -160,6 +108,12 @@ struct AlertsPage {
 #[template(path = "missing.html")]
 pub struct MissingPage {
     pub layout: Layout,
+}
+
+#[derive(Template)]
+#[template(path = "owners_only.html")]
+struct OwnersOnlyPage {
+    layout: Layout,
 }
 
 // Rows with everything already turned into text.
@@ -370,6 +324,7 @@ fn reason_text(reason: &str) -> &str {
         VISIT_BOOKED => "Visit booked",
         VISIT_REQUESTED => "Visit requested, please confirm it",
         VISIT_REFUSED => "Visit not accepted by the CRM, please contact the buyer",
+        CONTACT_FORM => "Filled in the contact form, because the monthly chat limit is reached",
         "wants_person" => "Wants to talk to a person",
         "negotiate_price" => "Wants to negotiate the price",
         "upset" => "Buyer is upset",
@@ -451,57 +406,88 @@ pub fn problem(error: &dyn std::error::Error) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
 }
 
-async fn login_page<M: WebModel, S: WebStore>(
-    app: &App<M, S>,
-    status: StatusCode,
-    error: &'static str,
-) -> Response {
-    match app.chat.store.settings().await {
-        Ok(settings) => {
-            let template = LoginPage {
-                initial: settings.initial(),
-                brand: settings.builder_name,
-                error,
-            };
-            page(status, template)
-        }
-        Err(error) => problem(&error),
-    }
+/// A person of a builder who is logged in, with that builder's own store.
+pub struct Login {
+    pub user: User,
+    pub csrf: String,
+    pub store: Connector,
 }
 
-/// What every page starts with, once we know the visitor is logged in.
+/// The only place that decides which builder a dashboard page belongs to. It uses
+/// nothing but the logged-in user: never the address or a form. If the visitor may not
+/// see a page for `role`, the Err is what to show.
+pub async fn login<M: WebModel>(
+    app: &App<M>,
+    cookies: &CookieJar,
+    role: Role,
+) -> Result<Login, Box<Response>> {
+    let visitor = match visitor(&app.database, cookies, (app.clock)()).await {
+        Ok(Some(visitor)) => visitor,
+        Ok(None) => return Err(Box::new(please_log_in())),
+        Err(error) => return Err(Box::new(problem(&error))),
+    };
+    if visitor.user.must_change {
+        return Err(Box::new(Redirect::to("/password").into_response()));
+    }
+    // A platform admin has no builder, so there is nothing to open here.
+    let Some(builder_id) = visitor.user.builder_id else {
+        return Err(Box::new(Redirect::to("/admin").into_response()));
+    };
+    let login = Login {
+        user: visitor.user,
+        csrf: visitor.csrf,
+        store: app.site(builder_id).chat.store.clone(),
+    };
+    if login.user.role < role {
+        let start = load(app, login, "").await?;
+        let template = OwnersOnlyPage {
+            layout: start.layout,
+        };
+        return Err(Box::new(page(StatusCode::FORBIDDEN, template)));
+    }
+    Ok(login)
+}
+
+/// What every page starts with, once we know who the visitor is.
 pub struct Start {
     pub layout: Layout,
     pub settings: Settings,
+    pub store: Connector,
+    pub user: User,
     leads: Vec<Lead>,
     pub now: NaiveDateTime,
 }
 
-/// Checks the login and loads the leads. If that fails, the Err is the page to show.
-pub async fn start<M: WebModel, S: WebStore>(
-    app: &App<M, S>,
+/// Checks the login and loads the leads. `role` is who may open the page. If that
+/// fails, the Err is the page to show.
+pub async fn start<M: WebModel>(
+    app: &App<M>,
     cookies: &CookieJar,
+    role: Role,
     active: &'static str,
 ) -> Result<Start, Box<Response>> {
-    let session = app
-        .dashboard
-        .as_ref()
-        .and_then(|dashboard| dashboard.session(cookies, Instant::now()));
-    let Some(csrf) = session else {
-        return Err(Box::new(
-            login_page(app, StatusCode::UNAUTHORIZED, "").await,
-        ));
+    load(app, login(app, cookies, role).await?, active).await
+}
+
+async fn load<M: WebModel>(
+    app: &App<M>,
+    login: Login,
+    active: &'static str,
+) -> Result<Start, Box<Response>> {
+    let Login { user, csrf, store } = login;
+    let loaded = async {
+        let builder = app
+            .database
+            .builder_by_id(store.local().builder_id())
+            .await?;
+        let builder = builder.ok_or(StoreError("a builder is missing".to_string()))?;
+        let settings = store.settings().await?;
+        let leads = store.all_leads().await?;
+        let connected = store.connection().await?.connected;
+        Ok::<_, StoreError>((builder, settings, leads, connected))
     };
-    let settings = match app.chat.store.settings().await {
-        Ok(settings) => settings,
-        Err(error) => return Err(Box::new(problem(&error))),
-    };
-    let leads = match app.chat.store.all_leads().await {
-        Ok(leads) => leads,
-        Err(error) => return Err(Box::new(problem(&error))),
-    };
-    let connected = match app.chat.store.connection().await {
-        Ok(connection) => connection.connected,
+    let (builder, settings, leads, connected) = match loaded.await {
+        Ok(loaded) => loaded,
         Err(error) => return Err(Box::new(problem(&error))),
     };
     let open_alerts = leads
@@ -517,26 +503,52 @@ pub async fn start<M: WebModel, S: WebStore>(
             csrf,
             open_alerts,
             connected,
+            user: user.name.clone(),
+            owner: user.role == Role::Owner,
+            slug: builder.slug,
+            switched_off: !builder.active,
         },
         settings,
+        store,
+        user,
         leads,
-        now: (app.chat.clock)(),
+        now: (app.clock)(),
     })
 }
 
-pub async fn overview<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+/// The main colour of the logged-in user's builder.
+pub async fn brand_css<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
 ) -> Response {
+    let login = match login(&app, &cookies, Role::Staff).await {
+        Ok(login) => login,
+        Err(response) => return *response,
+    };
+    match login.store.settings().await {
+        Ok(settings) => colour_file(&settings),
+        Err(error) => problem(&error),
+    }
+}
+
+pub async fn overview<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: CookieJar) -> Response {
     let Start {
-        layout, leads, now, ..
-    } = match start(&app, &cookies, "overview").await {
+        layout,
+        leads,
+        now,
+        store,
+        ..
+    } = match start(&app, &cookies, Role::Staff, "overview").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
     let created_today = |lead: &&Lead| lead.created_at.is_some_and(|at| at.date() == now.date());
-    let queue = match app.chat.store.queue().await {
+    let queue = match store.queue().await {
         Ok(queue) => queue,
+        Err(error) => return problem(&error),
+    };
+    let usage = match store.local().usage(now).await {
+        Ok(usage) => usage,
         Err(error) => return problem(&error),
     };
     let queued = |failed| {
@@ -547,6 +559,8 @@ pub async fn overview<M: WebModel, S: WebStore>(
         layout,
         waiting: queued(false),
         failed: queued(true),
+        warnings: usage.warnings(),
+        usage,
         visits_to_check: visits_to_check(&leads, now),
         new_today: leads.iter().filter(created_today).count(),
         upcoming_visits: leads
@@ -564,14 +578,14 @@ pub async fn overview<M: WebModel, S: WebStore>(
     page(StatusCode::OK, template)
 }
 
-pub async fn leads<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn leads<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Query(filters): Query<Filters>,
 ) -> Response {
     let Start {
         layout, leads, now, ..
-    } = match start(&app, &cookies, "leads").await {
+    } = match start(&app, &cookies, Role::Staff, "leads").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
@@ -601,8 +615,8 @@ pub async fn leads<M: WebModel, S: WebStore>(
     page(StatusCode::OK, template)
 }
 
-pub async fn lead<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn lead<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Path(id): Path<u32>,
 ) -> Response {
@@ -611,14 +625,16 @@ pub async fn lead<M: WebModel, S: WebStore>(
         settings,
         leads,
         now,
-    } = match start(&app, &cookies, "leads").await {
+        store,
+        ..
+    } = match start(&app, &cookies, Role::Staff, "leads").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
     let Some(lead) = leads.iter().find(|lead| lead.id == id) else {
         return page(StatusCode::NOT_FOUND, MissingPage { layout });
     };
-    let messages = match app.chat.store.recent_messages(id, u32::MAX).await {
+    let messages = match store.recent_messages(id, u32::MAX).await {
         Ok(messages) => messages,
         Err(error) => return problem(&error),
     };
@@ -651,13 +667,10 @@ fn sorted_alerts(mut alerts: Vec<AlertRow>) -> Vec<AlertRow> {
     alerts
 }
 
-pub async fn visits<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
-    cookies: CookieJar,
-) -> Response {
+pub async fn visits<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: CookieJar) -> Response {
     let Start {
         layout, leads, now, ..
-    } = match start(&app, &cookies, "visits").await {
+    } = match start(&app, &cookies, Role::Staff, "visits").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
@@ -676,13 +689,10 @@ pub async fn visits<M: WebModel, S: WebStore>(
     page(StatusCode::OK, template)
 }
 
-pub async fn alerts<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
-    cookies: CookieJar,
-) -> Response {
+pub async fn alerts<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: CookieJar) -> Response {
     let Start {
         layout, leads, now, ..
-    } = match start(&app, &cookies, "alerts").await {
+    } = match start(&app, &cookies, Role::Staff, "alerts").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
@@ -703,16 +713,18 @@ pub struct DoneForm {
     lead: Option<u32>,
 }
 
-pub async fn alert_done<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn alert_done<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Path(id): Path<u32>,
     Form(form): Form<DoneForm>,
 ) -> Response {
-    if let Err(response) = check_form(&app, &cookies, &form.csrf).await {
-        return *response;
-    }
-    if let Err(error) = app.chat.store.mark_alert_done(id, (app.chat.clock)()).await {
+    let login = match check_form(&app, &cookies, Role::Staff, &form.csrf).await {
+        Ok(login) => login,
+        Err(response) => return *response,
+    };
+    // An alert of another builder is not found, so nothing happens.
+    if let Err(error) = login.store.mark_alert_done(id, (app.clock)()).await {
         return problem(&error);
     }
     match form.lead {
@@ -722,73 +734,20 @@ pub async fn alert_done<M: WebModel, S: WebStore>(
     .into_response()
 }
 
-/// Every dashboard form must come from a logged-in browser and carry its token.
-pub async fn check_form<M: WebModel, S: WebStore>(
-    app: &App<M, S>,
+/// Every dashboard form must come from a logged-in browser with this role, and carry
+/// its token.
+pub async fn check_form<M: WebModel>(
+    app: &App<M>,
     cookies: &CookieJar,
+    role: Role,
     csrf: &str,
-) -> Result<(), Box<Response>> {
-    let session = app
-        .dashboard
-        .as_ref()
-        .and_then(|dashboard| dashboard.session(cookies, Instant::now()));
-    match session {
-        None => Err(Box::new(
-            login_page(app, StatusCode::UNAUTHORIZED, "").await,
-        )),
-        Some(token) if token::hash(&token) == token::hash(csrf) => Ok(()),
-        Some(_) => {
-            let message = "This page is out of date. Please go back, refresh it and try again.";
-            Err(Box::new((StatusCode::FORBIDDEN, message).into_response()))
-        }
+) -> Result<Login, Box<Response>> {
+    let login = login(app, cookies, role).await?;
+    // The same check as on the login page, with the visitor's own token.
+    if token::hash(&login.csrf) != token::hash(csrf) {
+        return Err(Box::new(wrong_csrf()));
     }
-}
-
-#[derive(Deserialize)]
-pub struct Login {
-    password: String,
-}
-
-pub async fn log_in<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
-    cookies: CookieJar,
-    Form(login): Form<Login>,
-) -> Response {
-    let Some(dashboard) = &app.dashboard else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let now = Instant::now();
-    if !lock(&dashboard.logins).allow(MAX_LOGINS_PER_MINUTE, now) {
-        let error = "Too many tries. Please wait a minute.";
-        return login_page(&app, StatusCode::TOO_MANY_REQUESTS, error).await;
-    }
-    // Comparing hashes means the time taken says nothing about the real password.
-    if token::hash(login.password.trim()) != dashboard.password_hash {
-        let error = "That password is not right.";
-        return login_page(&app, StatusCode::UNAUTHORIZED, error).await;
-    }
-
-    let cookie = session_cookie(COOKIE, dashboard.start_session(now));
-    (cookies.add(cookie), Redirect::to("/dashboard")).into_response()
-}
-
-#[derive(Deserialize)]
-pub struct LogoutForm {
-    csrf: String,
-}
-
-pub async fn log_out<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
-    cookies: CookieJar,
-    Form(form): Form<LogoutForm>,
-) -> Response {
-    if let Err(response) = check_form(&app, &cookies, &form.csrf).await {
-        return *response;
-    }
-    if let (Some(dashboard), Some(cookie)) = (&app.dashboard, cookies.get(COOKIE)) {
-        lock(&dashboard.sessions).remove(&token::hash(cookie.value()));
-    }
-    Redirect::to("/dashboard").into_response()
+    Ok(login)
 }
 
 #[cfg(test)]
@@ -831,19 +790,6 @@ mod tests {
             created_at: now(),
             done_at: done.then(now),
         }
-    }
-
-    #[test]
-    fn a_login_stops_working_after_eight_hours() {
-        let dashboard = Dashboard::new(Some("fake-test-password")).unwrap();
-        let start = Instant::now();
-        let token = dashboard.start_session(start);
-        let cookies = CookieJar::new().add(session_cookie(COOKIE, token));
-
-        let almost = start + STAY_LOGGED_IN - Duration::from_secs(1);
-        assert!(dashboard.session(&cookies, almost).is_some());
-        let end = start + STAY_LOGGED_IN;
-        assert!(dashboard.session(&cookies, end).is_none());
     }
 
     #[test]

@@ -66,7 +66,12 @@ pub struct RecentTimes(VecDeque<Instant>);
 impl RecentTimes {
     /// Counts this attempt and returns true, or returns false if the limit is reached.
     pub fn allow(&mut self, limit: usize, now: Instant) -> bool {
-        self.forget_old(now);
+        self.allow_in(MINUTE, limit, now)
+    }
+
+    /// The same for another length of time.
+    pub fn allow_in(&mut self, window: Duration, limit: usize, now: Instant) -> bool {
+        self.forget_old(window, now);
         if self.0.len() >= limit {
             return false;
         }
@@ -74,11 +79,17 @@ impl RecentTimes {
         true
     }
 
-    fn forget_old(&mut self, now: Instant) {
+    /// If something happened within the window.
+    pub fn is_used(&mut self, window: Duration, now: Instant) -> bool {
+        self.forget_old(window, now);
+        !self.0.is_empty()
+    }
+
+    fn forget_old(&mut self, window: Duration, now: Instant) {
         while self
             .0
             .front()
-            .is_some_and(|time| now.duration_since(*time) >= MINUTE)
+            .is_some_and(|time| now.duration_since(*time) >= window)
         {
             self.0.pop_front();
         }
@@ -208,10 +219,7 @@ where
         let mut activities = lock(&self.activities);
 
         // Forget leads who have gone quiet, so this list doesn't grow forever.
-        activities.retain(|_, activity| {
-            activity.sent.forget_old(now);
-            activity.replying || !activity.sent.0.is_empty()
-        });
+        activities.retain(|_, activity| activity.sent.is_used(MINUTE, now) || activity.replying);
 
         let activity = activities.entry(lead_id).or_default();
         if activity.replying {
@@ -390,7 +398,7 @@ mod tests {
     async fn a_lead_gets_one_reply_at_a_time_but_other_leads_are_not_blocked() {
         let (chat, _dir) = service().await;
         chat.store
-            .run_sql("INSERT INTO leads (id, name) VALUES (2, 'Other Test Buyer')")
+            .run_sql("INSERT INTO leads (id, builder_id, name) VALUES (2, 1, 'Other Test Buyer')")
             .await;
         let slow = tokio::spawn({
             let chat = chat.clone();

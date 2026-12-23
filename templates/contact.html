@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ brand }}: contact us</title>
+  <link rel="stylesheet" href="/c/{{ slug }}/brand.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="note-page">
+    <span class="monogram" aria-hidden="true">{{ initial }}</span>
+    <h1>{{ brand }}</h1>
+    {% if sent %}
+    <p role="status"><strong>Thank you. Your details are saved.</strong> Our sales team will contact you.</p>
+    {% else %}
+    <p>Leave your details, and our sales team will contact you about our properties and site visits.</p>
+    {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+    <form method="post" action="/c/{{ slug }}/contact">
+      <label for="name">Your name</label>
+      <input id="name" name="name" maxlength="80" autocomplete="name" required value="{{ name }}">
+      <label for="phone">Phone</label>
+      <input id="phone" name="phone" type="tel" maxlength="30" autocomplete="tel" required value="{{ phone }}">
+      <label for="message">What are you looking for? <span class="muted">Optional</span></label>
+      <textarea id="message" name="message" rows="3" maxlength="1000">{{ message }}</textarea>
+      <button>Send</button>
+    </form>
+    {% endif %}
+  </main>
+</body>
+</html>

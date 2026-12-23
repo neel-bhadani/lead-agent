@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{% endblock %}: platform admin</title>
+  <link rel="stylesheet" href="/brand.css">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/dashboard.css">
+</head>
+<body>
+  <header class="admin-head">
+    <div class="builder">Platform admin</div>
+    <nav aria-label="Admin"><a href="/admin">Builders</a> <a href="/password">Change password</a></nav>
+    <form method="post" action="/logout">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="outline">Log out</button>
+    </form>
+  </header>
+  <main class="content admin">
+    <div class="errors"><strong>For testing only: a paid AI plan is needed before real builders join.</strong><p>All builders share one AI key. On Google's free plan, Google may use the messages to improve its products, and one busy builder can use up the limit for everybody. So use fake data only.</p></div>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

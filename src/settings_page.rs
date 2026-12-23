@@ -11,8 +11,10 @@ use axum_extra::extract::cookie::CookieJar;
 use crate::dashboard::{Layout, Saved, check_form, page, problem, start};
 use crate::form::{self, Errors, FormData};
 use crate::settings::{AlertContact, DAYS, Faq, Settings, Tone, is_forbidden};
+use crate::store::SettingsStore;
 use crate::tools::parse_phone;
-use crate::web::{App, WebModel, WebStore};
+use crate::users::Role;
+use crate::web::{App, WebModel};
 
 const MAX_ROWS: usize = 40;
 
@@ -251,12 +253,12 @@ impl SettingsPage {
     }
 }
 
-pub async fn show<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn show<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Query(query): Query<Saved>,
 ) -> Response {
-    let start = match start(&app, &cookies, "settings").await {
+    let start = match start(&app, &cookies, Role::Owner, "settings").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
@@ -267,22 +269,23 @@ pub async fn show<M: WebModel, S: WebStore>(
     )
 }
 
-pub async fn save<M: WebModel, S: WebStore>(
-    State(app): State<Arc<App<M, S>>>,
+pub async fn save<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
     Form(data): Form<Vec<(String, String)>>,
 ) -> Response {
     let data = FormData(data);
-    if let Err(response) = check_form(&app, &cookies, &data.get("csrf")).await {
-        return *response;
-    }
+    let store = match check_form(&app, &cookies, Role::Owner, &data.get("csrf")).await {
+        Ok(login) => login.store,
+        Err(response) => return *response,
+    };
     let form = SettingsForm::from(&data);
     match form.check() {
-        Ok(settings) => match app.chat.store.save_settings(&settings).await {
+        Ok(settings) => match store.save_settings(&settings).await {
             Ok(()) => Redirect::to("/dashboard/settings?saved=true").into_response(),
             Err(error) => problem(&error),
         },
-        Err(errors) => match start(&app, &cookies, "settings").await {
+        Err(errors) => match start(&app, &cookies, Role::Owner, "settings").await {
             Ok(start) => page(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 SettingsPage::new(start.layout, form, errors, false),

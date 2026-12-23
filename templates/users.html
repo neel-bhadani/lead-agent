@@ -1,0 +1,71 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Users{% endblock %}
+{% block content %}
+<h1>Users</h1>
+{% call ui::messages(errors, saved) %}{% endcall %}
+{% if let Some(new) = starting %}{% call ui::starting_password(new) %}{% endcall %}{% endif %}
+<p class="hint">Sales staff can see leads, visits, alerts and properties. Only owners can change properties, the connection, settings and users.</p>
+<table>
+  <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Change</th></tr></thead>
+  <tbody>
+    {% for user in users %}
+    <tr>
+      <td class="title">{{ user.name }}</td>
+      <td data-label="Email">{{ user.email }}</td>
+      <td data-label="Role">{{ user.role.label() }}</td>
+      <td data-label="Status"><span class="badge">{% if !user.active %}Switched off{% else if user.must_change %}Must choose a password{% else %}Active{% endif %}</span></td>
+      <td data-label="Change">
+        {% if user.id == me %}<span class="muted">This is you</span>{% else %}
+        <div class="row-buttons">
+          <form method="post" action="/dashboard/users/{{ user.id }}/switch">
+            <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+            <input type="hidden" name="active" value="{% if user.active %}no{% else %}yes{% endif %}">
+            <button class="link">{% if user.active %}Switch off{% else %}Switch on{% endif %}<span class="visually-hidden"> {{ user.name }}</span></button>
+          </form>
+          <form method="post" action="/dashboard/users/{{ user.id }}/password">
+            <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+            <button class="link">New starting password<span class="visually-hidden"> for {{ user.name }}</span></button>
+          </form>
+        </div>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+<h2>Add a user</h2>
+<form class="edit" method="post" action="/dashboard/users">
+  <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+  <fieldset>
+    <div class="fields">
+      <label>Name <input name="name" maxlength="80" required value="{{ name }}"></label>
+      <label>Email <input name="email" type="email" maxlength="200" autocomplete="off" required value="{{ email }}"></label>
+      <label>Role
+        <select name="role">
+          <option value="staff">Sales staff</option>
+          <option value="owner">Owner</option>
+        </select></label>
+    </div>
+  </fieldset>
+  <div class="actions"><button>Add user</button></div>
+</form>
+<h2>Password resets</h2>
+<p class="hint">Every time somebody made a new starting password for a person here. The platform admin can only do this for owners.</p>
+{% if resets.is_empty() %}
+<div class="empty"><h3>No resets yet</h3></div>
+{% else %}
+<table>
+  <thead><tr><th>Date</th><th>Password of</th><th>Reset by</th></tr></thead>
+  <tbody>
+    {% for reset in resets %}
+    <tr>
+      <td class="title">{{ reset.when }}</td>
+      <td data-label="Password of">{{ reset.email }}</td>
+      <td data-label="Reset by">{{ reset.by }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}
