@@ -19,7 +19,7 @@
           <a href="/dashboard/leads"{% if layout.active == "leads" %} aria-current="page"{% endif %}>Leads</a>
           <a href="/dashboard/visits"{% if layout.active == "visits" %} aria-current="page"{% endif %}>Visits</a>
           <a href="/dashboard/alerts"{% if layout.active == "alerts" %} aria-current="page"{% endif %}>Alerts{% if layout.open_alerts > 0 %} <span class="count">{{ layout.open_alerts }}<span class="visually-hidden"> open</span></span>{% endif %}</a>
-          <a href="/dashboard/properties"{% if layout.active == "properties" %} aria-current="page"{% endif %}>Properties</a>
+          <a href="/dashboard/projects"{% if layout.active == "projects" %} aria-current="page"{% endif %}>Projects</a>
           <a href="/dashboard/campaigns"{% if layout.active == "campaigns" %} aria-current="page"{% endif %}>Campaigns</a>
           {% if layout.owner %}<a href="/dashboard/connection"{% if layout.active == "connection" %} aria-current="page"{% endif %}>Connection</a>
           <a href="/dashboard/settings"{% if layout.active == "settings" %} aria-current="page"{% endif %}>Settings</a>

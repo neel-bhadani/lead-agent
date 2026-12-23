@@ -37,7 +37,7 @@ fn lead_text(lead: &Lead) -> String {
     for visit in &lead.visits {
         let warning = match visit.problem() {
             None => String::new(),
-            Some(status) => format!(" (property is now {})", status.name()),
+            Some(status) => format!(" (now {})", status.name()),
         };
         let warning = match visit.state {
             VisitState::Booked => warning,
@@ -79,6 +79,7 @@ mod tests {
             last_message_at: None,
             origin: Origin::default(),
             sold: false,
+            projects: vec![],
             requirements: Requirements {
                 kind: None,
                 area: Some("Baner".to_string()),
@@ -89,7 +90,9 @@ mod tests {
                 project_name: "Demo Green Heights".to_string(),
                 project_id: 1,
                 state: VisitState::Booked,
-                project_status: Availability::Sold,
+                unit: "2 BHK Flat".to_string(),
+                unit_id: 1,
+                status: Availability::SoldOut,
                 date: "2026-12-23".parse().unwrap(),
                 time: "16:30:00".parse().unwrap(),
                 list: PropertyList::Current,
@@ -97,6 +100,7 @@ mod tests {
             alerts: vec![Alert {
                 id: 1,
                 done_at: None,
+                project_id: None,
                 reason: "upset".to_string(),
                 summary: "Waited too long.".to_string(),
                 created_at: "2026-12-22T14:30:00".parse().unwrap(),
@@ -108,7 +112,7 @@ Lead 1: Test Buyer
   Type: not given | Area: Baner | BHK: 2 | Budget: not given
   Contact: saved
   Visits: 1
-    - Demo Green Heights on Wednesday, 23 December 2026 at 16:30 (property is now Sold)
+    - Demo Green Heights (2 BHK Flat) on Wednesday, 23 December 2026 at 16:30 (now Sold out)
   Alerts: 1
     - 2026-12-22 14:30 | upset | Waited too long.";
         assert_eq!(report(&[lead]), expected);

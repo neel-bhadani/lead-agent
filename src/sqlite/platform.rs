@@ -73,6 +73,14 @@ pub struct User {
     pub email: String,
     pub must_change: bool,
     pub active: bool,
+    /// False for sales staff who only have chosen projects, see `access_of`.
+    pub all_projects: bool,
+}
+
+impl User {
+    pub fn is_owner(&self) -> bool {
+        self.role == Role::Owner
+    }
 }
 
 #[derive(FromRow)]
@@ -85,6 +93,7 @@ pub(super) struct UserRow {
     password_hash: String,
     must_change: bool,
     active: bool,
+    all_projects: bool,
 }
 
 pub(super) fn to_user(row: UserRow) -> Result<User, StoreError> {
@@ -98,6 +107,7 @@ pub(super) fn to_user(row: UserRow) -> Result<User, StoreError> {
         email: row.email,
         must_change: row.must_change,
         active: row.active,
+        all_projects: row.all_projects,
     })
 }
 

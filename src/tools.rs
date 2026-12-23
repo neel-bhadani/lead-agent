@@ -4,12 +4,12 @@
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{Value, json};
 
-use crate::cards::{Card, price_text};
+use crate::cards::Card;
 use crate::llm::{Tool, ToolCall, ToolResult};
 use crate::money::parse_budget;
 use crate::projects::{
-    Availability, CustomField, FeatureWish, FieldKind, Kind, ListFilter, Project, Search, Wish,
-    same, similar,
+    Availability, CustomField, FeatureWish, FieldKind, Kind, ListFilter, Project, Search, Unit,
+    Wish, by_name, for_buyers, same, similar,
 };
 use crate::settings::{Settings, is_forbidden};
 use crate::store::{
@@ -18,15 +18,15 @@ use crate::store::{
 };
 
 const MAX_BHK: u64 = 10;
-/// Properties shown at once by list_properties.
+/// Projects shown at once by list_projects.
 const LIST_SIZE: usize = 5;
 /// After this many buyer messages without a match, offer a call.
 const SEARCHES_BEFORE_CALL: u32 = 2;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_ANSWER_CHARS: usize = 300;
-/// A shorter part of a name could mean almost any property.
+/// A shorter part of a name could mean almost any project.
 const MIN_NAME_PART: usize = 4;
-/// Also used for Hidden properties, so the AI can't tell that they exist.
+/// Also used for Hidden projects, so the AI can't tell that they exist.
 const NO_SUCH_PROJECT: &str =
     "There is no project with that name. Use an exact name from search_projects.";
 /// Words that make a message a question or show doubt, in English, Hindi and Hindi
@@ -130,7 +130,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         let result = match call.name.as_str() {
             "get_lead" => self.get_lead(now).await,
             "search_projects" => self.search(&call.args).await,
-            "list_properties" => self.list_properties(&call.args).await,
+            "list_projects" => self.list_projects(&call.args).await,
             "get_project" => self.get_project(&call.args).await,
             "save_requirements" => self.save_requirements(&call.args).await,
             "save_contact" => self.save_contact(&call.args).await,
@@ -162,6 +162,13 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .ok_or(StoreError("the lead was not found".to_string()))
     }
 
+    /// Every project that buyers may know about, also what is sold out.
+    async fn projects(&self) -> Result<Vec<Project>, String> {
+        let settings = self.store.settings().await.map_err(database_error)?;
+        let all = self.store.all_projects().await.map_err(database_error)?;
+        Ok(for_buyers(all, settings.show_units_left))
+    }
+
     async fn get_lead(&self, now: NaiveDateTime) -> Result<Success, String> {
         let lead = self.lead().await.map_err(database_error)?;
         Ok(Success::new("found", lead_json(&lead, now)))
@@ -172,11 +179,12 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         let area = parse_area(&args["area"])?;
         let bhk = optional(&args["bhk"], parse_bhk)?;
         let max_price = budget(&args["budget"])?;
-        // Plots, shops and offices have no BHK, so a saved one doesn't count for them.
+        // Shops, offices and plots have no BHK, so a saved one doesn't count for them.
         let bhk = bhk.filter(|_| kind.is_none_or(|kind| kind.has_bhk()));
         if bhk.is_none() && kind.is_none_or(|kind| kind.has_bhk()) {
             return Err(
-                "Ask the buyer for the type of property. For a flat or villa, bhk is needed too."
+                "Ask the buyer for the type of property. For a home, such as a flat, house or \
+                 villa, bhk is needed too."
                     .to_string(),
             );
         }
@@ -189,11 +197,8 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             features: parse_wishes(&args["features"], &fields)?,
         };
 
-        let matches = self
-            .store
-            .search_projects(&search)
-            .await
-            .map_err(database_error)?;
+        let all = self.projects().await?;
+        let matches = search.matches(&all);
         let failed = self
             .store
             .save_search_result(self.lead_id, !matches.is_empty())
@@ -201,68 +206,25 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .map_err(database_error)?;
         let wanted: Vec<u32> = search.features.iter().map(|wish| wish.field_id).collect();
         if matches.is_empty() {
-            return self.closest(&search, &fields, &wanted, failed).await;
+            return Ok(closest(&search, &all, &fields, &wanted, failed));
         }
         let note = match matches.len() {
-            1 => "1 match".to_string(),
-            count => format!("{count} matches"),
+            1 => "1 project".to_string(),
+            count => format!("{count} projects"),
         };
 
         Ok(Success {
             note,
             cards: matches
                 .iter()
-                .map(|project| Card::property(project, &wanted))
+                .map(|project| Card::project(project, &wanted))
                 .collect(),
             output: json!({ "matches": matches.iter().map(project_json).collect::<Vec<_>>() }),
         })
     }
 
-    /// What to offer when a search found nothing.
-    async fn closest(
-        &self,
-        search: &Search,
-        fields: &[CustomField],
-        wanted: &[u32],
-        failed_searches: u32,
-    ) -> Result<Success, String> {
-        let all = self.store.all_projects().await.map_err(database_error)?;
-        let closest = search.closest(all, fields);
-        let options: Vec<Value> = closest
-            .iter()
-            .map(|option| {
-                let mut json = project_json(&option.project);
-                json["differences"] = json!(option.differences);
-                json
-            })
-            .collect();
-
-        let mut next_step = match closest.is_empty() {
-            true => "Nothing is available right now. Say so.",
-            false => {
-                "There is no exact match. The buyer sees closest_options as cards. Say \
-                 clearly that they are not an exact match and how they differ, using \
-                 differences. For another area say \"in other areas\", never nearby. Don't ask again for the area, BHK or budget."
-            }
-        }
-        .to_string();
-        if closest.is_empty() || failed_searches >= SEARCHES_BEFORE_CALL {
-            next_step.push_str(
-                " Also offer a call from the sales team, unless the buyer already said no \
-                 to it or alerts_sent has wants_person.",
-            );
-        }
-        Ok(Success {
-            note: format!("no match, {} closest", closest.len()),
-            cards: closest.iter().map(|c| Card::closest(c, wanted)).collect(),
-            output: json!({
-                "matches": [], "closest_options": options, "next_step": next_step
-            }),
-        })
-    }
-
-    /// Everything that can be bought, some at a time. The buyer may limit it.
-    async fn list_properties(&self, args: &Value) -> Result<Success, String> {
+    /// Every project with something for sale, some at a time. The buyer may limit it.
+    async fn list_projects(&self, args: &Value) -> Result<Success, String> {
         let more = args["more"].as_bool().unwrap_or(false);
         let mut filter = ListFilter {
             kind: optional(&args["type"], parse_kind)?,
@@ -279,18 +241,17 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             filter = last_filter.clone();
         }
 
-        let mut all = self.store.all_projects().await.map_err(database_error)?;
-        all.retain(|project| project.status == Availability::Available);
-        all.sort_by_key(|project| (project.price_rupees, project.id));
+        let known = self.projects().await?;
+        let all = ListFilter::default().matches(&known);
         let types: Vec<&str> = Kind::ALL
             .iter()
-            .filter(|kind| all.iter().any(|project| project.kind == **kind))
+            .filter(|kind| all.iter().flat_map(|p| &p.units).any(|u| u.kind == **kind))
             .map(|kind| kind.name())
             .collect();
         let mut areas: Vec<&str> = all.iter().map(|project| project.area.as_str()).collect();
         areas.sort_by_key(|area| area.to_lowercase());
         areas.dedup_by(|a, b| same(a, b));
-        let found: Vec<&Project> = all.iter().filter(|p| filter.matches(p)).collect();
+        let found = filter.matches(&known);
 
         // Continue only the same list, and only after a page that the buyer really saw.
         let start = match last.start as usize {
@@ -314,17 +275,17 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         } else if more && start == 0 && last.seen {
             "The buyer has seen the whole list, so this is its start again. Say so."
         } else if left > 0 {
-            "The buyer sees these as cards. Say how many there are in total and offer to \
-             show more."
+            "The buyer sees these as cards. Say how many projects there are in total and offer \
+             to show more."
         } else {
             "The buyer sees these as cards. There are no more after these."
         };
         Ok(Success {
             note: format!("{} of {}", shown.len(), found.len()),
-            cards: shown.iter().map(|p| Card::property(p, &[])).collect(),
+            cards: shown.iter().map(|p| Card::project(p, &[])).collect(),
             output: json!({
-                "properties": shown.iter().map(|p| project_json(p)).collect::<Vec<_>>(),
-                "total_available": found.len(),
+                "projects": shown.iter().map(project_json).collect::<Vec<_>>(),
+                "total_projects": found.len(),
                 "not_shown_yet": left,
                 "areas": areas,
                 "types": types,
@@ -333,78 +294,101 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         })
     }
 
-    /// All saved details of one property, to answer the buyer's questions. For a sold
-    /// one it returns only that it is sold, with similar ones that are available.
+    /// All saved details of one project with its unit types, to answer the buyer's
+    /// questions. If what they asked for is sold out, also what to offer instead.
     async fn get_project(&self, args: &Value) -> Result<Success, String> {
-        let project = match self.find_project(args).await {
-            Ok(project) => project,
-            Err(error) => self.find_by_part(args).await?.ok_or(error)?,
-        };
-        if project.status == Availability::Available {
-            let mut output = project_json(&project);
-            // Said clearly, so the AI has no reason to guess.
-            output["property_status"] = json!(project.status.name());
-            return Ok(Success::new("found", output));
+        let all = self.projects().await?;
+        let project = find_project(args, &all)
+            .or_else(|| find_by_part(args, &all))
+            .ok_or(NO_SUCH_PROJECT)?;
+        let lead = self.lead().await.map_err(database_error)?;
+        self.note_interest(project, &lead).await?;
+
+        let mut output = project_json(project);
+        output["availability"] = json!(match project.is_available() {
+            true => Availability::Available.name(),
+            false => Availability::SoldOut.name(),
+        });
+        let asked = args["unit_type"].as_str().unwrap_or_default();
+        let units = project.find_units(asked);
+        let sold_out = !units.is_empty() && units.iter().all(|unit| !unit.is_available());
+        if project.is_available() && !sold_out {
+            if units.is_empty() && !asked.trim().is_empty() {
+                output["note"] =
+                    json!("This project has no such unit type. Say so and tell what it has.");
+            }
+            // A card each time would repeat itself.
+            let show = args["show"].as_bool().unwrap_or(false);
+            let shown = project.only_available().filter(|_| show);
+            return Ok(Success {
+                note: "found".to_string(),
+                cards: shown.iter().map(|p| Card::project(p, &[])).collect(),
+                output,
+            });
         }
 
-        let wants = self.lead().await.map_err(database_error)?.requirements;
-        let all = self.store.all_projects().await.map_err(database_error)?;
-        let similar = similar(&project, all, wants.budget);
-        let mut output = json!({
-            "name": project.name,
-            "type": project.kind.name(),
-            "area": project.area,
-            "bhk": project.bhk,
-            "property_status": project.status.name(),
-            "similar_available": similar.projects.iter().map(|other| {
+        // The buyer didn't say which one, so use what they want or simply the first.
+        let wants = &lead.requirements;
+        let wanted = |unit: &&Unit| wants.kind.is_none_or(|kind| unit.kind == kind);
+        let sold = units.first().copied();
+        let sold = sold.or_else(|| project.units.iter().find(wanted));
+        let sold = sold.or(project.units.first()).ok_or(NO_SUCH_PROJECT)?;
+        let similar = similar(project, sold, &all, wants.budget);
+        let others: Vec<Value> = similar
+            .others
+            .iter()
+            .map(|other| {
                 let mut json = project_json(other);
                 if !same(&other.area, &project.area) {
                     json["differences"] = json!([format!("In another area: {}", other.area)]);
                 }
                 json
-            }).collect::<Vec<_>>(),
-        });
+            })
+            .collect();
+        let here = similar.same_project.as_ref().map(|p| units_json(&p.units));
+        output["sold_out"] = json!(sold.label);
+        output["other_unit_types_here"] = json!(here.unwrap_or(json!([])));
+        output["similar_available"] = json!(others);
+        let mut note = "Say that this is sold out. Offer other_unit_types_here first, and only \
+                        then similar_available, which is in other projects."
+            .to_string();
         if similar.different_bhk {
-            output["note"] = json!(
-                "Nothing with the same BHK fits. If you offer these, say clearly that they \
-                 have a different BHK, and which one."
+            note.push_str(
+                " Nothing in other projects has the same BHK. If you offer those, say clearly \
+                 that they have a different BHK, and which one.",
             );
         }
+        output["note"] = json!(note);
+        let cards = similar.same_project.iter().chain(&similar.others);
         Ok(Success {
-            note: format!("sold, {} similar", similar.projects.len()),
-            cards: similar
-                .projects
-                .iter()
-                .map(|p| Card::property(p, &[]))
-                .collect(),
+            note: format!(
+                "sold out, {} similar",
+                similar.same_project.iter().len() + similar.others.len()
+            ),
+            cards: cards.map(|p| Card::project(p, &[])).collect(),
             output,
         })
     }
 
-    /// The property with this exact name. A Hidden one counts as not found.
-    async fn find_project(&self, args: &Value) -> Result<Project, String> {
-        let wanted = args["project_name"].as_str().unwrap_or_default();
+    /// Remembers that the buyer asked about this project. A buyer who comes from its ad and
+    /// has not named an area is looking there.
+    async fn note_interest(&self, project: &Project, lead: &Lead) -> Result<(), String> {
         self.store
-            .find_project(wanted)
+            .add_interest(self.lead_id, project.id)
             .await
-            .map_err(database_error)?
-            .filter(|project| project.status != Availability::Hidden)
-            .ok_or(NO_SUCH_PROJECT.to_string())
-    }
-
-    /// Buyers often write "Lake View" for "Demo Lake View". The AI can't look up the
-    /// full name of a sold one, because a search doesn't return it. Only used to answer
-    /// questions, and only if exactly one property fits.
-    async fn find_by_part(&self, args: &Value) -> Result<Option<Project>, String> {
-        let wanted = one_line(args["project_name"].as_str().unwrap_or_default()).to_lowercase();
-        if wanted.chars().count() < MIN_NAME_PART {
-            return Ok(None);
+            .map_err(database_error)?;
+        let from_ad = lead.origin.ad_project.as_ref();
+        if lead.requirements.area.is_some() || from_ad.is_none_or(|ad| !same(ad, &project.name)) {
+            return Ok(());
         }
-        let mut found = self.store.all_projects().await.map_err(database_error)?;
-        found.retain(|project| {
-            project.status != Availability::Hidden && project.name.to_lowercase().contains(&wanted)
-        });
-        Ok(if found.len() == 1 { found.pop() } else { None })
+        let wants = Requirements {
+            area: Some(project.area.clone()),
+            ..lead.requirements.clone()
+        };
+        self.store
+            .save_requirements(self.lead_id, &wants)
+            .await
+            .map_err(database_error)
     }
 
     async fn save_requirements(&self, args: &Value) -> Result<Success, String> {
@@ -492,14 +476,9 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         args: &Value,
         now: NaiveDateTime,
     ) -> Result<Success, String> {
-        let project = self.find_project(args).await?;
-        if project.status == Availability::Sold {
-            return Err(
-                "This property is sold, so there are no visits. Tell the buyer, and call \
-                 get_project to offer similar ones."
-                    .to_string(),
-            );
-        }
+        let all = self.projects().await?;
+        let project = find_project(args, &all).ok_or(NO_SUCH_PROJECT)?;
+        let unit = unit_to_visit(project, args["unit_type"].as_str().unwrap_or_default())?;
         let date = args["date"]
             .as_str()
             .and_then(|text| NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok())
@@ -508,12 +487,13 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .as_str()
             .and_then(|text| NaiveTime::parse_from_str(text.trim(), "%H:%M").ok())
             .ok_or("time must look like 16:30 (24-hour HH:MM).")?;
-        let (project_kind, project_bhk) = (project.kind, project.bhk);
         let visit = Visit {
             project_id: project.id,
+            project_name: project.name.clone(),
+            unit_id: unit.id,
+            unit: unit.label.clone(),
             state: VisitState::Requested,
-            project_name: project.name,
-            project_status: project.status,
+            status: unit.status,
             date,
             time,
             list: PropertyList::Current,
@@ -534,17 +514,17 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .propose_visit(self.lead_id, &visit, now)
             .await
             .map_err(database_error)?;
+        self.note_interest(project, &lead).await?;
         // A buyer who says only "2 BHK" and then picks a flat wants a flat. What they
         // said themselves is never changed.
-        let old = &lead.requirements;
+        let old = self.lead().await.map_err(database_error)?.requirements;
+        let same_kind = old.kind.is_none_or(|kind| kind == unit.kind);
         let wants = Requirements {
-            kind: old.kind.or(Some(project_kind)),
-            bhk: old
-                .bhk
-                .or(project_bhk.filter(|_| old.kind.is_none_or(|kind| kind == project_kind))),
+            kind: old.kind.or(Some(unit.kind)),
+            bhk: old.bhk.or(unit.bhk.filter(|_| same_kind)),
             ..old.clone()
         };
-        if wants != *old {
+        if wants != old {
             self.store
                 .save_requirements(self.lead_id, &wants)
                 .await
@@ -625,7 +605,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
                     "requested": visit,
                     "status": "NOT booked yet. Tell the buyer that the visit is requested and \
                         that the team will confirm it. Never say that it is booked, or that \
-                        the property is not available."
+                        it is not available."
                 }),
             )),
             Booking::Refused => Err(
@@ -648,8 +628,8 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             "Not booked: no visit is waiting for a yes, or it is over 24 hours old. \
              Use propose_site_visit first.",
         )?;
-        if pending.visit.project_status != Availability::Available {
-            return Ok(Booking::NotAvailable(pending.visit.project_status));
+        if pending.visit.status != Availability::Available {
+            return Ok(Booking::NotAvailable(pending.visit.status));
         }
         if !pending.answered {
             return Err(
@@ -741,6 +721,106 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
     }
 }
 
+/// The project with this exact name.
+fn find_project<'a>(args: &Value, all: &'a [Project]) -> Option<&'a Project> {
+    by_name(all, args["project_name"].as_str().unwrap_or_default())
+}
+
+/// Buyers often write "Lake View" for "Demo Lake View". Only used to answer questions, and
+/// only if exactly one project fits.
+fn find_by_part<'a>(args: &Value, all: &'a [Project]) -> Option<&'a Project> {
+    let wanted = one_line(args["project_name"].as_str().unwrap_or_default()).to_lowercase();
+    if wanted.chars().count() < MIN_NAME_PART {
+        return None;
+    }
+    let mut found = all
+        .iter()
+        .filter(|project| project.name.to_lowercase().contains(&wanted));
+    found.next().filter(|_| found.next().is_none())
+}
+
+/// The unit type for a visit. If it is not clear which one the buyer means, the AI has to
+/// ask, because we never choose for them.
+fn unit_to_visit<'a>(project: &'a Project, asked: &str) -> Result<&'a Unit, String> {
+    let available: Vec<&Unit> = project.available().collect();
+    let asked_for = match asked.trim().is_empty() {
+        true => project.units.iter().collect(),
+        false => project.find_units(asked),
+    };
+    let fits: Vec<&Unit> = asked_for
+        .iter()
+        .copied()
+        .filter(|unit| unit.is_available())
+        .collect();
+    if let [unit] = fits[..] {
+        return Ok(unit);
+    }
+    let names = |units: &[&Unit]| {
+        let names: Vec<&str> = units.iter().map(|unit| unit.label.as_str()).collect();
+        names.join("; ")
+    };
+    Err(
+        if available.is_empty() || (fits.is_empty() && !asked_for.is_empty()) {
+            "This is sold out, so there are no visits for it. Tell the buyer, and call get_project \
+         with the same unit_type to offer something else."
+                .to_string()
+        } else if fits.is_empty() {
+            format!(
+                "This project has no such unit type. It has: {}.",
+                names(&available)
+            )
+        } else {
+            format!(
+                "Ask the buyer which one they want to see, then send its unit_type: {}.",
+                names(&fits)
+            )
+        },
+    )
+}
+
+/// What to offer when a search found nothing.
+fn closest(
+    search: &Search,
+    all: &[Project],
+    fields: &[CustomField],
+    wanted: &[u32],
+    failed_searches: u32,
+) -> Success {
+    let closest = search.closest(all, fields);
+    let options: Vec<Value> = closest
+        .iter()
+        .map(|option| {
+            let mut json = project_json(&option.project);
+            json["differences"] = json!(option.differences);
+            json
+        })
+        .collect();
+
+    let mut next_step = match closest.is_empty() {
+        true => "Nothing is available right now. Say so.",
+        false => {
+            "There is no exact match. The buyer sees closest_options as cards. Say \
+             clearly that they are not an exact match and how they differ, using \
+             differences. For another area say \"in other areas\", never nearby. Don't ask \
+             again for the area, BHK or budget."
+        }
+    }
+    .to_string();
+    if closest.is_empty() || failed_searches >= SEARCHES_BEFORE_CALL {
+        next_step.push_str(
+            " Also offer a call from the sales team, unless the buyer already said no \
+             to it or alerts_sent has wants_person.",
+        );
+    }
+    Success {
+        note: format!("no match, {} closest", closest.len()),
+        cards: closest.iter().map(|c| Card::closest(c, wanted)).collect(),
+        output: json!({
+            "matches": [], "closest_options": options, "next_step": next_step
+        }),
+    }
+}
+
 /// What the Confirm button sends. static/chat.js builds the same text.
 pub fn confirm_text(visit: &Visit) -> String {
     format!("Yes, please book my visit to {}.", visit_text(visit))
@@ -753,7 +833,7 @@ fn booking_note(booking: &Booking) -> &'static str {
         Booking::Requested => "requested",
         Booking::Refused => "refused",
         Booking::AlreadyBooked => "already booked",
-        Booking::NotAvailable(Availability::Sold) => "sold",
+        Booking::NotAvailable(Availability::SoldOut) => "sold out",
         Booking::NotAvailable(_) => "not available",
     }
 }
@@ -772,14 +852,14 @@ fn booking_text(booking: Booking, visit: &Visit) -> Option<String> {
         Booking::Refused => "Sorry, this visit could not be booked. Our sales team has been \
              told and will help you."
             .to_string(),
-        Booking::NotAvailable(Availability::Sold) => format!(
-            "Sorry, {} has just been sold, so the visit is not booked. Would you like to \
-             see similar properties?",
-            visit.project_name
+        Booking::NotAvailable(Availability::SoldOut) => format!(
+            "Sorry, {} at {} is now sold out, so the visit is not booked. Would you like to \
+             see what else we have?",
+            visit.unit, visit.project_name
         ),
         // Never the name of a Hidden one.
         Booking::NotAvailable(_) => "Sorry, that property is no longer available, so the \
-             visit is not booked. Would you like to see other properties?"
+             visit is not booked. Would you like to see other projects?"
             .to_string(),
         Booking::AlreadyBooked => return None,
     })
@@ -804,13 +884,13 @@ fn is_unclear(text: &str) -> bool {
 /// Why a pending visit can't be booked any more, for the AI.
 fn not_available(status: Availability) -> String {
     match status {
-        Availability::Sold => {
-            "Not booked: this property has just been sold. Tell the buyer, and call \
-             get_project to offer similar ones."
+        Availability::SoldOut => {
+            "Not booked: this is now sold out. Tell the buyer, and call get_project with the \
+             same unit_type to offer something else."
         }
         _ => {
             "Not booked: that property is not available any more. Say only that, \
-             without its name or a reason, and offer to look for other properties."
+             without its name or a reason, and offer to look for other projects."
         }
     }
     .to_string()
@@ -873,27 +953,55 @@ pub fn lead_json(lead: &Lead, now: NaiveDateTime) -> Value {
         "requested_visits": visits(VisitState::Requested),
         "pending_visit": lead.recent_proposal(now).map(|p| visit_json(&p.visit)),
         "alerts_sent": alerts,
-        "ad_property": lead.origin.ad_property
+        "ad_project": lead.origin.ad_project
     })
 }
 
-/// A property for the AI. Missing details are null, so the AI can see they are unknown.
+/// A project for the AI. Missing details are null, so the AI can see they are unknown.
 fn project_json(project: &Project) -> Value {
-    let features: serde_json::Map<String, Value> = project
-        .features
-        .iter()
-        .map(|f| (f.field.name.clone(), json!(f.value)))
-        .collect();
     json!({
         "name": project.name,
-        "type": project.kind.name(),
+        "project_type": project.kind.name(),
         "area": project.area,
-        "bhk": project.bhk,
-        "price": price_text(project.price_rupees),
-        "size_sqft": project.size_sqft,
+        "city": project.city,
+        "address": project.address,
+        "status": project.stage.map(|stage| stage.name()),
         "possession_date": project.possession_date.map(long_date),
-        "features": features,
+        "rera_number": project.rera,
+        "description": project.description,
+        "amenities": match project.amenities.is_empty() {
+            true => Value::Null,
+            false => json!(project.amenities),
+        },
+        "unit_types": units_json(&project.units),
     })
+}
+
+fn units_json(units: &[Unit]) -> Value {
+    let units = units.iter().map(|unit| {
+        let features: serde_json::Map<String, Value> = unit
+            .features
+            .iter()
+            .map(|f| (f.field.name.clone(), json!(f.value)))
+            .collect();
+        let mut json = json!({
+            "unit_type": unit.label,
+            "type": unit.kind.name(),
+            "price": unit.price(),
+            "size_sqft": unit.size_sqft,
+            "features": features,
+            "availability": unit.status.name(),
+        });
+        // Left out for shops and so on, so nobody asks for it.
+        if unit.kind.has_bhk() {
+            json["bhk"] = json!(unit.bhk);
+        }
+        if let Some(left) = unit.units_left {
+            json["units_left"] = json!(left);
+        }
+        json
+    });
+    units.collect()
 }
 
 /// Describes the tools to the AI. The AI never runs them, it only asks us to.
@@ -901,9 +1009,9 @@ pub fn definitions() -> Vec<Tool> {
     let kind = json!({
         "type": "string",
         "enum": Kind::ALL.map(|kind| kind.name()),
-        "description": "Type of property"
+        "description": "Type of unit"
     });
-    let area = json!({ "type": "string", "description": "Area name, e.g. Baner" });
+    let area = json!({ "type": "string", "description": "Area or city, e.g. Baner" });
     let bhk = json!({ "type": "integer", "description": "Number of bedrooms, e.g. 2" });
     let budget = json!({
         "type": "string",
@@ -919,10 +1027,12 @@ pub fn definitions() -> Vec<Tool> {
         },
         Tool {
             name: "search_projects",
-            description: "Find properties in one area, at or below a maximum price. If nothing \
-                matches, it returns the closest options and how they differ. Area and \
-                budget are always needed. bhk is needed for flats and villas, and type for \
-                plots, shops and offices. Use only what the buyer told you.",
+            description: "Find projects in one area with unit types that start at or below a \
+                maximum price. Each project comes with only its matching unit types. If \
+                nothing matches, it returns the closest options and how they differ. Area and \
+                budget are always needed. bhk is needed for flats, houses, villas and row \
+                houses, and type for everything else, such as plots, shops and offices. Use \
+                only what the buyer told you.",
             parameters: Some(json!({
                 "type": "object",
                 "properties": {
@@ -954,12 +1064,12 @@ pub fn definitions() -> Vec<Tool> {
             })),
         },
         Tool {
-            name: "list_properties",
+            name: "list_projects",
             description: "Show what is available, without needing any requirements: up to 5 \
-                properties, the total number, and all areas and types we have. Limit it only \
-                by what the buyer says in this message, such as type Villa for show all villas. Use it when the buyer asks for a \
-                list or what you have, also with spelling mistakes, or after a search that \
-                found nothing.",
+                projects with their unit types, the total number, and all areas and types we \
+                have. Limit it only by what the buyer says in this message, such as type Shop \
+                for: any shops? Use it when the buyer asks for a list, all projects or what \
+                you have, also with spelling mistakes, or after a search that found nothing.",
             parameters: Some(json!({
                 "type": "object",
                 "properties": {
@@ -975,14 +1085,25 @@ pub fn definitions() -> Vec<Tool> {
         },
         Tool {
             name: "get_project",
-            description: "Get all saved details of one property, to answer a question about it. \
-                Also says if it is sold, with similar ones that are available.",
+            description: "Get all saved details of one project and all its unit types, to \
+                answer a question about it or to say what is in it. If something is sold out, \
+                it also returns what to offer instead.",
             parameters: Some(json!({
                 "type": "object",
                 "properties": {
                     "project_name": {
                         "type": "string",
                         "description": "Project name, as the buyer or search_projects gave it"
+                    },
+                    "unit_type": {
+                        "type": "string",
+                        "description": "Only if the buyer asks about one type in it, e.g. \
+                            2 BHK Flat or Shop"
+                    },
+                    "show": {
+                        "type": "boolean",
+                        "description": "true only if the buyer asks what is in the project or \
+                            wants to see it. They then get a card with all its unit types"
                     }
                 },
                 "required": ["project_name"]
@@ -1040,13 +1161,18 @@ pub fn definitions() -> Vec<Tool> {
             name: "propose_site_visit",
             description: "Check a site visit and show it to the buyer to confirm. This does not \
                 book it. The buyer's name and phone must be saved first. Use it again for any \
-                change of project, date or time.",
+                change of project, unit type, date or time.",
             parameters: Some(json!({
                 "type": "object",
                 "properties": {
                     "project_name": {
                         "type": "string",
                         "description": "Exact project name from search_projects"
+                    },
+                    "unit_type": {
+                        "type": "string",
+                        "description": "The unit_type the buyer wants to see, from a tool \
+                            result. Leave it out if the buyer has not said it"
                     },
                     "date": { "type": "string", "description": "A date after today, as YYYY-MM-DD" },
                     "time": {
@@ -1111,26 +1237,29 @@ pub fn one_line(text: &str) -> String {
 
 pub fn visit_text(visit: &Visit) -> String {
     format!(
-        "{} on {} at {}",
+        "{} ({}) on {} at {}",
         visit.project_name,
+        visit.unit,
         long_date(visit.date),
         visit.time.format("%H:%M")
     )
 }
 
-/// A visit for the AI. Sold is told openly, but a Hidden property loses its name here.
+/// A visit for the AI. Sold out is told openly, but a Hidden project loses its name here.
 fn visit_json(visit: &Visit) -> Value {
     let mut json = json!({
         "project_name": visit.project_name,
+        "unit_type": visit.unit,
         "date": long_date(visit.date),
         "time": visit.time.format("%H:%M").to_string()
     });
-    match visit.project_status {
+    match visit.status {
         Availability::Available => {}
-        Availability::Sold => json["property_status"] = json!("Sold"),
+        Availability::SoldOut => json["availability"] = json!("Sold out"),
         Availability::Hidden => {
             json["project_name"] = Value::Null;
-            json["property_status"] = json!("Not available");
+            json["unit_type"] = Value::Null;
+            json["availability"] = json!("Not available");
         }
     }
     json
@@ -1425,20 +1554,22 @@ mod tests {
     #[test]
     fn the_page_sends_the_same_confirm_text() {
         let page = include_str!("../static/chat.js");
-        let text =
-            "Yes, please book my visit to ${card.project_name} on ${card.date} at ${card.time}.";
+        let text = "Yes, please book my visit to ${card.project_name}${unit} on ${card.date} at ${card.time}.";
+        assert!(page.contains("const unit = card.unit ? ` (${card.unit})` : \"\";"));
         assert!(page.contains(text));
         let visit = Visit {
             project_name: "Demo Lake View".to_string(),
             project_id: 3,
             state: VisitState::Requested,
-            project_status: Availability::Available,
+            unit: "2 BHK Flat".to_string(),
+            unit_id: 3,
+            status: Availability::Available,
             date: "2026-12-24".parse().unwrap(),
             time: "11:00:00".parse().unwrap(),
             list: PropertyList::Current,
         };
-        let expected =
-            "Yes, please book my visit to Demo Lake View on Thursday, 24 December 2026 at 11:00.";
+        let expected = "Yes, please book my visit to Demo Lake View (2 BHK Flat) on Thursday, \
+             24 December 2026 at 11:00.";
         assert_eq!(confirm_text(&visit), expected);
         assert!(!is_unclear(expected));
     }

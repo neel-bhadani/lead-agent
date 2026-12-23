@@ -11,9 +11,9 @@
 <main>
 <h2>Properties</h2>
 <div class="scroll"><table>
-  <thead><tr><th>unit_id</th><th>title</th><th>category</th><th>flat_type</th><th>locality</th><th>cost</th><th>stage</th><th>Change stage</th></tr></thead>
+  <thead><tr><th>unit_id</th><th>project_name</th><th>title</th><th>category</th><th>flat_type</th><th>locality</th><th>cost</th><th>units_free</th><th>stage</th><th>Change stage</th></tr></thead>
   <tbody>{% for unit in units %}
-    <tr><td>{{ unit.unit_id }}</td><td>{{ unit.title }}</td><td>{{ unit.category }}</td><td>{{ unit.flat_type.as_deref().unwrap_or("–") }}</td><td>{{ unit.locality }}</td><td>{{ unit.cost }}</td><td><strong>{{ unit.stage }}</strong></td>
+    <tr><td>{{ unit.unit_id }}</td><td>{{ unit.project_name.as_deref().unwrap_or("–") }}</td><td>{{ unit.title }}</td><td>{{ unit.category }}</td><td>{{ unit.flat_type.as_deref().unwrap_or("–") }}</td><td>{{ unit.locality }}</td><td>{{ unit.cost }}</td><td>{% if let Some(free) = unit.units_free %}{{ free }}{% else %}–{% endif %}</td><td><strong>{{ unit.stage }}</strong></td>
       <td><form method="post" action="/units/{{ unit.unit_id }}/stage">{% for stage in ["open", "closed", "blocked"] %}{% if unit.stage != *stage %}<button name="stage" value="{{ stage }}" aria-label="Set {{ unit.title }} to {{ stage }}">{{ stage }}</button> {% endif %}{% endfor %}</form></td></tr>{% endfor %}
   </tbody>
 </table></div>

@@ -2,12 +2,13 @@
 {% import "macros.html" as ui %}
 {% block title %}Custom features{% endblock %}
 {% block content %}
-<a class="back" href="/dashboard/properties">Back to properties</a>
+<a class="back" href="/dashboard/projects">Back to projects</a>
 <h1>Custom features</h1>
+<p class="hint">Extra details of a unit type, such as parking or facing.</p>
 {% call ui::messages(errors, saved) %}{% endcall %}
 <h2>Add a feature</h2>
 <div class="feature-list">
-  <form class="feature-row" method="post" action="/dashboard/properties/features">
+  <form class="feature-row" method="post" action="/dashboard/projects/features">
     <input type="text" name="name" aria-label="Feature name" placeholder="For example: Lift" maxlength="40" required>
     <select name="kind" aria-label="Type">
       {% for kind in kinds %}<option value="{{ kind.key() }}">{{ kind.label() }}</option>
@@ -25,7 +26,7 @@
 {% else %}
 <div class="feature-list">
   {% for field in fields %}
-  <form class="feature-row saved-feature" method="post" action="/dashboard/properties/features/{{ field.id }}" data-keep-scroll>
+  <form class="feature-row saved-feature" method="post" action="/dashboard/projects/features/{{ field.id }}" data-keep-scroll>
     <input type="text" name="name" aria-label="Feature name" maxlength="40" required value="{{ field.name }}">
     <span class="muted">{{ field.kind.label() }}</span>
     <label class="check"><input type="checkbox" name="searchable" value="yes"{% if field.searchable %} checked{% endif %}> Buyers can search</label>

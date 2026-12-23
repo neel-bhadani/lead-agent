@@ -48,6 +48,9 @@ code { padding: 2px 8px; border-radius: 5px; background: var(--surface); font: 1
 .filters label { display: grid; gap: 4px; font-size: .88rem; font-weight: 600; }
 .filters input, .filters select { width: 100%; font-weight: 400; font-size: 1rem; }
 .filter-buttons { display: flex; gap: 8px; }
+.filters.leads-filter { grid-template-columns: minmax(180px, 2fr) repeat(4, minmax(100px, 1fr)) auto; }
+.filters.projects-filter { grid-template-columns: repeat(3, minmax(120px, 220px)) auto; justify-content: start; }
+.filters.by-project { grid-template-columns: minmax(0, 300px) auto; justify-content: start; }
 
 table { width: 100%; border: 1px solid var(--line); border-spacing: 0; border-radius: 10px; background: var(--surface); }
 th, td { padding: 12px 14px; text-align: left; vertical-align: top; overflow-wrap: break-word; }
@@ -78,7 +81,7 @@ td .badge { white-space: normal; }
 
 /* Campaigns */
 .filters.dates label, .filters.dates input { min-width: 0; width: 100%; }
-.filters.dates { grid-template-columns: 180px 180px auto; justify-content: start; }
+.filters.dates { grid-template-columns: 180px 180px minmax(0, 240px) auto; justify-content: start; }
 .report td:not(.title), .report th:not(:first-child) { text-align: right; }
 .report .total td { border-top: 2px solid var(--control); font-weight: 600; }
 .campaigns-empty { margin-bottom: 16px; }
@@ -93,6 +96,14 @@ td .badge { white-space: normal; }
 .sale input, .sale select { width: 100%; font-weight: 400; }
 .sale button { justify-self: start; }
 .sale-log { margin-top: 12px; }
+.sale .errors { margin: 0; }
+
+/* Projects */
+.head .lead-head { margin: 0; }
+.section-head .button { align-self: center; }
+.description { margin-top: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.import-save { margin-top: 18px; }
+.edit .csv { font: .9rem/1.5 ui-monospace, Menlo, Consolas, monospace; white-space: pre; overflow: auto; max-height: 50vh; }
 
 /* Forms */
 .head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
@@ -151,7 +162,7 @@ td .badge { white-space: normal; }
 
 @media (max-width: 960px) {
   .lead-grid { grid-template-columns: minmax(0, 1fr); }
-  .filters { grid-template-columns: 1fr 1fr 1fr; }
+  .filters, .filters.leads-filter { grid-template-columns: 1fr 1fr 1fr; }
   .filters .search { grid-column: 1 / -1; }
 }
 
@@ -168,7 +179,7 @@ td .badge { white-space: normal; }
   .numbers { gap: 8px; }
   .numbers a, .numbers p { padding: 12px; font-size: .88rem; line-height: 1.35; }
   .numbers strong { font-size: 1.6rem; }
-  .filters { grid-template-columns: 1fr 1fr; }
+  .filters, .filters.leads-filter { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .lead-table td { padding: 4px 0; }
   .lead-table td.title { padding-bottom: 8px; }
   .filter-buttons > * { flex: 1; padding: 9px 6px; text-align: center; }
@@ -193,6 +204,8 @@ td .badge { white-space: normal; }
   .link-panel { grid-template-columns: minmax(0, 1fr); }
   .filters.dates { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); justify-content: stretch; }
   .filters.dates .filter-buttons { grid-column: 1 / -1; }
+  .filters.projects-filter { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .filters.by-project { grid-template-columns: minmax(0, 1fr) auto; }
   .fields, .pair { grid-template-columns: minmax(0, 1fr); }
   .edit fieldset { padding: 16px; }
   .feature-row, .feature-row.saved-feature { grid-template-columns: minmax(0, 1fr) auto; }

@@ -142,8 +142,9 @@ impl World {
         assert_eq!(answer["pending"], true);
         let card = &answer["reply"]["cards"][0];
         let part = |name: &str| card[name].as_str().unwrap().to_string();
-        let (name, date, time) = (part("project_name"), part("date"), part("time"));
-        format!("Yes, please book my visit to {name} on {date} at {time}.")
+        let (name, unit) = (part("project_name"), part("unit"));
+        let (date, time) = (part("date"), part("time"));
+        format!("Yes, please book my visit to {name} ({unit}) on {date} at {time}.")
     }
 
     /// Clicks Confirm. The AI would only look at the property and then say "Done.", as
@@ -217,8 +218,8 @@ async fn available_the_visit_and_alert_reach_the_crm_once() {
 
     let reply = world.confirm(&confirm).await;
 
-    let expected =
-        "Your site visit is booked: Fake Lotus Heights on Thursday, 24 December 2026 at 11:00.";
+    let expected = "Your site visit is booked: Fake Lotus Heights (2 BHK Flat) on Thursday, \
+         24 December 2026 at 11:00.";
     assert!(reply.starts_with(expected), "{reply}");
     // Another click and another sync add nothing.
     assert_eq!(world.confirm(&confirm).await, reply);
@@ -243,7 +244,7 @@ async fn available_the_visit_and_alert_reach_the_crm_once() {
 #[tokio::test]
 async fn sold_is_said_to_be_sold() {
     let sql = "UPDATE units SET stage = 'closed' WHERE unit_id = 501";
-    World::check_gone(sql, "Fake Lotus Heights has just been sold").await;
+    World::check_gone(sql, "2 BHK Flat at Fake Lotus Heights is now sold out").await;
 }
 
 #[tokio::test]

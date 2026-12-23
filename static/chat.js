@@ -30,6 +30,45 @@ function sendButton(label, className, onClick) {
   return button;
 }
 
+function addDifferences(box, card) {
+  if (!card.differences?.length) return;
+  box.append(element("p", "differs", "Not an exact match"));
+  const list = element("ul", "differences");
+  for (const difference of card.differences) list.append(element("li", "", difference));
+  box.append(list);
+}
+
+function featureList(features) {
+  const list = element("ul", "features");
+  for (const feature of features) list.append(element("li", "", feature));
+  return list;
+}
+
+// A project with the unit types that fit.
+function projectCard(card) {
+  const box = element("article", "card project");
+  box.append(
+    element("h2", "", card.name),
+    element("p", "muted", card.area),
+    element("p", "", [card.kind, card.stage].filter(Boolean).join(", ")),
+  );
+  if (card.possession) box.append(element("p", "", `Possession: ${card.possession}`));
+  const list = element("ul", "units");
+  for (const unit of card.units) {
+    const row = element("li");
+    row.append(element("p", "unit-name", unit.name + (unit.size ? `, ${unit.size}` : "")));
+    row.append(element("p", "price", unit.price));
+    if (unit.left) row.append(element("p", "muted", unit.left));
+    if (unit.features?.length) row.append(featureList(unit.features));
+    list.append(row);
+  }
+  box.append(list);
+  if (card.more) box.append(element("p", "muted", `And ${card.more} more unit types`));
+  addDifferences(box, card);
+  return box;
+}
+
+// Only in chats from before projects had unit types.
 function propertyCard(card) {
   const box = element("article", "card");
   box.append(
@@ -39,32 +78,25 @@ function propertyCard(card) {
     element("p", "price", card.price),
   );
   if (card.possession) box.append(element("p", "", `Possession: ${card.possession}`));
-  if (card.features?.length) {
-    const list = element("ul", "features");
-    for (const feature of card.features) list.append(element("li", "", feature));
-    box.append(list);
-  }
-  if (card.differences?.length) {
-    box.append(element("p", "differs", "Not an exact match"));
-    const list = element("ul", "differences");
-    for (const difference of card.differences) list.append(element("li", "", difference));
-    box.append(list);
-  }
+  if (card.features?.length) box.append(featureList(card.features));
+  addDifferences(box, card);
   return box;
 }
 
 function visitCard(card) {
   const box = element("article", "card visit");
+  const unit = card.unit ? ` (${card.unit})` : "";
   const buttons = element("div", "buttons");
   buttons.append(
     sendButton("Confirm", "", () =>
-      send(`Yes, please book my visit to ${card.project_name} on ${card.date} at ${card.time}.`)),
+      send(`Yes, please book my visit to ${card.project_name}${unit} on ${card.date} at ${card.time}.`)),
     sendButton("Change", "outline", () =>
       send(`I want to change my visit to ${card.project_name}.`)),
   );
   box.append(
     element("p", "muted", "Site visit"),
     element("h2", "", card.project_name),
+    ...(card.unit ? [element("p", "", card.unit)] : []),
     element("p", "", card.date),
     element("p", "", card.time),
     element("p", "waiting", "Not booked yet"),
@@ -79,6 +111,7 @@ function addMessage({ from, text, time, cards = [] }) {
   if (cards.length) {
     const list = element("div", "cards");
     for (const card of cards) {
+      if (card.card === "project") list.append(projectCard(card));
       if (card.card === "property") list.append(propertyCard(card));
       if (card.card === "pending_visit") list.append(visitCard(card));
     }
@@ -187,13 +220,13 @@ async function deliver(box, id, text) {
   }
 }
 
-// The property of the ad that the buyer opened, before anything else.
+// The project of the ad that the buyer opened, before anything else.
 function showAdCard() {
   const { adCard } = document.body.dataset;
   if (!adCard) return null;
   const box = element("div", "message ai");
   const list = element("div", "cards");
-  list.append(propertyCard(JSON.parse(adCard)));
+  list.append(projectCard(JSON.parse(adCard)));
   box.append(list);
   messages.insertBefore(box, quick);
   return box;

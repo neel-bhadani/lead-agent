@@ -61,7 +61,7 @@ impl ConnectionForm {
             title,
             hint: match title {
                 crm::PATHS => "The part after the CRM address, such as v1/projects.",
-                crm::PROPERTIES => "Buyers never see a property with any other status word.",
+                crm::PROPERTIES => "Buyers never see an item with any other status word.",
                 _ => "",
             },
             inputs: SLOTS

@@ -1,5 +1,6 @@
 //! The Users page, where an owner manages the people of their own builder.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use askama::Template;
@@ -10,11 +11,13 @@ use axum_extra::extract::cookie::CookieJar;
 use chrono::NaiveDateTime;
 use serde::Deserialize;
 
-use crate::dashboard::{Layout, MissingPage, Saved, check_form, page, problem, start};
+use crate::dashboard::{Choice, Layout, MissingPage, Saved, check_form, page, problem, start};
+use crate::form::FormData;
+use crate::projects_page::choices;
 use crate::sqlite::{NewUser, PasswordReset, SqliteStore, User};
 use crate::store::StoreError;
 use crate::tools::one_line;
-use crate::users::{Role, check_email, hash_password, starting_password};
+use crate::users::{Access, Role, check_email, hash_password, starting_password};
 use crate::web::{App, WebModel};
 
 /// A password that is shown once, to give to a new user.
@@ -50,7 +53,8 @@ impl From<PasswordReset> for ResetRow {
 #[template(path = "users.html")]
 struct UsersPage {
     layout: Layout,
-    users: Vec<User>,
+    /// Each person, and which projects they see.
+    users: Vec<(User, String)>,
     resets: Vec<ResetRow>,
     /// The person who looks at the page. Nobody can switch themselves off.
     me: u32,
@@ -145,7 +149,14 @@ async fn prepare<M: WebModel>(
     let start = start(app, cookies, Role::Owner, "users").await?;
     let failed = |error| Box::new(problem(&error));
     let store = start.store.local();
-    let users = store.users().await.map_err(failed)?;
+    let mut users = vec![];
+    for user in store.users().await.map_err(failed)? {
+        let projects = match store.access_of(&user).await.map_err(failed)? {
+            Access::All => "All".to_string(),
+            Access::Only(projects) => format!("{} chosen", projects.len()),
+        };
+        users.push((user, projects));
+    }
     let resets = store.password_resets().await.map_err(failed)?;
     Ok(UsersPage {
         layout: start.layout,
@@ -243,6 +254,109 @@ async fn missing<M: WebModel>(app: &App<M>, cookies: &CookieJar) -> Response {
             },
         ),
         Err(response) => *response,
+    }
+}
+
+// Which projects a person of the sales staff sees
+
+#[derive(Template)]
+#[template(path = "access.html")]
+struct AccessPage {
+    layout: Layout,
+    id: u32,
+    name: String,
+    all: bool,
+    projects: Vec<Choice>,
+    errors: Vec<String>,
+}
+
+/// The page, and what is saved now. The Err is what to show if there is no such person.
+async fn prepare_access<M: WebModel>(
+    app: &App<M>,
+    cookies: &CookieJar,
+    id: u32,
+) -> Result<(AccessPage, Access), Box<Response>> {
+    let start = start(app, cookies, Role::Owner, "users").await?;
+    let failed = |error| Box::new(problem(&error));
+    let store = start.store.local();
+    let users = store.users().await.map_err(failed)?;
+    // Owners always see everything.
+    let user = users
+        .into_iter()
+        .find(|user| user.id == id && user.role == Role::Staff);
+    let Some(user) = user else {
+        let layout = start.layout;
+        let missing = page(StatusCode::NOT_FOUND, MissingPage { layout });
+        return Err(Box::new(missing));
+    };
+    let access = store.access_of(&user).await.map_err(failed)?;
+    let mut projects = choices(&start.projects, None);
+    for project in &mut projects {
+        project.selected = access != Access::All && access.allows(project.id);
+    }
+    let template = AccessPage {
+        layout: start.layout,
+        id,
+        name: user.name,
+        all: access == Access::All,
+        projects,
+        errors: vec![],
+    };
+    Ok((template, access))
+}
+
+pub async fn access<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
+    cookies: CookieJar,
+    Path(id): Path<u32>,
+) -> Response {
+    match prepare_access(&app, &cookies, id).await {
+        Ok((template, _)) => page(StatusCode::OK, template),
+        Err(response) => *response,
+    }
+}
+
+pub async fn save_access<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
+    cookies: CookieJar,
+    Path(id): Path<u32>,
+    Form(data): Form<Vec<(String, String)>>,
+) -> Response {
+    let data = FormData(data);
+    let login = match check_form(&app, &cookies, Role::Owner, &data.get("csrf")).await {
+        Ok(login) => login,
+        Err(response) => return *response,
+    };
+    let (mut template, old) = match prepare_access(&app, &cookies, id).await {
+        Ok(prepared) => prepared,
+        Err(response) => return *response,
+    };
+    let ticked = data.all("project");
+    for project in &mut template.projects {
+        project.selected = ticked.contains(&project.id.to_string());
+    }
+    let access = match data.get("access").as_str() {
+        "all" => Access::All,
+        "chosen" => {
+            let shown = template.projects.iter();
+            let mut ids: BTreeSet<u32> = shown.filter(|p| p.selected).map(|p| p.id).collect();
+            // Those of the other mode are not on the page, so they stay as they are.
+            if let Access::Only(old) = old {
+                let on_page = |id: &u32| template.projects.iter().any(|p| p.id == *id);
+                ids.extend(old.into_iter().filter(|id| !on_page(id)));
+            }
+            Access::Only(ids)
+        }
+        // Never guess, because one of the two shows everything.
+        _ => {
+            template.errors = vec!["Choose all projects or only chosen ones.".to_string()];
+            return page(StatusCode::UNPROCESSABLE_ENTITY, template);
+        }
+    };
+    match login.store.local().save_access(id, &access).await {
+        Ok(true) => Redirect::to("/dashboard/users?saved=true").into_response(),
+        Ok(false) => missing(&app, &cookies).await,
+        Err(error) => problem(&error),
     }
 }
 

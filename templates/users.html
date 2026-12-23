@@ -5,19 +5,21 @@
 <h1>Users</h1>
 {% call ui::messages(errors, saved) %}{% endcall %}
 {% if let Some(new) = starting %}{% call ui::starting_password(new) %}{% endcall %}{% endif %}
-<p class="hint">Sales staff can see leads, visits, alerts and properties. Only owners can change properties, the connection, settings and users.</p>
+<p class="hint">Sales staff can see leads, visits, alerts, projects and campaigns, for all projects or only for those you choose. Only owners can change projects, the connection, settings and users.</p>
 <table>
-  <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Change</th></tr></thead>
+  <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Projects</th><th>Status</th><th>Change</th></tr></thead>
   <tbody>
-    {% for user in users %}
+    {% for (user, projects) in users %}
     <tr>
       <td class="title">{{ user.name }}</td>
       <td data-label="Email">{{ user.email }}</td>
       <td data-label="Role">{{ user.role.label() }}</td>
+      <td data-label="Projects">{{ projects }}</td>
       <td data-label="Status"><span class="badge">{% if !user.active %}Switched off{% else if user.must_change %}Must choose a password{% else %}Active{% endif %}</span></td>
       <td data-label="Change">
         {% if user.id == me %}<span class="muted">This is you</span>{% else %}
         <div class="row-buttons">
+          {% if !user.is_owner() %}<a href="/dashboard/users/{{ user.id }}/projects">Choose projects<span class="visually-hidden"> for {{ user.name }}</span></a>{% endif %}
           <form method="post" action="/dashboard/users/{{ user.id }}/switch">
             <input type="hidden" name="csrf" value="{{ layout.csrf }}">
             <input type="hidden" name="active" value="{% if user.active %}no{% else %}yes{% endif %}">

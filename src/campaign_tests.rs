@@ -8,7 +8,7 @@ use crate::campaigns::{Campaign, Numbers, Period, Source};
 use crate::chat::lock;
 use crate::chat::testing::fixed_time;
 use crate::sqlite::SqliteStore;
-use crate::store::{LeadStore, PropertyStore, SessionStore};
+use crate::store::{LeadStore, ProjectStore, SessionStore};
 use crate::users::Role;
 use crate::web::testing::{Answer, OWNER, PASSWORD, Site, add_person, encode, site};
 
@@ -63,7 +63,10 @@ async fn origin_of_newest(site: &Site) -> (Option<String>, Option<String>) {
 }
 
 async fn numbers(store: &SqliteStore, id: Option<u32>) -> Numbers {
-    let all = store.campaign_numbers(Period::default()).await.unwrap();
+    let all = store
+        .campaign_numbers(Period::default(), None)
+        .await
+        .unwrap();
     let found = all.into_iter().find(|(campaign, _)| *campaign == id);
     found.map(|(_, numbers)| numbers).unwrap_or_default()
 }
@@ -101,22 +104,17 @@ async fn a_campaign_link_shows_the_property_and_saves_where_the_lead_came_from()
     assert_eq!(origin_of_newest(&site).await, (name.clone(), name));
     // The AI knows which property the buyer saw, and nothing about the campaign.
     let prompt = lock(&site.ai.seen).last().unwrap().clone();
-    assert!(prompt.contains("ad_property") && prompt.contains("Demo Green Heights"));
+    assert!(prompt.contains("ad_project") && prompt.contains("Demo Green Heights"));
     assert!(!prompt.contains("Private abc"));
 
     // Sold meanwhile: no card, and the AI doesn't hear about it as an ad any more.
-    let mut sold = project.clone();
-    sold.status = crate::projects::Availability::Sold;
-    assert!(
-        site.store
-            .save_project(Some(project.id), &sold)
-            .await
-            .unwrap()
-    );
+    let mut sold = project.units[0].clone();
+    sold.status = crate::projects::Availability::SoldOut;
+    site.store.save_unit(project.id, &sold).await.unwrap();
     let page = site.get("/c/demo-homes?ad=abc", "").await.body;
     assert!(page.contains("data-ad=\"abc\"") && !page.contains("data-ad-card"));
     let lead = site.store.all_leads().await.unwrap().pop().unwrap();
-    assert_eq!(lead.origin.ad_property, None);
+    assert_eq!(lead.origin.ad_project, None);
     assert_eq!(site.say(&cookie, "Hi again").await.status, StatusCode::OK);
 }
 
@@ -364,10 +362,10 @@ async fn staff_and_owners_mark_and_undo_a_sale_and_it_stays_on_record() {
     buyer(&site, "abc").await; // lead 2
     let (staff, staff_csrf) = log_in(&site, STAFF).await;
     let (owner, owner_csrf) = log_in(&site, OWNER).await;
-    let mark = async |cookie: &str, csrf: &str, project: &str, date: &str, price: &str| {
+    let mark = async |cookie: &str, csrf: &str, unit: &str, date: &str, price: &str| {
         let inputs = [
             ("csrf", csrf),
-            ("project", project),
+            ("unit", unit),
             ("sold_on", date),
             ("price_lakh", price),
         ];
@@ -438,8 +436,8 @@ async fn the_ai_has_no_way_to_mark_or_see_a_sale() {
     let cookie = buyer(&site, "").await;
     site.store
         .run_sql(
-            "INSERT INTO sales (builder_id, lead_id, project_id, sold_on, created_at)
-             VALUES (1, 2, 1, '2026-12-22', '2026-12-22T14:00:00')",
+            "INSERT INTO sales (builder_id, lead_id, project_id, unit_id, sold_on, created_at)
+             VALUES (1, 2, 1, 1, '2026-12-22', '2026-12-22T14:00:00')",
         )
         .await;
     for tool in crate::tools::definitions() {
@@ -475,19 +473,24 @@ async fn the_report_matches_the_database() {
     for sql in [
         "UPDATE leads SET phone = '+919800000000' WHERE id IN (SELECT lead_id
              FROM lead_campaigns WHERE first_id = 1)",
-        "INSERT INTO site_visits (builder_id, lead_id, project_id, visit_date, visit_time, state)
-         SELECT 1, MAX(id), 1, '2026-12-25', '11:00:00', 'refused' FROM leads",
-        "INSERT INTO site_visits (builder_id, lead_id, project_id, visit_date, visit_time)
-         SELECT 1, id, 1, '2026-12-26', '11:00:00' FROM leads WHERE NOT demo",
-        "INSERT INTO sales (builder_id, lead_id, project_id, sold_on, created_at, undone_at)
-         SELECT 1, id, 1, '2026-12-22', '2026-12-22', '2026-12-22' FROM leads WHERE NOT demo",
-        "INSERT INTO sales (builder_id, lead_id, project_id, sold_on, created_at)
-         SELECT 1, MAX(id), 2, '2026-12-22', '2026-12-22' FROM leads",
+        "INSERT INTO site_visits
+             (builder_id, lead_id, project_id, unit_id, visit_date, visit_time, state)
+         SELECT 1, MAX(id), 1, 1, '2026-12-25', '11:00:00', 'refused' FROM leads",
+        "INSERT INTO site_visits (builder_id, lead_id, project_id, unit_id, visit_date, visit_time)
+         SELECT 1, id, 1, 1, '2026-12-26', '11:00:00' FROM leads WHERE NOT demo",
+        "INSERT INTO sales
+             (builder_id, lead_id, project_id, unit_id, sold_on, created_at, undone_at)
+         SELECT 1, id, 1, 1, '2026-12-22', '2026-12-22', '2026-12-22' FROM leads WHERE NOT demo",
+        "INSERT INTO sales (builder_id, lead_id, project_id, unit_id, sold_on, created_at)
+         SELECT 1, MAX(id), 2, 2, '2026-12-22', '2026-12-22' FROM leads",
     ] {
         store.run_sql(sql).await;
     }
 
-    let all = store.campaign_numbers(Period::default()).await.unwrap();
+    let all = store
+        .campaign_numbers(Period::default(), None)
+        .await
+        .unwrap();
     let sum = |pick: fn(&Numbers) -> u32| all.iter().map(|(_, n)| i64::from(pick(n))).sum::<i64>();
     let chats = "SELECT COUNT(DISTINCT lead_id) FROM messages WHERE sender = 'buyer'";
     assert_eq!(sum(|n| n.chats), store.count(chats).await);
@@ -604,16 +607,20 @@ async fn visits_of_the_other_mode_are_shown_apart_and_not_called_sold() {
     let store = &site.store;
     store
         .run_sql(
-            "INSERT INTO projects (id, builder_id, source, crm_id, name, status, area, kind,
-                 price_rupees)
-             VALUES (50, 1, 'https://crm.example.com', '1', 'Copied Sold', 'Sold', 'Baner',
-                 'Plot', 1),
-                 (51, 1, 'https://crm.example.com', '2', 'Copied Open', 'Available', 'Baner',
-                 'Plot', 1)",
+            "INSERT INTO projects (id, builder_id, source, crm_id, name, area)
+             VALUES (50, 1, 'https://crm.example.com', '1', 'Copied Sold', 'Baner'),
+                 (51, 1, 'https://crm.example.com', '2', 'Copied Open', 'Baner')",
         )
         .await;
     store
-        .run_sql("UPDATE projects SET status = 'Sold' WHERE name = 'Demo Green Heights'")
+        .run_sql(
+            "INSERT INTO units (id, builder_id, project_id, crm_id, status, kind, price_from)
+             VALUES (50, 1, 50, '1', 'Sold out', 'Plot', 1),
+                 (51, 1, 51, '2', 'Available', 'Plot', 1)",
+        )
+        .await;
+    store
+        .run_sql("UPDATE units SET status = 'Sold out' WHERE id = 1")
         .await;
     for day in 1..=3 {
         let hash = format!("hash {day}");
@@ -626,8 +633,8 @@ async fn visits_of_the_other_mode_are_shown_apart_and_not_called_sold() {
     // for each copy.
     store
         .run_sql(
-            "INSERT INTO site_visits (builder_id, lead_id, project_id, visit_date, visit_time)
-             SELECT 1, l.id, p.id, '2026-12-24', '11:00:00' FROM leads l, projects p
+            "INSERT INTO site_visits (builder_id, lead_id, project_id, unit_id, visit_date, visit_time)
+             SELECT 1, l.id, p.id, p.id, '2026-12-24', '11:00:00' FROM leads l, projects p
              WHERE (l.id IN (2, 3) AND p.name = 'Demo Green Heights')
                  OR (l.id = 4 AND p.name IN ('Demo Lake View', 'Copied Sold', 'Copied Open'))",
         )
@@ -640,8 +647,10 @@ async fn visits_of_the_other_mode_are_shown_apart_and_not_called_sold() {
     };
 
     let (overview, visits) = look().await;
-    assert!(overview.contains("2 upcoming visits are for a property that is now sold or hidden"));
-    assert!(overview.contains("2 upcoming visits are for properties that are not in your"));
+    assert!(
+        overview.contains("2 upcoming visits are for something that is now sold out or hidden")
+    );
+    assert!(overview.contains("2 upcoming visits are for projects that are not in your"));
     assert!(overview.contains("You are in Built-in mode"));
     assert_eq!(
         visits
@@ -650,32 +659,32 @@ async fn visits_of_the_other_mode_are_shown_apart_and_not_called_sold() {
         2
     );
     let report = crate::report::report(&store.all_leads().await.unwrap());
-    assert_eq!(report.matches("property is now Sold").count(), 2);
+    assert_eq!(report.matches("(now Sold out)").count(), 2);
 
     // The same visits in Connected mode, as in the bug.
     store
         .run_sql("UPDATE crm_connection SET source = 'https://crm.example.com'")
         .await;
     let (overview, visits) = look().await;
-    assert!(overview.contains("1 upcoming visit is for a property that is now sold or hidden"));
-    assert!(overview.contains("3 upcoming visits are for properties that are not in your"));
+    assert!(overview.contains("1 upcoming visit is for something that is now sold out or hidden"));
+    assert!(overview.contains("3 upcoming visits are for projects that are not in your"));
     assert!(overview.contains("You are in Connected mode"));
     assert_eq!(
         visits
-            .matches("Built-in property, marked Sold there")
+            .matches("Built-in project, marked Sold out there")
             .count(),
         2
     );
-    assert_eq!(visits.matches("Built-in property<").count(), 1);
+    assert_eq!(visits.matches("Built-in project<").count(), 1);
     assert!(!visits.contains("From a CRM"));
     let lead = site.get("/dashboard/leads/2", &owner).await.body;
-    assert!(lead.contains("Built-in property, marked Sold there"));
+    assert!(lead.contains("Built-in project, marked Sold out there"));
     assert!(!lead.contains("Please contact the buyer about this visit"));
-    assert!(lead.contains("update the property in your CRM"));
+    assert!(lead.contains("update your CRM"));
     // A past visit needs no warning at all.
     store
         .run_sql("UPDATE site_visits SET visit_date = '2026-12-01' WHERE lead_id = 4")
         .await;
     let (overview, _) = look().await;
-    assert!(!overview.contains("now sold or hidden"));
+    assert!(!overview.contains("now sold out or hidden"));
 }

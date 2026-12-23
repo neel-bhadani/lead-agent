@@ -5,13 +5,19 @@
 <div class="head">
   <h1>Campaigns</h1>
   <div class="head-links">
-    <a class="button outline" href="/dashboard/campaigns/export.csv?from={{ dates.from|urlencode }}&amp;to={{ dates.to|urlencode }}">Download CSV</a>
+    <a class="button outline" href="/dashboard/campaigns/export.csv?from={{ dates.from|urlencode }}&amp;to={{ dates.to|urlencode }}&amp;project={{ dates.project|urlencode }}">Download CSV</a>
     {% if layout.owner %}<a class="button" href="/dashboard/campaigns/new">Add campaign</a>{% endif %}
   </div>
 </div>
 <form class="filters dates" method="get" action="/dashboard/campaigns">
   <label>Leads from <input type="date" name="from" value="{{ dates.from }}"></label>
   <label>To <input type="date" name="to" value="{{ dates.to }}"></label>
+  <label>Project
+    <select name="project">
+      <option value="">All projects</option>
+      {% for project in projects %}<option value="{{ project.id }}"{% if project.selected %} selected{% endif %}>{{ project.name }}</option>
+      {% endfor %}
+    </select></label>
   <div class="filter-buttons">
     <button>Show</button>
     {% if filtered %}<a class="button outline" href="/dashboard/campaigns">Clear</a>{% endif %}
@@ -59,7 +65,7 @@
   </tbody>
 </table>
 <div class="hint usage">
-  <p>A lead counts for the first campaign that brought them. The dates are when the lead first came, so their later visits and sales count too.</p>
+  <p>A lead counts for the first campaign that brought them. The dates are when the lead first came, so their later visits and sales count too. With a project, only its leads, visits and sales count.</p>
   {% if layout.owner %}<p>Cost per lead is the ad spend divided by the leads with a phone number. If your dates cover only a part of a campaign, its costs show "-", because the ad spend is for the whole campaign.</p>{% endif %}
 </div>
 {% endblock %}

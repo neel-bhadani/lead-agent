@@ -17,7 +17,7 @@
     <p id="copied" class="hint" role="status"></p>
     {% if c.local_link %}<p class="error">This link works only on this computer. Set PUBLIC_URL in .env to your website's address before you use it in an ad.</p>{% endif %}
     {% if c.state != "Running" %}<p>This campaign is not running now. The link opens your normal chat, and new leads count as Direct.</p>
-    {% else if c.property.is_some() && !c.card_shown %}<p>The property is not available now, so the chat opens without its card.</p>{% endif %}
+    {% else if c.project.is_some() && !c.card_shown %}<p>The project has nothing available now, so the chat opens without its card.</p>{% endif %}
   </div>
   <div class="qr">
     <img src="/dashboard/campaigns/{{ c.id }}/qr.svg" alt="QR code of the chat link" width="180" height="180">
@@ -48,9 +48,9 @@
         </select></label>
       <label>Start date <input name="starts_on" type="date" required value="{{ form.starts_on }}"></label>
       <label>End date <span class="hint">Empty: until you stop it</span> <input name="ends_on" type="date" value="{{ form.ends_on }}"></label>
-      <label class="wide">Property <span class="hint">Optional. The chat shows its card first, while it is Available.</span>
+      <label class="wide">Project <span class="hint">Optional. The chat then starts with its card, while something in it is available.</span>
         <select name="project">
-          <option value="">No property</option>
+          <option value="">No project</option>
           {% for (id, name) in projects %}<option value="{{ id }}"{% if form.project == id.to_string() %} selected{% endif %}>{{ name }}</option>
           {% endfor %}
         </select></label>
@@ -65,7 +65,7 @@
   <dl>
     <dt>Source</dt><dd>{{ c.source }}</dd>
     <dt>Dates</dt><dd>{{ c.dates }}</dd>
-    <dt>Property</dt><dd>{% if let Some(name) = c.property %}{{ name }}{% else %}None{% endif %}</dd>
+    <dt>Project</dt><dd>{% if let Some(name) = c.project %}{{ name }}{% else %}None{% endif %}</dd>
   </dl>
   <p class="hint usage">Only an owner can change a campaign.</p>
 </section>

@@ -1,0 +1,70 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Projects{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>Projects</h1>
+  {% if layout.owner %}<div class="head-links">
+    <a class="button outline" href="/dashboard/projects/features">Custom features</a>
+    {% if can_edit %}<a class="button outline" href="/dashboard/projects/import">Import CSV</a>
+    <a class="button" href="/dashboard/projects/new">Add project</a>{% endif %}
+  </div>{% endif %}
+</div>
+{% if filters.saved %}<p class="saved" role="status">Saved</p>{% endif %}
+{% if !layout.owner %}<p class="hint">{% if limited %}You see the projects that an owner chose for you.{% else %}You can look at the projects.{% endif %} Only an owner can change them.</p>
+{% else if from_crm %}<p class="hint">These projects are copied from your CRM. Please change them there. <a href="/dashboard/connection">Sync now or see the connection</a></p>{% endif %}
+{% if total > 0 %}
+<form class="filters projects-filter" method="get" action="/dashboard/projects">
+  <label>Type
+    <select name="kind">
+      <option value="">All</option>
+      {% for kind in kinds %}<option{% if filters.kind == kind.name() %} selected{% endif %}>{{ kind.name() }}</option>
+      {% endfor %}
+    </select></label>
+  <label>Area
+    <select name="area">
+      <option value="">All</option>
+      {% for area in areas %}<option{% if filters.area == *area %} selected{% endif %}>{{ area }}</option>
+      {% endfor %}
+    </select></label>
+  <label>Status
+    <select name="status">
+      <option value="">All</option>
+      {% for stage in stages %}<option{% if filters.status == stage.name() %} selected{% endif %}>{{ stage.name() }}</option>
+      {% endfor %}
+      <option{% if filters.status == "Hidden" %} selected{% endif %}>Hidden</option>
+    </select></label>
+  <div class="filter-buttons">
+    <button>Show</button>
+    {% if filters.active() %}<a class="button outline" href="/dashboard/projects">Clear</a>{% endif %}
+  </div>
+</form>
+{% endif %}
+{% if total == 0 && !layout.owner %}
+<div class="empty"><h3>No projects yet</h3><p>{% if limited %}An owner can choose projects for you.{% else %}An owner can add them.{% endif %}</p></div>
+{% else if total == 0 && from_crm %}
+<div class="empty"><h3>No projects yet</h3><p>Nothing was copied from your CRM yet. Look at the Connection page.</p></div>
+{% else if total == 0 %}
+<div class="empty"><h3>No projects yet</h3><p>Add your first project, so the assistant can suggest it to buyers.</p></div>
+{% else if rows.is_empty() %}
+<div class="empty"><h3>No projects match</h3><p>Clear the filters to see all {{ total }} projects.</p></div>
+{% else %}
+{% if filters.active() %}<p class="muted showing">Showing {{ rows.len() }} of {{ total }} projects</p>{% endif %}
+<table>
+  <thead><tr><th>Name</th><th>Type</th><th>Area</th><th>Status</th><th>Unit types</th><th>Price</th><th>Possession</th></tr></thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <td class="title"><a class="name" href="/dashboard/projects/{{ row.id }}">{{ row.name }}</a>{% for badge in row.badges %} <span class="badge">{{ badge }}</span>{% endfor %}</td>
+      <td data-label="Type">{{ row.kind }}</td>
+      <td data-label="Area">{{ row.area }}</td>
+      <td data-label="Status">{{ row.stage }}</td>
+      <td data-label="Unit types">{{ row.units }}</td>
+      <td data-label="Price">{{ row.price }}</td>
+      <td data-label="Possession" class="nowrap">{{ row.possession }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

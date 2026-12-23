@@ -27,15 +27,25 @@ struct CampaignRow {
 /// A sale to save, already checked.
 pub struct NewSale {
     pub project_id: u32,
+    pub unit_id: u32,
     pub sold_on: NaiveDate,
     pub price: Option<u64>,
+    /// Take one from the units left. The person was asked first.
+    pub reduce: bool,
 }
 
 /// A sale of one lead, also if it was undone.
 #[derive(FromRow)]
 pub struct Sale {
     pub id: u32,
+    pub project_id: u32,
+    pub unit_id: u32,
     pub project_name: String,
+    /// The unit type, such as "2 BHK Flat".
+    #[sqlx(skip)]
+    pub unit: String,
+    pub lead_id: u32,
+    pub lead_name: String,
     pub sold_on: NaiveDate,
     pub price_rupees: Option<i64>,
     /// None for demo data.
@@ -178,10 +188,11 @@ impl SqliteStore {
     }
 
     /// Counts the leads who first came in this period, for the campaign that brought
-    /// them. None is Direct.
+    /// them. None is Direct. With `projects`, only leads, visits and sales of these.
     pub async fn campaign_numbers(
         &self,
         period: Period,
+        projects: Option<&[u32]>,
     ) -> Result<Vec<(Option<u32>, Numbers)>, StoreError> {
         #[derive(FromRow)]
         struct Row {
@@ -195,18 +206,23 @@ impl SqliteStore {
                      WHERE m.lead_id = l.id AND m.sender = 'buyer')) AS chats,
                  SUM(l.phone IS NOT NULL) AS phones,
                  SUM((SELECT COUNT(*) FROM site_visits v
-                     WHERE v.lead_id = l.id AND v.state = 'booked')) AS visits,
+                     WHERE v.lead_id = l.id AND v.state = 'booked' AND (?4 IS NULL
+                         OR v.project_id IN (SELECT value FROM json_each(?4))))) AS visits,
                  SUM((SELECT COUNT(*) FROM sales s
-                     WHERE s.lead_id = l.id AND s.undone_at IS NULL)) AS sales
+                     WHERE s.lead_id = l.id AND s.undone_at IS NULL AND (?4 IS NULL
+                         OR s.project_id IN (SELECT value FROM json_each(?4))))) AS sales
              FROM leads l LEFT JOIN lead_campaigns a ON a.lead_id = l.id
              WHERE l.builder_id = ?1
                  AND (?2 IS NULL OR substr(l.created_at, 1, 10) >= ?2)
                  AND (?3 IS NULL OR substr(l.created_at, 1, 10) <= ?3)
+                 AND (?4 IS NULL OR EXISTS (SELECT 1 FROM lead_links k WHERE k.lead_id = l.id
+                     AND k.project_id IN (SELECT value FROM json_each(?4))))
              GROUP BY a.first_id",
         )
         .bind(self.builder_id)
         .bind(period.from)
         .bind(period.to)
+        .bind(projects.map(|ids| serde_json::json!(ids).to_string()))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(|r| (r.first_id, r.numbers)).collect())
@@ -214,24 +230,38 @@ impl SqliteStore {
 
     // Sales
 
-    /// Every sale of a lead with who did what, the newest first.
-    pub async fn sales_of(&self, lead_id: u32) -> Result<Vec<Sale>, StoreError> {
-        Ok(sqlx::query_as(
-            "SELECT s.id, p.name AS project_name, s.sold_on, s.price_rupees, s.created_at,
-                 s.undone_at, a.name AS created_by, b.name AS undone_by
-             FROM sales s JOIN projects p ON p.id = s.project_id
+    /// Every sale of one lead or one project with who did what, the newest first.
+    pub async fn sales(
+        &self,
+        lead_id: Option<u32>,
+        project_id: Option<u32>,
+    ) -> Result<Vec<Sale>, StoreError> {
+        let mut sales: Vec<Sale> = sqlx::query_as(
+            "SELECT s.id, s.project_id, s.unit_id, p.name AS project_name, s.lead_id,
+                 COALESCE(l.contact_name, l.name) AS lead_name, s.sold_on, s.price_rupees,
+                 s.created_at, s.undone_at, a.name AS created_by, b.name AS undone_by
+             FROM sales s JOIN projects p ON p.id = s.project_id JOIN leads l ON l.id = s.lead_id
              LEFT JOIN users a ON a.id = s.created_by
              LEFT JOIN users b ON b.id = s.undone_by
-             WHERE s.lead_id = ? AND s.builder_id = ? ORDER BY s.id DESC",
+             WHERE s.builder_id = ?1 AND (?2 IS NULL OR s.lead_id = ?2)
+                 AND (?3 IS NULL OR s.project_id = ?3) ORDER BY s.id DESC",
         )
-        .bind(lead_id)
         .bind(self.builder_id)
+        .bind(lead_id)
+        .bind(project_id)
         .fetch_all(&self.pool)
-        .await?)
+        .await?;
+        let units = self.load_units().await?;
+        for sale in &mut sales {
+            let units = units.get(&sale.project_id);
+            let unit = units.and_then(|units| units.iter().find(|unit| unit.id == sale.unit_id));
+            sale.unit = unit.map(|unit| unit.label.clone()).unwrap_or_default();
+        }
+        Ok(sales)
     }
 
     /// Only called for a person who is logged in. Returns false if the lead is already
-    /// marked as sold. The property itself is not changed.
+    /// marked as sold.
     pub async fn mark_sold(
         &self,
         lead_id: u32,
@@ -239,25 +269,49 @@ impl SqliteStore {
         by: u32,
         now: NaiveDateTime,
     ) -> Result<bool, StoreError> {
+        let mut tx = self.begin().await?;
+        // Copies from a CRM have a source. Their number can only change in the CRM.
+        let reduced = sale.reduce
+            && sqlx::query(
+                "UPDATE units SET units_left = units_left - 1, status = CASE
+                     WHEN units_left = 1 AND status = 'Available' THEN 'Sold out'
+                     ELSE status END
+                 WHERE id = ?1 AND project_id = ?2 AND builder_id = ?3 AND units_left > 0
+                 AND (SELECT source FROM projects WHERE id = ?2 AND builder_id = ?3) = ''",
+            )
+            .bind(sale.unit_id)
+            .bind(sale.project_id)
+            .bind(self.builder_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                > 0;
         let saved = sqlx::query(
-            "INSERT INTO sales (builder_id, lead_id, project_id, sold_on, price_rupees,
-                 created_by, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sales (builder_id, lead_id, project_id, unit_id, sold_on, price_rupees,
+                 reduced, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(self.builder_id)
         .bind(lead_id)
         .bind(sale.project_id)
+        .bind(sale.unit_id)
         .bind(sale.sold_on)
         .bind(as_rupees(sale.price))
+        .bind(reduced)
         .bind(by)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await;
-        Ok(unless_duplicate(saved)?.is_some())
+        if unless_duplicate(saved)?.is_none() {
+            return Ok(false); // without commit(), the units left don't change either
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
-    /// The sale stays as a record, but doesn't count any more. Returns false if this lead
-    /// has no such sale, or if it was undone before.
+    /// The sale stays as a record, but doesn't count any more. If one was taken from the
+    /// units left, it is given back. Returns false if this lead has no such sale, or if it
+    /// was undone before.
     pub async fn undo_sale(
         &self,
         lead_id: u32,
@@ -265,17 +319,35 @@ impl SqliteStore {
         by: u32,
         now: NaiveDateTime,
     ) -> Result<bool, StoreError> {
-        let undone = sqlx::query(
+        let mut tx = self.begin().await?;
+        let unit: Option<(u32, bool)> = sqlx::query_as(
             "UPDATE sales SET undone_by = ?, undone_at = ?
-             WHERE id = ? AND lead_id = ? AND builder_id = ? AND undone_at IS NULL",
+             WHERE id = ? AND lead_id = ? AND builder_id = ? AND undone_at IS NULL
+             RETURNING unit_id, reduced",
         )
         .bind(by)
         .bind(now)
         .bind(sale_id)
         .bind(lead_id)
         .bind(self.builder_id)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(undone.rows_affected() > 0)
+        let Some((unit_id, reduced)) = unit else {
+            return Ok(false);
+        };
+        if reduced {
+            sqlx::query(
+                "UPDATE units SET units_left = units_left + 1, status = CASE
+                     WHEN units_left = 0 AND status = 'Sold out' THEN 'Available'
+                     ELSE status END
+                 WHERE id = ? AND builder_id = ?",
+            )
+            .bind(unit_id)
+            .bind(self.builder_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 }

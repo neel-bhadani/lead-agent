@@ -1,14 +1,14 @@
 //! The SQL for Connected mode: the connection, copies of the CRM's properties, and the
 //! queue of changes that still have to reach the CRM.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use sqlx::{FromRow, SqliteConnection};
 
-use super::{SqliteStore, write_project};
-use crate::crm::{Change, Connection, Job, Mapping, QueueItem};
-use crate::projects::Project;
+use super::{SqliteStore, write_project, write_unit};
+use crate::crm::{Change, Connection, CrmProject, Job, Mapping, QueueItem};
+use crate::projects::{Project, Unit};
 use crate::store::{LeadStore, NewAlert, StoreError, Visit, VisitState};
 use crate::token;
 use crate::tools::{VISIT_BOOKED, VISIT_REFUSED, VISIT_REQUESTED};
@@ -145,7 +145,7 @@ struct JobRow {
 
 #[derive(FromRow)]
 struct VisitRow {
-    project_id: u32,
+    unit_id: u32,
     visit_date: NaiveDate,
     visit_time: NaiveTime,
     crm_id: Option<String>,
@@ -232,13 +232,9 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// Replaces our copies with the CRM's properties. One that the CRM no longer has
-    /// becomes Hidden, because visits may still point to it.
-    pub async fn save_copies(
-        &self,
-        source: &str,
-        copies: &[(String, Project)],
-    ) -> Result<(), StoreError> {
+    /// Replaces our copies with what the CRM has now. A unit type or project that the CRM no
+    /// longer has becomes Hidden, because visits may still point to it.
+    pub async fn save_copies(&self, source: &str, copies: &[CrmProject]) -> Result<(), StoreError> {
         let mut tx = self.begin().await?;
         let current: String =
             sqlx::query_scalar("SELECT source FROM crm_connection WHERE builder_id = ?")
@@ -249,63 +245,80 @@ impl SqliteStore {
             return Ok(()); // the builder changed the connection meanwhile
         }
 
-        let old: Vec<(u32, String)> =
+        let old_projects: Vec<(u32, String)> =
             sqlx::query_as("SELECT id, crm_id FROM projects WHERE source = ? AND builder_id = ?")
                 .bind(source)
                 .bind(self.builder_id)
                 .fetch_all(&mut *tx)
                 .await?;
-        for (crm_id, project) in copies {
-            let id = old.iter().find(|(_, old)| old == crm_id).map(|(id, _)| *id);
-            write_project(&mut tx, self.builder_id, id, source, Some(crm_id), project).await?;
+        let old_units: Vec<(u32, String, u32)> = sqlx::query_as(
+            "SELECT u.id, u.crm_id, u.project_id FROM units u
+             JOIN projects p ON p.id = u.project_id
+             WHERE p.source = ? AND u.builder_id = ? AND u.crm_id IS NOT NULL",
+        )
+        .bind(source)
+        .bind(self.builder_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut kept = BTreeSet::new();
+        // Which project got the unit types of another one, after a change of the mapping.
+        let mut moved = BTreeMap::new();
+        for copy in copies {
+            let old = old_projects.iter().find(|(_, old)| *old == copy.crm_id);
+            let details = Project {
+                units: vec![],
+                ..copy.project.clone()
+            };
+            let project_id = write_project(
+                &mut tx,
+                self.builder_id,
+                old.map(|(id, _)| *id),
+                source,
+                Some(&copy.crm_id),
+                &details,
+            )
+            .await?;
+            let Some(project_id) = project_id else {
+                continue;
+            };
+            kept.insert(project_id);
+            for (crm_id, unit) in copy.unit_ids.iter().zip(&copy.project.units) {
+                let old = old_units.iter().find(|(_, old, _)| old == crm_id);
+                let unit = Unit {
+                    id: old.map_or(0, |(id, ..)| *id),
+                    ..unit.clone()
+                };
+                write_unit(&mut tx, self.builder_id, project_id, Some(crm_id), &unit).await?;
+                if let Some((.., before)) = old.filter(|(.., before)| *before != project_id) {
+                    moved.insert(*before, project_id);
+                }
+            }
         }
-        let copied: BTreeSet<&String> = copies.iter().map(|(crm_id, _)| crm_id).collect();
-        for (id, _) in old.iter().filter(|(_, crm_id)| !copied.contains(crm_id)) {
-            sqlx::query("UPDATE projects SET status = 'Hidden' WHERE id = ? AND builder_id = ?")
+        let copied: BTreeSet<&String> = copies.iter().flat_map(|copy| &copy.unit_ids).collect();
+        for (id, ..) in old_units.iter().filter(|(_, id, _)| !copied.contains(id)) {
+            self.hide_unit(&mut tx, *id).await?;
+        }
+        for (id, _) in old_projects.iter().filter(|(id, _)| !kept.contains(id)) {
+            sqlx::query("UPDATE projects SET active = 0 WHERE id = ? AND builder_id = ?")
                 .bind(id)
                 .bind(self.builder_id)
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    /// Updates one copy. None means the CRM no longer has it. Our name is kept, because
-    /// a sync may have made it unique.
-    pub async fn update_copy(
-        &self,
-        source: &str,
-        project_id: u32,
-        project: Option<&Project>,
-    ) -> Result<(), StoreError> {
-        let mut tx = self.begin().await?;
-        match project {
-            Some(project) => {
-                let name: String =
-                    sqlx::query_scalar("SELECT name FROM projects WHERE id = ? AND builder_id = ?")
-                        .bind(project_id)
-                        .bind(self.builder_id)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                let project = Project {
-                    name,
-                    ..project.clone()
-                };
-                write_project(
-                    &mut tx,
-                    self.builder_id,
-                    Some(project_id),
-                    source,
-                    None,
-                    &project,
-                )
-                .await?;
-            }
-            None => {
-                sqlx::query("UPDATE projects SET status = 'Hidden' WHERE id = ? AND source = ? AND builder_id = ?")
-                    .bind(project_id)
-                    .bind(source)
+        for (from, to) in moved.iter().filter(|(from, _)| !kept.contains(from)) {
+            // Campaigns and interested leads go along. The access of sales staff does not,
+            // because the new project can have more in it. An owner has to choose again.
+            for sql in [
+                "UPDATE campaigns SET project_id = ?2 WHERE project_id = ?1 AND builder_id = ?3",
+                "INSERT INTO lead_projects (lead_id, project_id, builder_id)
+                 SELECT lead_id, ?2, builder_id FROM lead_projects
+                 WHERE project_id = ?1 AND builder_id = ?3
+                 ON CONFLICT DO NOTHING",
+            ] {
+                sqlx::query(sql)
+                    .bind(from)
+                    .bind(to)
                     .bind(self.builder_id)
                     .execute(&mut *tx)
                     .await?;
@@ -315,16 +328,58 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// The CRM's id for one of its properties. None for our own ones.
-    pub async fn project_crm_id(
+    async fn hide_unit(&self, tx: &mut SqliteConnection, unit_id: u32) -> Result<(), StoreError> {
+        sqlx::query("UPDATE units SET status = 'Hidden' WHERE id = ? AND builder_id = ?")
+            .bind(unit_id)
+            .bind(self.builder_id)
+            .execute(tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Updates the copy of one unit type. None means the CRM no longer has it.
+    pub async fn update_copy(
         &self,
         source: &str,
-        project_id: u32,
+        unit_id: u32,
+        unit: Option<&Unit>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.begin().await?;
+        let project_id: Option<u32> = sqlx::query_scalar(
+            "SELECT p.id FROM units u JOIN projects p ON p.id = u.project_id
+             WHERE u.id = ? AND p.source = ? AND u.builder_id = ?",
+        )
+        .bind(unit_id)
+        .bind(source)
+        .bind(self.builder_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match (project_id, unit) {
+            (Some(project_id), Some(unit)) => {
+                let unit = Unit {
+                    id: unit_id,
+                    ..unit.clone()
+                };
+                write_unit(&mut tx, self.builder_id, project_id, None, &unit).await?;
+            }
+            (Some(_), None) => self.hide_unit(&mut tx, unit_id).await?,
+            (None, _) => {} // the connection was changed meanwhile
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The CRM's id for one of its unit types. None for our own ones.
+    pub async fn unit_crm_id(
+        &self,
+        source: &str,
+        unit_id: u32,
     ) -> Result<Option<String>, StoreError> {
         let id: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT crm_id FROM projects WHERE id = ? AND source = ? AND builder_id = ?",
+            "SELECT u.crm_id FROM units u JOIN projects p ON p.id = u.project_id
+             WHERE u.id = ? AND p.source = ? AND u.builder_id = ?",
         )
-        .bind(project_id)
+        .bind(unit_id)
         .bind(source)
         .bind(self.builder_id)
         .fetch_optional(&self.pool)
@@ -413,8 +468,8 @@ impl SqliteStore {
             }
             "visit" => {
                 let visit: VisitRow = sqlx::query_as(
-                    "SELECT v.project_id, v.visit_date, v.visit_time, p.crm_id
-                     FROM site_visits v JOIN projects p ON p.id = v.project_id
+                    "SELECT v.unit_id, v.visit_date, v.visit_time, u.crm_id
+                     FROM site_visits v JOIN units u ON u.id = v.unit_id
                      WHERE v.id = ? AND v.builder_id = ?",
                 )
                 .bind(row.item_id)
@@ -423,8 +478,8 @@ impl SqliteStore {
                 .await?;
                 Change::Visit {
                     visit_id: row.item_id,
-                    project_id: visit.project_id,
-                    project_crm_id: visit.crm_id,
+                    unit_id: visit.unit_id,
+                    unit_crm_id: visit.crm_id,
                     lead_crm_id,
                     date: visit.visit_date,
                     time: visit.visit_time,

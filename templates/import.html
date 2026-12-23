@@ -1,0 +1,53 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Import projects{% endblock %}
+{% block content %}
+<a class="back" href="/dashboard/projects">Back to projects</a>
+<h1>Import projects</h1>
+{% if !errors.is_empty() %}
+<div class="errors" role="alert"><strong>Nothing was saved. Please correct the file:</strong>
+  <ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>
+</div>
+{% endif %}
+{% if let Some(preview) = preview %}
+<p class="notice"><strong>Nothing is saved yet.</strong> This adds {{ preview.units }} unit {% if preview.units == 1 %}type{% else %}types{% endif %} and {{ preview.projects }} new {% if preview.projects == 1 %}project{% else %}projects{% endif %}. The details of projects that are already there don't change.</p>
+<table>
+  <thead><tr><th>Project</th><th>Type</th><th>Area</th><th>Unit type</th><th>Price</th><th>Units left</th><th>Status</th></tr></thead>
+  <tbody>
+    {% for row in preview.rows %}
+    <tr>
+      <td class="title"><strong>{{ row.project }}</strong> <span class="badge{% if !row.there %} booked{% endif %}">{% if row.there %}Already there{% else %}New{% endif %}</span></td>
+      <td data-label="Type">{{ row.kind }}</td>
+      <td data-label="Area">{{ row.place }}</td>
+      <td data-label="Unit type">{{ row.unit }}</td>
+      <td data-label="Price">{{ row.price }}</td>
+      <td data-label="Units left">{{ row.left }}</td>
+      <td data-label="Status">{{ row.status }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+<form class="actions import-save" method="post" action="/dashboard/projects/import/save">
+  <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+  <input type="hidden" name="plan" value="{{ preview.plan }}">
+  <textarea name="csv" hidden aria-hidden="true">
+{{ csv }}</textarea>
+  <button>Yes, save these</button>
+  <a class="button outline" href="/dashboard/projects/import">Cancel</a>
+</form>
+{% else %}
+<form class="edit" method="post" action="/dashboard/projects/import">
+  <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+  <fieldset>
+    <legend>Your CSV file</legend>
+    <div class="fields">
+      <p class="wide hint">One line for each unit type. Lines with the same project name become one project. A project that is already there only gets the new unit types. At most {{ max_rows }} lines. <a href="/dashboard/projects/import/sample.csv">Download the sample file</a></p>
+      <label class="wide" data-needs-script hidden>Choose the file <input type="file" accept=".csv,text/csv" data-file="csv"></label>
+      <label class="wide">Or paste the lines here, with the headings <textarea id="csv" name="csv" class="csv" rows="8" required spellcheck="false">
+{{ csv }}</textarea></label>
+    </div>
+  </fieldset>
+  <div class="actions"><button>Show a preview</button><a class="button outline" href="/dashboard/projects">Cancel</a></div>
+</form>
+{% endif %}
+{% endblock %}

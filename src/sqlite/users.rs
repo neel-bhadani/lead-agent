@@ -1,11 +1,13 @@
 //! The people of one builder. Like everything on `SqliteStore`, limited to that builder.
 
+use std::collections::BTreeSet;
+
 use chrono::NaiveDateTime;
 
 use super::platform::{NewUser, User, UserRow, to_user};
 use super::{SqliteStore, unless_duplicate};
 use crate::store::StoreError;
-use crate::users::Role;
+use crate::users::{Access, Role};
 
 /// One new starting password that somebody made for a user of this builder.
 #[derive(sqlx::FromRow)]
@@ -43,6 +45,60 @@ impl SqliteStore {
         .execute(&self.pool)
         .await;
         Ok(unless_duplicate(added)?.is_some())
+    }
+
+    /// Which projects this user may see. Owners always see all of them.
+    pub async fn access_of(&self, user: &User) -> Result<Access, StoreError> {
+        if user.role != Role::Staff || user.all_projects {
+            return Ok(Access::All);
+        }
+        let ids: Vec<u32> = sqlx::query_scalar(
+            "SELECT project_id FROM user_projects WHERE user_id = ? AND builder_id = ?",
+        )
+        .bind(user.id)
+        .bind(self.builder_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(Access::Only(BTreeSet::from_iter(ids)))
+    }
+
+    /// Returns false if this builder has no such sales staff, or not all of these projects.
+    pub async fn save_access(&self, user_id: u32, access: &Access) -> Result<bool, StoreError> {
+        let mut tx = self.begin().await?;
+        let changed = sqlx::query(
+            "UPDATE users SET all_projects = ? WHERE id = ? AND builder_id = ? AND role = 'staff'",
+        )
+        .bind(*access == Access::All)
+        .bind(user_id)
+        .bind(self.builder_id)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM user_projects WHERE user_id = ? AND builder_id = ?")
+            .bind(user_id)
+            .bind(self.builder_id)
+            .execute(&mut *tx)
+            .await?;
+        if let Access::Only(projects) = access {
+            for project_id in projects {
+                let added = sqlx::query(
+                    "INSERT INTO user_projects (user_id, project_id, builder_id)
+                     SELECT ?, id, builder_id FROM projects WHERE id = ? AND builder_id = ?",
+                )
+                .bind(user_id)
+                .bind(project_id)
+                .bind(self.builder_id)
+                .execute(&mut *tx)
+                .await?;
+                if added.rows_affected() == 0 {
+                    return Ok(false);
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Returns false if this builder has no such user, or if nobody could manage the

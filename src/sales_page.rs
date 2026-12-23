@@ -1,5 +1,6 @@
 //! The Sold form on a lead's page. Only a logged-in person can use it. There is no AI
-//! tool for it, and it changes nothing in a CRM or on the property.
+//! tool for it, and it changes nothing in a CRM. If the person says yes, one is taken from the
+//! units left of our own unit type.
 
 use std::sync::Arc;
 
@@ -14,25 +15,53 @@ use crate::cards::price_text;
 use crate::dashboard::{check_form, page, prepare_lead, problem};
 use crate::form;
 use crate::money::parse_lakh;
-use crate::projects::Project;
+use crate::projects::{Availability, Project};
 use crate::sqlite::{NewSale, Sale};
 use crate::store::Lead;
-use crate::users::Role;
+use crate::users::{Access, Role};
 use crate::web::{App, WebModel};
+
+const ALREADY_SOLD: &str = "This lead is already marked as sold.";
 
 /// What the lead page shows about the sale.
 pub struct SalePanel {
     pub current: Option<SaleRow>,
     /// Sales that were undone, as a record.
     pub undone: Vec<SaleRow>,
-    pub projects: Vec<(u32, String)>,
+    /// Sold in a project that this person may not see. They can't change that.
+    pub elsewhere: bool,
+    pub projects: Vec<SoldIn>,
+    /// Asked before one is taken from the units left. Until then nothing is saved.
+    pub question: Option<Question>,
     pub form: SaleForm,
     pub today: String,
     pub errors: Vec<String>,
 }
 
+/// A project and its unit types that can be chosen.
+pub struct SoldIn {
+    project_id: u32,
+    pub name: String,
+    pub units: Vec<UnitChoice>,
+}
+
+pub struct UnitChoice {
+    pub id: u32,
+    pub name: String,
+    /// Empty if we don't know it, or if only the CRM can change it.
+    left: Option<u32>,
+}
+
+pub struct Question {
+    pub name: String,
+    pub before: u32,
+    pub after: u32,
+}
+
 pub struct SaleRow {
     pub id: u32,
+    pub lead_id: u32,
+    pub lead: String,
     pub text: String,
     pub marked: String,
     pub undone: String,
@@ -47,9 +76,12 @@ impl From<Sale> for SaleRow {
         let price = price.map(|price| format!(" for {}", price_text(price)));
         Self {
             id: sale.id,
+            lead_id: sale.lead_id,
+            lead: sale.lead_name,
             text: format!(
-                "{} on {}{}",
+                "{} ({}) on {}{}",
                 sale.project_name,
+                sale.unit,
                 day(sale.sold_on),
                 price.unwrap_or_default()
             ),
@@ -67,18 +99,64 @@ impl From<Sale> for SaleRow {
 }
 
 impl SalePanel {
-    pub fn new(lead: &Lead, projects: &[Project], sales: Vec<Sale>, today: NaiveDate) -> Self {
-        let mut choices: Vec<(u32, String)> =
-            projects.iter().map(|p| (p.id, p.name.clone())).collect();
-        // A property from the other mode that this buyer visited can be sold too.
+    pub fn new(
+        lead: &Lead,
+        projects: &[Project],
+        mut sales: Vec<Sale>,
+        access: &Access,
+        connected: bool,
+        today: NaiveDate,
+    ) -> Self {
+        let mut choices: Vec<SoldIn> = projects
+            .iter()
+            .filter(|project| !project.units.is_empty())
+            .map(|project| SoldIn {
+                project_id: project.id,
+                name: project.name.clone(),
+                units: project
+                    .units
+                    .iter()
+                    .map(|unit| UnitChoice {
+                        id: unit.id,
+                        name: match unit.status {
+                            Availability::Available => unit.label.clone(),
+                            status => format!("{} ({})", unit.label, status.name()),
+                        },
+                        left: unit.units_left.filter(|left| *left > 0 && !connected),
+                    })
+                    .collect(),
+            })
+            .collect();
+        // One from the other mode that this buyer visited can be sold too.
         for visit in &lead.visits {
-            if !choices.iter().any(|(id, _)| *id == visit.project_id) {
-                choices.push((visit.project_id, visit.project_name.clone()));
+            let known = |choice: &SoldIn| choice.units.iter().any(|u| u.id == visit.unit_id);
+            if choices.iter().any(known) {
+                continue;
+            }
+            let unit = UnitChoice {
+                id: visit.unit_id,
+                name: visit.unit.clone(),
+                left: None,
+            };
+            match choices
+                .iter_mut()
+                .find(|c| c.project_id == visit.project_id)
+            {
+                Some(choice) => choice.units.push(unit),
+                None => choices.push(SoldIn {
+                    project_id: visit.project_id,
+                    name: visit.project_name.clone(),
+                    units: vec![unit],
+                }),
             }
         }
+        let sold = sales.iter().any(|sale| sale.undone_at.is_none());
+        sales.retain(|sale| access.allows(sale.project_id));
         let (undone, current): (Vec<_>, Vec<_>) =
             sales.into_iter().partition(|sale| sale.undone_at.is_some());
         Self {
+            elsewhere: sold && current.is_empty(),
+            question: None,
             current: current.into_iter().next().map(SaleRow::from),
             undone: undone.into_iter().map(SaleRow::from).collect(),
             projects: choices,
@@ -96,18 +174,39 @@ impl SalePanel {
 #[serde(default)]
 pub struct SaleForm {
     csrf: String,
-    pub project: String,
+    /// The unit type that was sold. It belongs to one project.
+    pub unit: String,
     pub sold_on: String,
     pub price_lakh: String,
+    /// The answer to the question about the units left: "yes", "no" or not asked yet.
+    reduce: String,
 }
 
 impl SaleForm {
-    fn check(&self, projects: &[(u32, String)], today: NaiveDate) -> Result<NewSale, Vec<String>> {
-        let mut errors = form::Errors::default();
-        let project = projects
+    fn chosen<'a>(&self, projects: &'a [SoldIn]) -> Option<(&'a SoldIn, &'a UnitChoice)> {
+        let mut units = projects
             .iter()
-            .find(|(id, _)| id.to_string() == self.project);
-        let project = errors.need(project, "Choose the property that was sold.");
+            .flat_map(|project| project.units.iter().map(move |unit| (project, unit)));
+        units.find(|(_, unit)| unit.id.to_string() == self.unit)
+    }
+
+    /// What to ask before the sale is saved.
+    fn question(&self, projects: &[SoldIn]) -> Option<Question> {
+        if matches!(self.reduce.as_str(), "yes" | "no") {
+            return None;
+        }
+        let (project, unit) = self.chosen(projects)?;
+        unit.left.map(|left| Question {
+            name: format!("{}, {}", project.name, unit.name),
+            before: left,
+            after: left - 1, // safe: only asked for 1 or more
+        })
+    }
+
+    fn check(&self, projects: &[SoldIn], today: NaiveDate) -> Result<NewSale, Vec<String>> {
+        let mut errors = form::Errors::default();
+        let message = "Choose the project and unit type that was sold.";
+        let chosen = errors.need(self.chosen(projects), message);
         let date = form::date(&self.sold_on).filter(|date| *date <= today);
         let date = errors.need(
             date,
@@ -120,11 +219,13 @@ impl SaleForm {
                 "Sale price must be in lakh rupees, such as 85 or 88.45, or empty.",
             ),
         };
-        match (project, date) {
-            (Some((project_id, _)), Some(sold_on)) if errors.0.is_empty() => Ok(NewSale {
-                project_id: *project_id,
+        match (chosen, date) {
+            (Some((project, unit)), Some(sold_on)) if errors.0.is_empty() => Ok(NewSale {
+                project_id: project.project_id,
+                unit_id: unit.id,
                 sold_on,
                 price,
+                reduce: unit.left.is_some() && self.reduce == "yes",
             }),
             _ => Err(errors.0),
         }
@@ -149,11 +250,19 @@ pub async fn mark<M: WebModel>(
     let now = (app.clock)();
     let errors = match form.check(&template.sale.projects, now.date()) {
         Err(errors) => errors,
+        Ok(_) if template.sale.current.is_some() || template.sale.elsewhere => {
+            vec![ALREADY_SOLD.to_string()]
+        }
         Ok(sale) => {
+            if let Some(question) = form.question(&template.sale.projects) {
+                template.sale.question = Some(question);
+                template.sale.form = form;
+                return page(StatusCode::OK, template);
+            }
             let store = login.store.local();
             match store.mark_sold(id, &sale, login.user.id, now).await {
                 Ok(true) => return back_to(id),
-                Ok(false) => vec!["This lead is already marked as sold.".to_string()],
+                Ok(false) => vec![ALREADY_SOLD.to_string()],
                 Err(error) => return problem(&error),
             }
         }
@@ -181,10 +290,21 @@ pub async fn undo<M: WebModel>(
         Ok(login) => login,
         Err(response) => return *response,
     };
+    // Only a sale that this person can see on the page.
+    match prepare_lead(&app, &cookies, id).await {
+        Ok(template)
+            if template
+                .sale
+                .current
+                .as_ref()
+                .is_some_and(|s| s.id == form.sale) => {}
+        // Nothing to undo: the page then shows how it is now.
+        Ok(_) => return back_to(id),
+        Err(response) => return *response,
+    }
     let store = login.store.local();
     let undone = store.undo_sale(id, form.sale, login.user.id, (app.clock)());
     match undone.await {
-        // Nothing to undo: the page then shows how it is now.
         Ok(_) => back_to(id),
         Err(error) => problem(&error),
     }

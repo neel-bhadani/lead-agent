@@ -13,13 +13,13 @@ use reqwest::Url;
 use tokio::sync::Mutex;
 
 use crate::crm::{Change, Connection, Crm, CrmError, Job, QueueItem, build_request};
-use crate::projects::{Availability, CustomField, Project, Search};
+use crate::projects::{Availability, CustomField, Project, Unit};
 use crate::secrets::MasterKey;
 use crate::settings::Settings;
 use crate::sqlite::SqliteStore;
 use crate::store::{
     Answer, Booking, ChatMessage, Contact, LastList, Lead, LeadStore, NewAlert, NewMessage,
-    PropertyStore, Requirements, SessionStore, SettingsStore, StoreError, Visit, VisitState,
+    ProjectStore, Requirements, SessionStore, SettingsStore, StoreError, Visit, VisitState,
 };
 
 /// How often the CRM's properties are copied.
@@ -208,7 +208,8 @@ impl Connector {
             .await
         {
             Ok(listing) => {
-                self.local.save_copies(source, &listing.properties).await?;
+                let projects = listing.projects();
+                self.local.save_copies(source, &projects).await?;
                 let now = (self.clock)();
                 self.local
                     .save_sync(source, Some(now), &listing.note())
@@ -240,45 +241,45 @@ impl Connector {
         &self,
         connection: &Connection,
         lead_id: u32,
-        project_id: u32,
+        unit_id: u32,
     ) -> Result<PropertyCheck, StoreError> {
-        let check = self.read_property(connection, project_id).await?;
-        println!("[crm] Lead {lead_id}: property {project_id} -> {check}");
+        let check = self.read_property(connection, unit_id).await?;
+        println!("[crm] Lead {lead_id}: unit type {unit_id} -> {check}");
         Ok(check)
     }
 
     async fn read_property(
         &self,
         connection: &Connection,
-        project_id: u32,
+        unit_id: u32,
     ) -> Result<PropertyCheck, StoreError> {
         let source = connection.source();
-        let Some(crm_id) = self.local.project_crm_id(source, project_id).await? else {
+        let Some(crm_id) = self.local.unit_crm_id(source, unit_id).await? else {
             return Ok(PropertyCheck::Missing);
         };
         let fields = self.local.custom_fields().await?;
-        let project = match self
+        let unit = match self
             .crm(&connection.url)
             .await?
             .property(connection, &fields, &crm_id)
             .await
         {
-            Ok(project) => project,
+            Ok(unit) => unit,
             Err(error) => return Ok(PropertyCheck::failed(error)),
         };
         self.local
-            .update_copy(source, project_id, project.as_ref())
+            .update_copy(source, unit_id, unit.as_ref())
             .await?;
-        Ok(match project.map(|project| project.status) {
+        Ok(match unit.map(|unit| unit.status) {
             Some(Availability::Available) => PropertyCheck::Available,
-            Some(Availability::Sold) => PropertyCheck::Sold,
+            Some(Availability::SoldOut) => PropertyCheck::Sold,
             Some(Availability::Hidden) => PropertyCheck::Hidden,
             None => PropertyCheck::Missing,
         })
     }
 
     /// Sends the changes that are due, for one lead or for all, until the queue is empty
-    /// or the CRM has a problem. `checked` is a property that is known to be available.
+    /// or the CRM has a problem. `checked` is a unit type that is known to be available.
     async fn send_waiting(
         &self,
         lead_id: Option<u32>,
@@ -331,10 +332,10 @@ impl Connector {
         let request = match job.request.clone() {
             Some(request) => request,
             None => {
-                if let Change::Visit { project_id, .. } = job.change
-                    && checked != Some(project_id)
+                if let Change::Visit { unit_id, .. } = job.change
+                    && checked != Some(unit_id)
                 {
-                    let check = self.check_property(connection, job.lead_id, project_id);
+                    let check = self.check_property(connection, job.lead_id, unit_id);
                     match check.await? {
                         PropertyCheck::Available => {}
                         PropertyCheck::Sold | PropertyCheck::Hidden | PropertyCheck::Missing => {
@@ -378,10 +379,10 @@ impl Connector {
         &self,
         lead_id: u32,
         visit_id: u32,
-        project_id: u32,
+        unit_id: u32,
     ) -> Result<VisitState, StoreError> {
         self.local.wake_queue(Some(lead_id)).await?;
-        self.send_waiting(Some(lead_id), Some(project_id)).await?;
+        self.send_waiting(Some(lead_id), Some(unit_id)).await?;
         self.local.visit_state(visit_id).await
     }
 }
@@ -484,10 +485,10 @@ impl LeadStore for Connector {
         }
 
         // Our copy may be some minutes old, so ask the CRM again.
-        let check = self.check_property(&connection, lead_id, visit.project_id);
+        let check = self.check_property(&connection, lead_id, visit.unit_id);
         let certain = match check.await? {
             PropertyCheck::Available => true,
-            PropertyCheck::Sold => return Ok(Booking::NotAvailable(Availability::Sold)),
+            PropertyCheck::Sold => return Ok(Booking::NotAvailable(Availability::SoldOut)),
             PropertyCheck::Hidden | PropertyCheck::Missing => {
                 return Ok(Booking::NotAvailable(Availability::Hidden));
             }
@@ -502,7 +503,7 @@ impl LeadStore for Connector {
             return Ok(Booking::Requested);
         }
         // From here the visit is saved, so a problem means "requested", not "failed".
-        let state = self.confirm_visit(lead_id, visit_id, visit.project_id);
+        let state = self.confirm_visit(lead_id, visit_id, visit.unit_id);
         Ok(match state.await {
             Ok(VisitState::Booked) => Booking::Booked,
             Ok(VisitState::Refused) => Booking::Refused,
@@ -538,12 +539,8 @@ impl LeadStore for Connector {
         self.local.all_projects().await
     }
 
-    async fn search_projects(&self, search: &Search) -> Result<Vec<Project>, StoreError> {
-        self.local.search_projects(search).await
-    }
-
-    async fn find_project(&self, name: &str) -> Result<Option<Project>, StoreError> {
-        self.local.find_project(name).await
+    async fn add_interest(&self, lead_id: u32, project_id: u32) -> Result<(), StoreError> {
+        self.local.add_interest(lead_id, project_id).await
     }
 
     async fn save_search_result(&self, lead_id: u32, found: bool) -> Result<u32, StoreError> {
@@ -610,17 +607,39 @@ impl SettingsStore for Connector {
     }
 }
 
-impl PropertyStore for Connector {
-    async fn properties_are_read_only(&self) -> Result<bool, StoreError> {
+impl Connector {
+    async fn check_own_list(&self) -> Result<(), StoreError> {
+        if self.projects_are_read_only().await? {
+            let message = "projects can only be changed in the CRM";
+            return Err(StoreError(message.to_string()));
+        }
+        Ok(())
+    }
+
+    /// See `SqliteStore::import_projects`.
+    pub async fn import_projects(&self, projects: &[Project]) -> Result<bool, StoreError> {
+        self.check_own_list().await?;
+        self.local.import_projects(projects).await
+    }
+}
+
+impl ProjectStore for Connector {
+    async fn projects_are_read_only(&self) -> Result<bool, StoreError> {
         Ok(self.local.connection().await?.connected)
     }
 
-    async fn save_project(&self, id: Option<u32>, project: &Project) -> Result<bool, StoreError> {
-        if self.properties_are_read_only().await? {
-            let message = "properties can only be changed in the CRM";
-            return Err(StoreError(message.to_string()));
-        }
+    async fn save_project(
+        &self,
+        id: Option<u32>,
+        project: &Project,
+    ) -> Result<Option<u32>, StoreError> {
+        self.check_own_list().await?;
         self.local.save_project(id, project).await
+    }
+
+    async fn save_unit(&self, project_id: u32, unit: &Unit) -> Result<u32, StoreError> {
+        self.check_own_list().await?;
+        self.local.save_unit(project_id, unit).await
     }
 
     async fn save_field(&self, id: Option<u32>, field: &CustomField) -> Result<bool, StoreError> {
@@ -664,6 +683,12 @@ pub mod testing {
             master_key: crate::secrets::testing::master_key(),
         }
     }
+
+    impl Connector {
+        pub async fn find_project(&self, name: &str) -> Result<Option<Project>, StoreError> {
+            self.local.find_project(name).await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -672,7 +697,7 @@ mod tests {
     use super::*;
     use crate::fake_crm::testing::{DOWN, FINE, KEY, LOSES_ANSWERS, Running, connection};
     use crate::llm::ToolCall;
-    use crate::projects::Kind;
+    use crate::projects::{Kind, ProjectType};
     use crate::sqlite::testing::{open_in, temp_dir};
     use crate::store::Sender;
     use crate::tools::{Toolbox, lead_json};
@@ -787,15 +812,17 @@ mod tests {
         let store = &world.store;
 
         let flat = project(store, "Fake Lotus Heights").await;
-        assert_eq!((flat.kind, flat.bhk), (Kind::Flat, Some(2)));
-        assert_eq!(flat.price_rupees, 8_845_000); // exact, not rounded to lakh
+        let unit = &flat.units[0];
+        assert_eq!((unit.kind, unit.bhk), (Kind::Flat, Some(2)));
+        assert_eq!(unit.price_from, 8_845_000); // exact, not rounded to lakh
+        assert_eq!(unit.size_sqft, Some(1080));
+        assert_eq!(unit.status, Availability::Available);
         assert_eq!(flat.area, "Baner");
-        assert_eq!(flat.size_sqft, Some(1080));
+        assert_eq!(flat.kind, ProjectType::Apartment); // from its unit type
         assert_eq!(flat.possession_date, "2027-08-31".parse().ok());
-        assert_eq!(flat.status, Availability::Available);
         // The garden is null in the CRM, so it stays unknown.
         let features = |p: &Project| -> Vec<String> {
-            let features = p.features.iter();
+            let features = p.units[0].features.iter();
             features
                 .map(|f| format!("{}: {}", f.field.name, f.value))
                 .collect()
@@ -805,12 +832,13 @@ mod tests {
         assert_eq!(features(&villa), ["Parking spaces: 2", "Garden: Yes"]);
 
         let shop = project(store, "Fake Corner Shop").await;
-        assert_eq!((shop.status, shop.bhk), (Availability::Sold, None));
+        let shop = &shop.units[0];
+        assert_eq!((shop.status, shop.bhk), (Availability::SoldOut, None));
         let office = project(store, "Fake Cloud Office").await;
-        assert_eq!(office.status, Availability::Hidden);
+        assert_eq!(office.units[0].status, Availability::Hidden);
 
         // Our own properties are away in Connected mode, and come back unchanged.
-        assert_eq!(store.all_projects().await.unwrap().len(), 6);
+        assert_eq!(store.all_projects().await.unwrap().len(), 7);
         let mut connection = store.connection().await.unwrap();
         assert_eq!(connection.last_sync_at, Some(clock()));
         connection.connected = false;
@@ -820,6 +848,76 @@ mod tests {
             .unwrap();
         assert_eq!(store.all_projects().await.unwrap().len(), 10);
         assert_eq!(store.find_project("Fake Lotus Heights").await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn items_with_the_same_project_name_become_one_project() {
+        let world = world().await;
+        let (store, crm) = (&world.store, &world.crm);
+        let town = project(store, "Fake River Town").await;
+        assert_eq!(town.kind, ProjectType::MixedUse);
+        let units = |town: &Project| -> Vec<(String, Option<u32>, &str)> {
+            let units = town.units.iter();
+            units
+                .map(|u| (u.label.clone(), u.units_left, u.status.name()))
+                .collect()
+        };
+        assert_eq!(
+            units(&town),
+            [
+                ("1 BHK Flat".to_string(), Some(0), "Sold out"),
+                ("Shop".to_string(), Some(2), "Available"),
+                ("2 BHK Flat".to_string(), Some(8), "Available"),
+                ("3 BHK Flat".to_string(), Some(3), "Available"),
+            ]
+        );
+        let shops = call(store, "list_projects", json!({ "type": "Shop" })).await;
+        assert_eq!(shops["projects"][0]["name"], "Fake River Town");
+
+        // A new sync keeps the same ids, also if a detail changed.
+        crm.run_sql("UPDATE units SET units_free = 1 WHERE unit_id = 511")
+            .await;
+        store.sync().await.unwrap();
+        let again = project(store, "Fake River Town").await;
+        assert_eq!(again.id, town.id);
+        assert_eq!(units(&again)[2].1, Some(1));
+        let ids = |p: &Project| p.units.iter().map(|u| u.id).collect::<Vec<_>>();
+        assert_eq!(ids(&again), ids(&town));
+    }
+
+    #[tokio::test]
+    async fn a_crm_without_projects_makes_each_item_its_own_project() {
+        let dir = temp_dir();
+        let crm = Running::start(&dir, 0).await;
+        let store = store_in(&dir).await;
+        connect(&store, &crm.url).await;
+        // The mapping as it was saved before projects had unit types.
+        let mut connection = store.connection().await.unwrap();
+        for name in ["project", "project_type", "units_left"] {
+            connection.mapping.names.remove(name);
+        }
+        let saved = store.save_connection(&connection, KeyChange::Keep).await;
+        saved.unwrap();
+        store.sync().await.unwrap();
+
+        let all = store.all_projects().await.unwrap();
+        assert_eq!(all.len(), 10);
+        assert!(all.iter().all(|project| project.units.len() == 1));
+        let shop = project(&store, "River Town shop").await;
+        assert_eq!(shop.kind, ProjectType::Commercial);
+        assert_eq!(shop.units[0].units_left, None);
+        propose(&store).await;
+        assert!(book(&store).await["booked"].is_object());
+        assert_eq!(crm.count("bookings").await, 1);
+
+        // Mapping the project name later moves the unit types and what belongs to them.
+        let visit = lead(&store).await.visits[0].clone();
+        connect(&store, &crm.url).await;
+        store.sync().await.unwrap();
+        assert_eq!(project(&store, "Fake River Town").await.units.len(), 4);
+        let after = lead(&store).await.visits[0].clone();
+        assert_eq!(after.unit_id, visit.unit_id);
+        assert_eq!(after.project_name, "Fake Lotus Heights");
     }
 
     #[tokio::test]
@@ -833,20 +931,23 @@ mod tests {
 
         // The price is 8845000, so exactly this budget is a match.
         let found = search("8845000").await;
-        assert_eq!(found["matches"][0]["price"], "₹88.45 lakh");
+        assert_eq!(
+            found["matches"][0]["unit_types"][0]["price"],
+            "from ₹88.45 lakh"
+        );
         let none = search("88.44 lakh").await;
         assert_eq!(none["matches"], json!([]));
         let closest = none["closest_options"].as_array().unwrap();
-        assert_eq!(closest.len(), 1);
+        assert_eq!(closest.len(), 2); // the other one is in Kharadi
         assert_eq!(closest[0]["name"], "Fake Lotus Heights");
-        let expected = json!(["₹1,000 above your budget"]);
+        let expected = json!(["Starts ₹1,000 above your budget"]);
         assert_eq!(closest[0]["differences"], expected);
 
         // The shop is Sold and the office is Hidden in the CRM.
-        let list = call(store, "list_properties", json!({})).await;
-        assert_eq!(list["total_available"], 4);
-        assert_eq!(list["types"], json!(["Flat", "Villa", "Plot"]));
-        assert_eq!(list["areas"], json!(["Baner", "Talegaon"]));
+        let list = call(store, "list_projects", json!({})).await;
+        assert_eq!(list["total_projects"], 5);
+        assert_eq!(list["types"], json!(["Flat", "Villa", "Plot", "Shop"]));
+        assert_eq!(list["areas"], json!(["Baner", "Kharadi", "Talegaon"]));
         let text = list.to_string();
         for name in ["Corner Shop", "Cloud Office", "Demo", "Hinjewadi"] {
             assert!(!text.contains(name), "{name} is listed");
@@ -896,13 +997,13 @@ mod tests {
         let output = book(store).await;
 
         let error = output["error"].as_str().unwrap();
-        assert!(error.contains("has just been sold"), "{error}");
+        assert!(error.contains("is now sold out"), "{error}");
         let lead = lead(store).await;
         assert!(lead.visits.is_empty() && lead.alerts.is_empty());
         assert_eq!(crm.count("bookings").await, 0);
         // Our copy knows it now, without waiting for the next sync.
         let flat = project(store, "Fake Lotus Heights").await;
-        assert_eq!(flat.status, Availability::Sold);
+        assert_eq!(flat.units[0].status, Availability::SoldOut);
     }
 
     #[tokio::test]
@@ -919,7 +1020,7 @@ mod tests {
         let error = output["error"].as_str().unwrap();
         assert!(error.contains("not available any more"), "{error}");
         let court = project(store, "Fake Banyan Court").await;
-        assert_eq!(court.status, Availability::Hidden);
+        assert_eq!(court.units[0].status, Availability::Hidden);
     }
 
     #[tokio::test]
@@ -1113,7 +1214,7 @@ mod tests {
 
         // Nothing could be read, so the old copies stay.
         assert!(!store.connection().await.unwrap().sync_ok);
-        assert_eq!(store.all_projects().await.unwrap().len(), 6);
+        assert_eq!(store.all_projects().await.unwrap().len(), 7);
         let queue = store.queue().await.unwrap();
         assert!(queue[0].failed);
         let error = queue[0].last_error.as_deref().unwrap();
@@ -1158,7 +1259,7 @@ mod tests {
 
         assert_eq!(lead(&store).await.alerts[0].reason, "visit_booked");
         assert_eq!(store.queue().await, Ok(vec![]));
-        assert_eq!(store.properties_are_read_only().await, Ok(false));
+        assert_eq!(store.projects_are_read_only().await, Ok(false));
         // Connecting later doesn't send old changes, only new ones.
         connect(&store, &crm.url).await;
         send(&store).await;
@@ -1190,7 +1291,7 @@ mod tests {
     async fn copies_cannot_be_changed_here() {
         let world = world().await;
         let mut flat = project(&world.store, "Fake Lotus Heights").await;
-        flat.price_rupees = 1;
+        flat.area = "Changed".to_string();
 
         assert!(
             world
@@ -1201,8 +1302,11 @@ mod tests {
         );
         assert!(world.store.save_project(None, &flat).await.is_err());
 
+        let saved = world.store.save_unit(flat.id, &flat.units[0]).await;
+        assert!(saved.is_err());
+
         let flat = project(&world.store, "Fake Lotus Heights").await;
-        assert_eq!(flat.price_rupees, 8_845_000);
+        assert_eq!(flat.area, "Baner");
     }
 
     #[test]

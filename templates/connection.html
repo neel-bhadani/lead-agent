@@ -3,7 +3,7 @@
 {% block content %}
 <h1>Connection</h1>
 {% if just_saved %}
-<p class="saved" role="status">Saved. {% if connected %}Connected mode is now active: properties come from your CRM, and new changes are sent to it.{% else %}Built-in mode is now active: everything is kept in this dashboard, and nothing is sent to a CRM.{% endif %}</p>
+<p class="saved" role="status">Saved. {% if connected %}Connected mode is now active: projects come from your CRM, and new changes are sent to it.{% else %}Built-in mode is now active: everything is kept in this dashboard, and nothing is sent to a CRM.{% endif %}</p>
 {% endif %}
 {% if !errors.is_empty() %}
 <div class="errors" role="alert"><strong>Not saved. Please check:</strong>
@@ -23,14 +23,14 @@
     <div class="fields">
       {% if connected %}
       <p class="wide">Last sync: <strong>{% if let Some(time) = last_sync %}{{ time }}{% else %}not yet{% endif %}</strong>{% if sync_ok %}{% if !sync_note.is_empty() %}<br>{{ sync_note }}{% endif %}{% endif %}</p>
-      {% if !sync_ok %}<p class="wide error" role="alert">The last sync did not work. {{ sync_note }} Buyers still see the properties from the last good sync.</p>{% endif %}
+      {% if !sync_ok %}<p class="wide error" role="alert">The last sync did not work. {{ sync_note }} Buyers still see the projects from the last good sync.</p>{% endif %}
       <form class="wide" method="post" action="/dashboard/connection/sync">
         <input type="hidden" name="csrf" value="{{ layout.csrf }}">
         <button class="outline">Sync now</button>
-        <span class="hint">Properties are also copied every 5 minutes.</span>
+        <span class="hint">Projects are also copied every 5 minutes.</span>
       </form>
       {% else %}
-      <p class="wide">Leads, visits and properties are kept in this dashboard. Nothing is sent to a CRM.</p>
+      <p class="wide">Leads, visits and projects are kept in this dashboard. Nothing is sent to a CRM.</p>
       {% endif %}
     </div>
   </fieldset>
@@ -75,7 +75,7 @@
         <label class="check"><input type="radio" name="mode" value="built-in"{% if !form.connected %} checked{% endif %}> Built-in</label>
         <label class="check"><input type="radio" name="mode" value="connected"{% if form.connected %} checked{% endif %}> Connected</label>
       </div>
-      <p class="wide hint">In Connected mode, properties come from your CRM, and new changes to leads, visits and alerts are sent to it. Your own properties are kept and come back in Built-in mode.</p>
+      <p class="wide hint">In Connected mode, projects come from your CRM, and new changes to leads, visits and alerts are sent to it. Your own projects are kept and come back in Built-in mode.</p>
       <label class="wide">CRM address <span class="hint">Starts with https://</span>
         <input name="url" type="url" maxlength="200" value="{{ form.url }}" data-fake="http://localhost:4000/api"></label>
       <label class="wide">CRM key <span class="hint">{% if has_key %}A key is saved for this address. Leave this empty to keep it.{% else %}No key is saved for this address.{% endif %}</span>

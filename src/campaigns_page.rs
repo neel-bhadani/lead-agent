@@ -14,24 +14,27 @@ use serde::Deserialize;
 use crate::campaigns::{
     Campaign, Numbers, Period, Report, ReportRow, Source, parse_spend, qr_code, rupees,
 };
-use crate::connector::Connector;
-use crate::dashboard::{Layout, MissingPage, Saved, check_form, page, problem, start};
+use crate::dashboard::{
+    Choice, Layout, MissingPage, Saved, Start, check_form, page, problem, start,
+};
 use crate::form::{self, Errors, FormData};
 use crate::projects::Project;
-use crate::store::{LeadStore, StoreError};
+use crate::projects_page;
+use crate::store::StoreError;
 use crate::token::short_code;
 use crate::tools::one_line;
-use crate::users::Role;
+use crate::users::{Access, Role};
 use crate::web::{App, WebModel};
 
 const NOT_KNOWN: &str = "-";
 
-/// The date filter. It is in the address, so a refresh and the CSV file keep it.
+/// The dates and the project. They are in the address, so a refresh and the CSV file keep it.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct Dates {
     from: String,
     to: String,
+    project: String,
 }
 
 impl Dates {
@@ -55,6 +58,7 @@ impl Dates {
 struct CampaignsPage {
     layout: Layout,
     dates: Dates,
+    projects: Vec<Choice>,
     error: &'static str,
     filtered: bool,
     any: bool,
@@ -110,15 +114,34 @@ fn money_text(amount: Option<u64>) -> String {
     amount.map_or(NOT_KNOWN.to_string(), rupees)
 }
 
-async fn report(store: &Connector, period: Period, today: NaiveDate) -> Result<Report, StoreError> {
-    let store = store.local();
-    let counted = store.campaign_numbers(period).await?;
-    Ok(Report::new(
-        store.campaigns().await?,
-        &counted,
-        period,
-        today,
-    ))
+/// The report of the campaigns that this person may see, or only of one project.
+async fn report(start: &Start, dates: &Dates, period: Period) -> Result<Report, StoreError> {
+    let store = start.store.local();
+    let chosen = chosen_project(start, dates);
+    let only: Option<Vec<u32>> = match (chosen, &start.access) {
+        (Some(id), _) => Some(vec![id]),
+        (None, Access::Only(ids)) => Some(ids.iter().copied().collect()),
+        (None, Access::All) => None,
+    };
+    let counted = store.campaign_numbers(period, only.as_deref()).await?;
+    let mut campaigns = store.campaigns().await?;
+    if let Some(only) = &only {
+        campaigns.retain_mut(|campaign| {
+            if campaign.project_id.is_some_and(|id| only.contains(&id)) {
+                return true;
+            }
+            // Its buyers asked about this project too. The ad spend was not for it.
+            campaign.spend = None;
+            !start.is_limited() && counted.iter().any(|(id, _)| *id == Some(campaign.id))
+        });
+    }
+    let today = start.now.date();
+    Ok(Report::new(campaigns, &counted, period, today))
+}
+
+fn chosen_project(start: &Start, dates: &Dates) -> Option<u32> {
+    let mut ids = start.projects.iter().map(|project| project.id);
+    ids.find(|id| id.to_string() == dates.project)
 }
 
 pub async fn list<M: WebModel>(
@@ -135,16 +158,19 @@ pub async fn list<M: WebModel>(
         Err(error) => (Period::default(), error),
     };
     let today = start.now.date();
-    let report = match report(&start.store, period, today).await {
+    let report = match report(&start, &dates, period).await {
         Ok(report) => report,
         Err(error) => return problem(&error),
     };
     let owner = start.layout.owner;
+    let chosen = chosen_project(&start, &dates);
+    let projects = projects_page::choices(&start.projects, chosen);
     let template = CampaignsPage {
         layout: start.layout,
         dates,
         error,
-        filtered: period != Period::default(),
+        filtered: period != Period::default() || chosen.is_some(),
+        projects,
         any: report.rows.len() > 1,
         total: report.total,
         total_spend: match owner {
@@ -174,7 +200,7 @@ pub async fn csv<M: WebModel>(
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
     let today = start.now.date();
-    match report(&start.store, period, today).await {
+    match report(&start, &dates, period).await {
         Ok(report) => {
             let headers = [
                 (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -230,7 +256,7 @@ impl CampaignForm {
     }
 
     /// Returns the campaign without its id and code, or everything that is wrong.
-    /// `choices` are the only properties that can be chosen.
+    /// `choices` are the only projects that can be chosen.
     fn check(&self, choices: &[(u32, String)]) -> Result<Campaign, Vec<String>> {
         let mut errors = Errors::default();
         errors.check(!self.name.is_empty(), "Name is needed.");
@@ -251,7 +277,7 @@ impl CampaignForm {
             "" => None,
             text => {
                 let found = choices.iter().find(|(id, _)| id.to_string() == text);
-                errors.need(found, "Choose a property from the list.")
+                errors.need(found, "Choose a project from the list.")
             }
         };
         let spend = parse_spend(&self.spend).unwrap_or_else(|()| {
@@ -297,8 +323,8 @@ struct Shown {
     source: &'static str,
     state: &'static str,
     dates: String,
-    property: Option<String>,
-    /// If the buyer sees the property's card now.
+    project: Option<String>,
+    /// If the buyer sees the project's card now.
     card_shown: bool,
     link: String,
     /// The link works only on this computer.
@@ -310,15 +336,16 @@ fn link_of(public_url: &str, slug: &str, code: &str) -> String {
     format!("{public_url}/c/{slug}?ad={code}")
 }
 
-/// What can be chosen in the form: the properties of today's mode, and the one that is
+/// What can be chosen in the form: the projects of today's mode, and the one that is
 /// saved already, if that is from the other mode.
 fn choices(projects: &[Project], campaign: Option<&Campaign>) -> Vec<(u32, String)> {
     let mut choices: Vec<(u32, String)> = projects
         .iter()
         .map(|project| {
-            let status = match project.status.name() {
-                "Available" => String::new(),
-                status => format!(" ({status})"),
+            let status = match (project.active, project.is_available()) {
+                (false, _) => " (Hidden)",
+                (true, false) => " (nothing available)",
+                (true, true) => "",
             };
             (project.id, format!("{}{status}", project.name))
         })
@@ -341,9 +368,14 @@ async fn prepare<M: WebModel>(
 ) -> Result<(CampaignPage, Option<Campaign>), Box<Response>> {
     let start = start(app, cookies, role, "campaigns").await?;
     let failed = |error| Box::new(problem(&error));
-    let projects = start.store.all_projects().await.map_err(failed)?;
+    let projects = &start.projects;
     let campaigns = start.store.local().campaigns().await.map_err(failed)?;
-    let campaign = campaigns.into_iter().find(|c| Some(c.id) == id);
+    let may_see = |campaign: &Campaign| match campaign.project_id {
+        Some(project_id) => start.access.allows(project_id),
+        None => !start.is_limited(),
+    };
+    let mut campaigns = campaigns.into_iter();
+    let campaign = campaigns.find(|c| Some(c.id) == id && may_see(c));
     if id.is_some() && campaign.is_none() {
         let layout = start.layout;
         let missing = page(StatusCode::NOT_FOUND, MissingPage { layout });
@@ -368,18 +400,18 @@ async fn prepare<M: WebModel>(
             source: c.source.name(),
             state: c.state(today),
             dates: dates_text(c),
-            property: c.project_name.clone(),
+            project: c.project_name.clone(),
             card_shown: projects
                 .iter()
-                .any(|p| Some(p.id) == c.project_id && p.status.name() == "Available"),
+                .any(|p| Some(p.id) == c.project_id && p.is_available()),
             link: link_of(&app.public_url, &start.layout.slug, &c.code),
             local_link: app.public_url.starts_with("http://"),
             demo: c.demo,
         }),
+        projects: choices(projects, campaign.as_ref()),
         layout: start.layout,
         form,
         sources: Source::ALL,
-        projects: choices(&projects, campaign.as_ref()),
         errors: vec![],
         saved: false,
     };

@@ -214,7 +214,7 @@ impl Report {
             "Status",
             "Start",
             "End",
-            "Property",
+            "Project",
             "Demo data",
             "Chats started",
             "Leads with a phone number",
@@ -270,7 +270,7 @@ fn empty_after(name: &str) -> Vec<String> {
 
 /// One cell, in quotes. A spreadsheet runs a cell that starts with = + - or @ as a
 /// formula, so those get a ' in front, which makes them plain text.
-fn csv_cell(text: &str) -> String {
+pub fn csv_cell(text: &str) -> String {
     let first = text.trim_start().chars().next();
     let formula =
         first.is_some_and(|c| "=+-@＝＋－＠|%".contains(c)) || text.starts_with(['\t', '\r', '\n']);

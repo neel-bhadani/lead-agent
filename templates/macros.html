@@ -28,7 +28,7 @@
     <tr>
       <td class="title"><a class="name" href="/dashboard/leads/{{ visit.lead_id }}">{{ visit.name }}</a></td>
       <td data-label="Phone">{% call phone(visit.phone) %}{% endcall %}</td>
-      <td data-label="Project">{{ visit.project_name }}{% if let Some(problem) = visit.problem %} <span class="badge attention">{{ problem }}</span>{% endif %}{% if let Some(list) = visit.other_list %} <span class="badge">{{ list }}</span>{% endif %}{% if let Some(note) = visit.not_booked %} <span class="badge attention">{{ note }}</span>{% endif %}</td>
+      <td data-label="Project"><span>{{ visit.project_name }}<br><small class="muted">{{ visit.unit }}</small>{% if let Some(problem) = visit.problem %} <span class="badge attention">{{ problem }}</span>{% endif %}{% if let Some(list) = visit.other_list %} <span class="badge">{{ list }}</span>{% endif %}{% if let Some(note) = visit.not_booked %} <span class="badge attention">{{ note }}</span>{% endif %}</span></td>
       <td data-label="Date" class="nowrap">{{ visit.date }}</td>
       <td data-label="Time">{{ visit.time }}</td>
     </tr>
@@ -58,6 +58,20 @@
 </ul>
 {% endmacro %}
 
+{% macro project_filter(action, projects) %}
+{% if projects.len() > 1 %}
+<form class="filters by-project" method="get" action="{{ action }}">
+  <label>Project
+    <select name="project">
+      <option value="">All projects</option>
+      {% for project in projects %}<option value="{{ project.id }}"{% if project.selected %} selected{% endif %}>{{ project.name }}</option>
+      {% endfor %}
+    </select></label>
+  <div class="filter-buttons"><button>Show</button></div>
+</form>
+{% endif %}
+{% endmacro %}
+
 {% macro messages(errors, saved) %}
 {% if saved %}<p class="saved" role="status">Saved</p>{% endif %}
 {% if !errors.is_empty() %}
@@ -83,14 +97,14 @@
 
 {% macro visit_warning(count, link) %}
 {% if count > 0 %}
-<div class="errors" role="alert"><strong>{{ count }} upcoming {% if count == 1 %}visit is{% else %}visits are{% endif %} for a property that is now sold or hidden.</strong>
+<div class="errors" role="alert"><strong>{{ count }} upcoming {% if count == 1 %}visit is{% else %}visits are{% endif %} for something that is now sold out or hidden.</strong>
   <p>Please contact the buyer.{% if link %} <a href="/dashboard/visits">See the visits</a>{% endif %}</p>
 </div>
 {% endif %}
 {% endmacro %}
 
 {% macro other_list_text(connected) %}
-{% if connected %}You are in Connected mode, so your property list now comes from your CRM. These visits were booked for your Built-in properties or for another CRM.{% else %}You are in Built-in mode. These visits were booked for properties from a CRM that is not connected now.{% endif %} The assistant doesn't offer those properties now, and this app doesn't know if they are still for sale. Please check each visit with your team.
+{% if connected %}You are in Connected mode, so your project list now comes from your CRM. These visits were booked for your Built-in projects or for another CRM.{% else %}You are in Built-in mode. These visits were booked for projects from a CRM that is not connected now.{% endif %} The assistant doesn't offer those projects now, and this app doesn't know if they are still for sale. Please check each visit with your team.
 {% endmacro %}
 
 {% macro starting_password(new) %}

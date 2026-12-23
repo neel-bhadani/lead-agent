@@ -29,7 +29,7 @@ use crate::connector::{Connector, CrmAccess};
 use crate::dashboard;
 use crate::form::FormData;
 use crate::llm::ChatModel;
-use crate::projects::Availability;
+use crate::projects::for_buyers;
 use crate::settings::Settings;
 use crate::sqlite::{Builder, Database};
 use crate::store::{Contact, LeadStore, NewAlert, Sender, SessionStore, SettingsStore, StoreError};
@@ -38,8 +38,8 @@ use crate::usage::Counted;
 use crate::users::LoginLimits;
 use crate::users_page;
 use crate::{
-    admin_page, campaigns_page, connection_page, login_page, properties_page, sales_page,
-    settings_page, token,
+    admin_page, campaigns_page, connection_page, features_page, import_page, login_page,
+    projects_page, sales_page, settings_page, token, units_page,
 };
 
 /// The `__Host-` start makes browsers insist on HTTPS and this exact website. The
@@ -53,6 +53,8 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024;
 
 /// Many long FAQs in Hindi need much more, because of how forms are sent.
 const MAX_SETTINGS_BYTES: usize = 512 * 1024;
+/// For a CSV file with 500 lines. In a form, letters such as Hindi ones need 9 bytes.
+const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 /// How often we look if there is a new builder that needs a worker.
 const LOOK_FOR_BUILDERS_EVERY: Duration = Duration::from_secs(5);
 /// The alert for somebody who left their details while the AI chat was closed.
@@ -223,21 +225,51 @@ pub fn router<M: WebModel>(app: Arc<App<M>>) -> Router {
             get(campaigns_page::qr::<M>),
         )
         .route(
-            "/dashboard/properties",
-            get(properties_page::list::<M>).post(properties_page::create::<M>),
+            "/dashboard/projects",
+            get(projects_page::list::<M>).post(projects_page::create::<M>),
         )
-        .route("/dashboard/properties/new", get(properties_page::new::<M>))
+        .route("/dashboard/projects/new", get(projects_page::new::<M>))
         .route(
-            "/dashboard/properties/{id}",
-            get(properties_page::edit::<M>).post(properties_page::update::<M>),
-        )
-        .route(
-            "/dashboard/properties/features",
-            get(properties_page::features::<M>).post(properties_page::add_feature::<M>),
+            "/dashboard/projects/import",
+            get(import_page::show::<M>)
+                .post(import_page::preview::<M>)
+                .layer(DefaultBodyLimit::max(MAX_IMPORT_BYTES)),
         )
         .route(
-            "/dashboard/properties/features/{id}",
-            post(properties_page::update_feature::<M>),
+            "/dashboard/projects/import/save",
+            post(import_page::save::<M>).layer(DefaultBodyLimit::max(MAX_IMPORT_BYTES)),
+        )
+        .route(
+            "/dashboard/projects/import/sample.csv",
+            get(import_page::sample::<M>),
+        )
+        .route(
+            "/dashboard/projects/{id}",
+            get(projects_page::show::<M>).post(projects_page::update::<M>),
+        )
+        .route(
+            "/dashboard/projects/{id}/edit",
+            get(projects_page::edit::<M>),
+        )
+        .route(
+            "/dashboard/projects/{id}/units",
+            post(units_page::create::<M>),
+        )
+        .route(
+            "/dashboard/projects/{id}/units/new",
+            get(units_page::new::<M>),
+        )
+        .route(
+            "/dashboard/projects/{id}/units/{unit}",
+            get(units_page::edit::<M>).post(units_page::update::<M>),
+        )
+        .route(
+            "/dashboard/projects/features",
+            get(features_page::show::<M>).post(features_page::add::<M>),
+        )
+        .route(
+            "/dashboard/projects/features/{id}",
+            post(features_page::update::<M>),
         )
         .route(
             "/dashboard/connection",
@@ -268,6 +300,10 @@ pub fn router<M: WebModel>(app: Arc<App<M>>) -> Router {
         .route(
             "/dashboard/users/{id}/switch",
             post(users_page::switch::<M>),
+        )
+        .route(
+            "/dashboard/users/{id}/projects",
+            get(users_page::access::<M>).post(users_page::save_access::<M>),
         )
         .route(
             "/dashboard/users/{id}/password",
@@ -400,7 +436,7 @@ struct ChatPage {
     welcome: String,
     /// The code of a running campaign, or "". A wrong code looks the same as none.
     ad: String,
-    /// The card of the campaign's property as JSON, or "".
+    /// The card of the campaign's project as JSON, or "".
     ad_card: String,
     /// The buyer has an older chat and comes from a new ad, so the card goes below it.
     ad_is_new: bool,
@@ -448,16 +484,17 @@ async fn campaign_of(
     store.local().running_campaign(code, now.date()).await
 }
 
-/// The card of the campaign's property, if it is Available in the list of today's mode.
+/// The card of the campaign's project, if something in it is available in the list of
+/// today's mode.
 async fn ad_card(store: &Connector, campaign: &Campaign) -> Result<Option<Card>, StoreError> {
     let Some(id) = campaign.project_id else {
         return Ok(None);
     };
-    let projects = store.all_projects().await?;
-    let project = projects
-        .iter()
-        .find(|project| project.id == id && project.status == Availability::Available);
-    Ok(project.map(|project| Card::property(project, &[])))
+    let settings = store.settings().await?;
+    let projects = for_buyers(store.all_projects().await?, settings.show_units_left);
+    let project = projects.iter().find(|project| project.id == id);
+    let project = project.and_then(|project| project.only_available());
+    Ok(project.map(|project| Card::project(&project, &[])))
 }
 
 /// Saves which ad the buyer came from. It is only called when they send something, so
@@ -1380,8 +1417,9 @@ mod tests {
             .await;
         site.store
             .run_sql(
-                "INSERT INTO site_visits (builder_id, lead_id, project_id, visit_date, visit_time)
-                 VALUES (1, 2, 1, '2026-12-23', '16:30:00')",
+                "INSERT INTO site_visits
+                     (builder_id, lead_id, project_id, unit_id, visit_date, visit_time)
+                 VALUES (1, 2, 1, 1, '2026-12-23', '16:30:00')",
             )
             .await;
         let cookie = site.log_in(PASSWORD).await.cookie();
@@ -1415,10 +1453,11 @@ mod tests {
             "/leads/1",
             "/visits",
             "/alerts",
-            "/properties",
-            "/properties/new",
-            "/properties/1",
-            "/properties/features",
+            "/projects",
+            "/projects/new",
+            "/projects/1",
+            "/projects/features",
+            "/projects/import",
             "/settings",
             "/connection",
         ] {
@@ -1487,15 +1526,17 @@ mod tests {
 
         let answer: Value = serde_json::from_str(&answer).unwrap();
         let cards = json!([{
-            "card": "property",
+            "card": "project",
             "name": "Demo Green Heights",
             "area": "Baner",
-            "kind": "Flat",
-            "bhk": "2 BHK",
-            "price": "₹85 lakh",
-            "size": null,
+            "kind": "Apartment",
+            "stage": null,
             "possession": null,
-            "features": []
+            "units": [{
+                "name": "2 BHK Flat", "size": null, "price": "from ₹85 lakh", "left": null,
+                "features": []
+            }],
+            "more": 0
         }]);
         assert_eq!(answer["reply"]["cards"], cards);
         let history = site.get("/c/demo-homes/messages", &cookie).await.body;
@@ -1514,7 +1555,7 @@ mod tests {
         let cards = answer["reply"]["cards"].as_array().unwrap();
         assert_eq!(cards[0]["name"], "Demo Lake View");
         assert_eq!(cards[0]["differences"], json!(["In another area: Wakad"]));
-        let price = "₹5 lakh above your budget";
+        let price = "Starts ₹5 lakh above your budget";
         assert_eq!(cards[1]["differences"][1], price);
         // The area that the AI typed is on no card.
         assert!(!answer["reply"]["cards"].to_string().contains("<b>"));
@@ -1632,7 +1673,7 @@ mod tests {
         assert!(!answer.body.contains("<script>"));
         assert_eq!(site.store.settings().await, before);
 
-        for (path, csrf) in [("settings", "wrong"), ("properties", "")] {
+        for (path, csrf) in [("settings", "wrong"), ("projects", "")] {
             let path = format!("/dashboard/{path}");
             let answer = site.submit(&path, &cookie, settings_form(csrf, &[])).await;
             assert_eq!(answer.status, StatusCode::FORBIDDEN);
@@ -1673,11 +1714,11 @@ mod tests {
             ("searchable", "yes"),
         ]);
         let answer = site
-            .submit("/dashboard/properties/features", &cookie, form.clone())
+            .submit("/dashboard/projects/features", &cookie, form.clone())
             .await;
         assert_eq!(answer.status, StatusCode::SEE_OTHER);
         let again = site
-            .submit("/dashboard/properties/features", &cookie, form)
+            .submit("/dashboard/projects/features", &cookie, form)
             .await;
         assert!(again.body.contains("already used"));
         let field = site.store.custom_fields().await.unwrap().pop().unwrap();
@@ -1686,21 +1727,18 @@ mod tests {
         let wrong = encode(&[
             csrf,
             ("name", "demo lake view"),
-            ("status", "Available"),
-            ("kind", "Plot"),
+            ("kind", "Plots"),
             ("area", "Baner"),
-            ("price_lakh", "80"),
         ]);
-        let answer = site.submit("/dashboard/properties", &cookie, wrong).await;
+        let answer = site.submit("/dashboard/projects", &cookie, wrong).await;
         assert!(answer.body.contains("already used"));
-        let wrong = encode(&[csrf, ("name", "Demo X"), ("kind", "Plot"), ("bhk", "2")]);
-        let answer = site.submit("/dashboard/properties", &cookie, wrong).await;
+        let wrong = encode(&[csrf, ("name", "Demo X"), ("stage", "Soon")]);
+        let answer = site.submit("/dashboard/projects", &cookie, wrong).await;
         assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
         for part in [
             "Area is needed",
-            "Price must be",
-            "leave it empty",
-            "Choose a status",
+            "Choose a project type",
+            "Project status must be",
             "Demo X",
         ] {
             assert!(answer.body.contains(part), "{part} is missing");
@@ -1709,33 +1747,62 @@ mod tests {
         let form = encode(&[
             csrf,
             ("name", "Demo Solar Flats"),
+            ("kind", "Apartment"),
+            ("area", "Baner"),
+            ("possession_date", "2027-05-01"),
+        ]);
+        let answer = site.submit("/dashboard/projects", &cookie, form).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER);
+        assert_eq!(
+            answer.headers["location"],
+            "/dashboard/projects/11?saved=true"
+        );
+        // Without a unit type, buyers don't see it yet.
+        let answer = site.say(&visitor, "search").await.body;
+        assert!(!answer.contains("Demo Solar"));
+
+        let units = "/dashboard/projects/11/units";
+        let wrong = encode(&[csrf, ("kind", "Shop"), ("bhk", "2"), ("price_to", "x")]);
+        let answer = site.submit(units, &cookie, wrong).await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+        for part in [
+            "Price from must be",
+            "Price to must be",
+            "Shop has no BHK",
+            "Unit status must be",
+        ] {
+            assert!(answer.body.contains(part), "{part} is missing");
+        }
+        let form = encode(&[
+            csrf,
             ("status", "Available"),
             ("kind", "Flat"),
-            ("area", "Baner"),
             ("bhk", "2"),
-            ("price_lakh", "75"),
+            ("price_from", "75"),
             ("size_sqft", "980"),
-            ("possession_date", "2027-05-01"),
             (&field_input, "yes"),
         ]);
-        let answer = site.submit("/dashboard/properties", &cookie, form).await;
+        let answer = site.submit(units, &cookie, form.clone()).await;
         assert_eq!(answer.status, StatusCode::SEE_OTHER);
+        // The same one again would look the same to a buyer.
+        let twice = site.submit(units, &cookie, form).await;
+        assert!(twice.body.contains("already has a unit type"));
 
         // The buyer sees it at once, cheapest first, with the new feature.
         let answer = site.say(&visitor, "search").await.body;
         let answer: Value = serde_json::from_str(&answer).unwrap();
         let card = &answer["reply"]["cards"][0];
         assert_eq!(card["name"], "Demo Solar Flats");
-        assert_eq!(card["size"], "980 sq ft");
         assert_eq!(card["possession"], "1 May 2027");
-        assert_eq!(card["features"], json!(["Solar <b>panels</b>"]));
+        assert_eq!(card["units"][0]["size"], "980 sq ft");
+        assert_eq!(card["units"][0]["features"], json!(["Solar <b>panels</b>"]));
 
-        for path in ["properties", "properties/11", "properties/features"] {
+        for path in ["projects", "projects/11", "projects/features"] {
             let page = site.get(&format!("/dashboard/{path}"), &cookie).await;
             assert_eq!(page.status, StatusCode::OK);
             assert!(!page.body.contains("<b>panels"), "{path}");
         }
-        let missing = site.get("/dashboard/properties/99", &cookie).await;
+        let missing = site.get("/dashboard/projects/99", &cookie).await;
         assert_eq!(missing.status, StatusCode::NOT_FOUND);
     }
 
@@ -1766,17 +1833,16 @@ mod tests {
             );
         }
 
-        for status in ["Sold", "Hidden"] {
+        for status in ["Sold out", "Hidden"] {
             let form = encode(&[
                 ("csrf", csrf.as_str()),
-                ("name", "Demo Green Heights"),
                 ("status", status),
                 ("kind", "Flat"),
-                ("area", "Baner"),
                 ("bhk", "2"),
-                ("price_lakh", "85"),
+                ("price_from", "85"),
             ]);
-            let answer = site.submit("/dashboard/properties/1", &cookie, form).await;
+            let path = "/dashboard/projects/1/units/1";
+            let answer = site.submit(path, &cookie, form).await;
             assert_eq!(answer.status, StatusCode::SEE_OTHER);
 
             for path in &pages {
@@ -1785,7 +1851,7 @@ mod tests {
                     "{path}"
                 );
             }
-            let list = site.get("/dashboard/properties", &cookie).await.body;
+            let list = site.get("/dashboard/projects/1", &cookie).await.body;
             assert!(list.contains(&format!("<span class=\"badge\">{status}</span>")));
             // Nobody finds it any more, and Confirm is gone.
             let answer = site.say(&booked, "search").await.body;
@@ -1836,22 +1902,20 @@ mod tests {
         let fields = site.store.custom_fields().await.unwrap();
         let garden = fields.iter().find(|f| f.name == "Garden").unwrap();
         let input = format!("field_{}", garden.id);
-        let villa = "/dashboard/properties/7";
+        let villa = "/dashboard/projects/7/units/7";
         let switch = async |on: bool| {
             let mut form = vec![("csrf", csrf.as_str()), ("name", "Garden")];
             form.extend(on.then_some(("active", "yes")));
-            let path = format!("/dashboard/properties/features/{}", garden.id);
+            let path = format!("/dashboard/projects/features/{}", garden.id);
             let answer = site.submit(&path, &cookie, encode(&form)).await;
             assert_eq!(answer.status, StatusCode::SEE_OTHER);
         };
         let save_villa = async || {
             let form = encode(&[
                 ("csrf", csrf.as_str()),
-                ("name", "Demo Orchard Villa"),
                 ("status", "Available"),
                 ("kind", "Villa"),
-                ("area", "Baner"),
-                ("price_lakh", "275"),
+                ("price_from", "275"),
             ]);
             let answer = site.submit(villa, &cookie, form).await;
             assert_eq!(answer.status, StatusCode::SEE_OTHER);
@@ -1866,7 +1930,7 @@ mod tests {
         save_villa().await;
 
         let project = site.store.find_project("Demo Orchard Villa").await;
-        let features = project.unwrap().unwrap().features;
+        let features = project.unwrap().unwrap().units[0].features.clone();
         assert!(features.iter().any(|f| f.field.id == garden.id));
     }
 
@@ -1887,7 +1951,7 @@ mod tests {
         assert!(
             answer
                 .body
-                .contains("The connection works. 6 properties read")
+                .contains("The connection works. 10 unit types in 7 projects read")
         );
         assert!(!site.store.connection().await.unwrap().connected);
 
@@ -1900,39 +1964,35 @@ mod tests {
         );
         assert!(!shown.contains(KEY));
 
-        let list = site.get("/dashboard/properties", &cookie).await.body;
+        let list = site.get("/dashboard/projects", &cookie).await.body;
         assert!(list.contains("Fake Lotus Heights") && list.contains("₹88.45 lakh"));
-        assert!(!list.contains("Demo Green Heights") && !list.contains("Add property"));
+        assert!(!list.contains("Demo Green Heights") && !list.contains("Add project"));
         let id = site.store.all_projects().await.unwrap()[0].id;
-        let path = format!("/dashboard/properties/{id}");
-        let edit = site.get(&path, &cookie).await.body;
-        assert!(edit.contains("<fieldset disabled>") && !edit.contains("Save property"));
+        let path = format!("/dashboard/projects/{id}");
+        let shown = site.get(&path, &cookie).await.body;
+        assert!(shown.contains("Copied from your CRM") && !shown.contains("Edit"));
         for path in [
             path.as_str(),
-            "/dashboard/properties",
-            "/dashboard/properties/1",
+            &format!("{path}/units"),
+            &format!("{path}/units/1"),
+            "/dashboard/projects",
+            "/dashboard/projects/1",
+            "/dashboard/projects/import",
+            "/dashboard/projects/import/save",
         ] {
             let form = encode(&[
                 ("csrf", csrf.as_str()),
                 ("name", "Changed"),
-                ("status", "Available"),
-                ("kind", "Plot"),
+                ("kind", "Plots"),
                 ("area", "Baner"),
-                ("price_lakh", "1"),
+                ("csv", "x"),
             ]);
             let answer = site.submit(path, &cookie, form).await;
             assert_eq!(answer.status, StatusCode::FORBIDDEN);
         }
 
         // Every page says which mode is on.
-        for path in [
-            "",
-            "/leads",
-            "/visits",
-            "/alerts",
-            "/properties",
-            "/settings",
-        ] {
+        for path in ["", "/leads", "/visits", "/alerts", "/projects", "/settings"] {
             let shown = site.get(&format!("/dashboard{path}"), &cookie).await.body;
             assert!(shown.contains("Mode: </span>Connected</span>"), "{path}");
         }

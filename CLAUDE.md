@@ -64,9 +64,13 @@ The agent and tools must not know which mode is used. All data goes through inte
 - A person marks a lead as Sold in the dashboard and chooses the property. The AI can never mark a sale.
 - The builder can type in the ad spend to see cost per lead and cost per visit.
 
+### Before step 11: projects and unit types (done)
+- One builder has many projects of different types, and each project has many unit types.
+- Projects pages, CSV import, staff access per project, filters by project, and sales with a unit type.
+
 ### Step 11: ad drafts
-- Add an optional RERA number to properties and to the CRM field mapping.
-- The AI writes ad text from stored property details only.
+- Projects already have an optional RERA number. Add it to the CRM field mapping.
+- The AI writes ad text from stored project details only.
 - A person must approve it.
 - Warn if the RERA number is missing.
 
@@ -96,11 +100,15 @@ The agent and tools must not know which mode is used. All data goes through inte
 - App::site(builder_id) in src/web.rs keeps one BuilderSite per builder: its own Connector, ChatService, limits and queue worker. So a slow CRM or a busy builder only holds up itself.
 - Builder 1 is Demo Homes, which got all data from before step 9. Demo Villas is the second fake builder. A builder's name in the settings falls back to builders.name.
 - src/campaign_tests.rs has the tests for campaigns, sales and the report.
+- src/project_tests.rs has the tests for the project pages, the import, units left, staff access and the move of old data.
 - src/isolation.rs has the tests between two builders. A new route, tool or table must be added there, or a test fails.
 
 ## Users and login
 - src/users.rs has the roles, password rules and login limits. src/login_page.rs has /login, /logout, /password and the cookie __Host-login (8 hours; the database has only its hash). Passwords use Argon2.
-- Every dashboard page starts with start(app, cookies, Role, ..) and every form with check_form(app, cookies, Role, csrf). Role is the lowest role that may use it: Staff for leads, visits, alerts, sales and looking at properties and campaigns, Owner for everything else and every change to a property.
+- Every dashboard page starts with start(app, cookies, Role, ..) and every form with check_form(app, cookies, Role, csrf). Role is the lowest role that may use it: Staff for leads, visits, alerts, sales and looking at projects and campaigns, Owner for everything else and every change to a project.
+- Sales staff see all projects, or only chosen ones (Access in src/users.rs, users.all_projects and user_projects). Owners always see all. The page is /dashboard/users/{id}/projects.
+- Access is applied in one place: Start in src/dashboard.rs loads only what the person may see. A new page must take its projects, leads, visits and alerts from Start, never straight from the store. Forms check it too.
+- Staff with chosen projects see leads that have to do with one of them, but only the visits, alerts and sales of their own projects. Leads and campaigns without a project are only for owners and staff with all projects. A chat may still mention other projects.
 - An admin has no builder, so no dashboard page opens for them. src/admin_page.rs shows only numbers and the list of owners.
 - A new person gets a starting password, shown once. A starting or reset password must be changed at the next login, before anything opens. Nothing is emailed. An owner resets it on Users, the admin resets it for owners.
 - Every reset is saved in password_resets in the same transaction, with the date and who did it (admin or owner). Owners see the list on Users. Never change or remove these rows.
@@ -111,21 +119,25 @@ The agent and tools must not know which mode is used. All data goes through inte
 - src/campaigns.rs has the types, the report's sums, the CSV file and the QR code. src/campaigns_page.rs has the pages, src/sqlite/campaigns.rs the SQL.
 - The link is /c/name?ad=code. The code is random and never changes, because it may be printed. PUBLIC_URL in .env is the address in the link; never take it from the request.
 - A campaign runs if it is active and today is within its dates. For any other code the page must be exactly the normal chat page.
-- The page shows the card of the campaign's property first (data-ad-card), only while it is Available in today's list. The AI gets the property's name as ad_property and nothing else about the campaign.
+- The page shows the card of the campaign's project first (data-ad-card), only while something in it is Available in today's list. The AI gets the project's name as ad_project and nothing else about the campaign.
+- If the buyer asks about the ad's project and gave no area, note_interest in src/tools.rs saves the project's area on the lead.
 - The page sends the code with POST /session, so with a message. Opening a link saves nothing: no lead, no campaign, no usage.
 - lead_campaigns has the first and the latest campaign of a lead. The first one is only set if the lead had no message and no phone number before. Without it the lead is Direct, also if they come back from an ad later. The report counts the first one.
 - The report counts leads by the day they first came, with all their visits and sales. Chats are leads with a buyer message, visits are booked ones, sales are those not undone. Cost per lead is the ad spend divided by leads with a phone number. Costs are "-" for a count of zero, and if the dates cover only a part of the campaign.
+- With a project chosen, only its leads, visits and sales count, and campaigns for other projects have no costs.
 - Only owners get money into a page or the CSV file (spend and costs). Staff see the rest, but can't add or change campaigns.
 - CSV cells that a spreadsheet could read as a formula get a ' in front (csv_cell). Every new column must go through it.
 
 ## Sales
 - src/sales_page.rs has the form on the lead page, for staff and owners. Sales are not in LeadStore and there is no tool, so the AI can't mark or see one. Keep it that way.
 - A lead has one sale at a time. An undone sale stays in the table with who marked and undid it. Never delete one.
-- A sale changes no property and sends nothing to a CRM. The page says what to update by hand.
+- A sale has a project and a unit type. If the units left are known, the page asks first if they go down by one, and saves nothing before the answer. At 0 the unit type becomes Sold out. Undoing the sale gives the unit back.
+- In Connected mode a sale changes no units and sends nothing to a CRM. The page says to update the CRM by hand.
 
 ## Demo data
-- src/sqlite/demo.rs adds 3 fake campaigns with leads, visits and sales, only for Demo Homes and Demo Villas. Rows have demo = 1 in campaigns and leads, and pages show "Demo data". It writes no crm_queue rows, and the leads don't count for the monthly limit.
-- Removing it deletes only those rows. A real lead that used a demo link stays and becomes Direct.
+- src/sqlite/demo.rs adds fake projects and 3 fake campaigns with leads, visits and sales, only for Demo Homes and Demo Villas. Rows have demo = 1 in projects, campaigns and leads, and pages show "Demo data". It writes no crm_queue rows, and the leads don't count for the monthly limit.
+- The demo projects are in the Built-in list, so they don't show in Connected mode.
+- Removing it deletes only those rows. A demo project that a real lead has to do with is hidden instead. A real lead that used a demo link stays and becomes Direct.
 
 ## Limits
 - Each builder has their own limits, set by the platform admin: builders.monthly_leads for new chats and monthly_ai_calls for requests to the AI. The defaults are 200 and 5,000 (DEFAULT_MONTHLY_LEADS in src/sqlite/platform.rs).
@@ -146,7 +158,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - The page, or the start of the terminal chat, says that this is an AI assistant, so the AI doesn't repeat it. Every new channel must say it too.
 
 ## Tools and data
-- The tools are get_lead, search_projects, list_properties, get_project, save_requirements, save_contact, save_answer, propose_site_visit, book_site_visit and alert_human. There is no send_message tool: the AI's reply is the message.
+- The tools are get_lead, search_projects, list_projects, get_project, save_requirements, save_contact, save_answer, propose_site_visit, book_site_visit and alert_human. There is no send_message tool: the AI's reply is the message.
 - src/tools.rs has the tools and their checks. src/store.rs has the LeadStore and SessionStore traits and plain types. SQL is only in src/sqlite.rs and src/sqlite/ (and in src/fake_crm.rs, which is a separate app).
 - The lead id comes from our code. Never add a lead id to a tool's inputs.
 - [tool] and [ALERT] lines have only the lead number, the tool or reason, and the result. Never print names, phones, tool inputs or alert summaries there, and never put an input into a tool's error text.
@@ -155,11 +167,11 @@ The agent and tools must not know which mode is used. All data goes through inte
 
 ## Booking a visit
 - The buyer confirms once, as the last step: details, then name and phone, then the visit card, then the yes.
-- propose_site_visit checks the project, date (from tomorrow), the builder's visit days, hours and holidays, and that a name and phone are saved. It saves one pending visit per lead. A new proposal replaces the old one. Nothing is booked.
+- propose_site_visit checks the project, the unit type (it must be named if the project has several), the date (from tomorrow), the builder's visit days, hours and holidays, and that a name and phone are saved. It saves one pending visit per lead. A new proposal replaces the old one. Nothing is booked.
 - book_site_visit has no inputs. It books the pending visit only if it is under 24 hours old, a reply was sent after it, the buyer wrote again after that reply, and a name and phone are saved. Settings are checked again.
 - The Confirm button never depends on the AI: Agent::handle calls Toolbox::confirm first. If the message is exactly confirm_text of the pending visit, Rust books it with the same rules and writes the reply itself. static/chat.js must send the same text. A second click gives the same reply and books nothing new.
 - A yes in the buyer's own words still goes through the AI and book_site_visit. Both use book_pending.
-- When a visit is proposed, a missing type or BHK in the buyer's requirements is filled in from the chosen property.
+- When a visit is proposed, a missing type or BHK in the buyer's requirements is filled in from the chosen unit type.
 - is_unclear in src/tools.rs refuses a booking when the buyer's message is a question or shows doubt. It only knows English, Hindi and Hindi in English letters. For everything else the AI decides if a message means yes, so the card shows exactly what will be booked.
 - A lead can have one upcoming visit per project. Changes to a booked visit go to a salesperson.
 
@@ -172,7 +184,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - src/chat.rs (ChatService) handles messages for any channel: length, 10 messages per minute, one at a time, a 90 second limit and friendly errors. It knows nothing about HTTP. WhatsApp must use it too.
 - src/web.rs has the routes and cookies. src/dashboard.rs has the dashboard pages.
 - The builder name and main colour come from the settings. CSS uses var(--main) from /c/name/brand.css or /dashboard/brand.css.
-- src/cards.rs has the cards. Card::add shows each property once per reply and drops closest options when there are real results. They are built from the database, never from the AI's text, and saved with the reply. Confirm and Change send a normal buyer message.
+- src/cards.rs has the cards. Card::add shows each project once per reply and drops closest options when there are real results. They are built from the database, never from the AI's text, and saved with the reply. Confirm and Change send a normal buyer message.
 - The lead comes only from the cookie, in current_lead in src/web.rs. The database keeps only a hash of the cookie. Each builder's link has its own cookie, __Host-chat-{builder id}, so one browser is a separate lead for each builder.
 - The page calls POST /c/name/session before each message. A new browser gets its lead then, so opening the page alone creates no lead.
 - New visitors are limited to 30 per minute for each builder.
@@ -192,28 +204,38 @@ The agent and tools must not know which mode is used. All data goes through inte
 - The page always shows "AI assistant", whatever the builder writes as agent name or welcome message.
 - save_answer saves a buyer's answer to a builder's question in lead_answers, together with the question's text. A changed question is a new question, and the old answer stays on the lead page. Answers that mention caste or religion are refused.
 
-## Properties
-- src/projects.rs has the property types, custom fields and search rules. src/properties_page.rs has the pages.
+## Projects and unit types
+- src/projects.rs has Project, Unit (a unit type, never one flat), ProjectType, Kind, Stage, the custom fields and the search rules. Pages: src/projects_page.rs, src/units_page.rs, src/features_page.rs and src/import_page.rs.
+- Tables: projects, units, unit_fields, lead_projects (projects a lead has asked about), user_projects. A visit, a pending visit and a sale have project_id and unit_id. A foreign key checks that the unit belongs to that project. A list of single flats can be added later as a table below units.
 - None means unknown: the AI gets null and must say it doesn't have the detail.
-- BHK is only for flats and villas. Searching for those needs it; other types never do.
-- Custom fields are text, number, yes_no or list. The type can't change later. Only searchable fields can be used in search_projects. A property without a value never matches a search for it.
-- Cards show up to 4 custom features, the ones the buyer asked for first.
-- A property is Available, Sold or Hidden. Search, proposals and bookings only accept Available ones, and book_visit checks it again in its transaction.
-- get_project says that a Sold one is sold and returns up to 3 similar available ones (similar in src/projects.rs). They have the same BHK; another BHK is only offered if nothing else fits, with a note that the AI must say so.
-- Prices and budgets are exact rupees (price_rupees, budget_rupees), never rounded. The AI sees them as text from price_text, such as "₹88.45 lakh". Our own form uses lakh, with decimals.
+- A project is Active or Hidden, and a unit type is Available, Sold out or Hidden. Search, proposals and bookings only accept Available ones in Active projects, and book_visit checks it again in its transaction.
+- BHK is only for homes (flat, house, villa, row house). Tools, pages and the import refuse or ignore it for other types, and the AI is never told to ask for it.
+- Prices are "from" prices: price_from, with an optional price_to. The AI may never promise a unit, a floor or a final price.
+- units_left goes to buyers and the AI only if the owner turns on show_units_left in Settings (Project::for_buyers). 0 units left always means Sold out.
+- Two unit types of one project can't look the same to a buyer. "Copy unit type" only opens a filled in form.
+- Custom fields belong to unit types: text, number, yes_no or list. The type can't change later. Only searchable fields can be used in search_projects. A unit type without a value never matches a search for it.
+- A field with active = false is used nowhere: not by the AI, search, cards or the form. Its values stay in unit_fields, also when the unit type is saved.
+- Projects, unit types and fields can't be deleted, only hidden or switched off.
+
+### Search and replies
+- search_projects returns one entry and one card per project, with its matching unit types. Cards show up to 4 custom features, the ones the buyer asked for first.
+- get_project takes an optional unit type. If something is sold out it returns other_unit_types_here first (same project), then up to 3 similar_available ones from other projects.
+- Prices and budgets are exact rupees, never rounded. The AI sees them as text, such as "from ₹88.45 lakh". Our own form uses lakh, with decimals.
 - src/money.rs reads budgets such as 90L, 8845000, 90,00,000 or 1.2 cr. The AI sends the buyer's own words and never converts them. A small number alone ("90") is unclear, so the AI asks "Is that 90 lakh?" and never asks for a whole number.
-- If nothing matches, search_projects returns up to 3 closest_options with their differences (Search::closest in src/projects.rs). Another type, a price more than 15% over the budget or another BHK is only used if there is nothing better. The cards show the differences too.
+- If nothing matches, search_projects returns up to 3 closest_options with their differences (Search::closest). Another type, a price more than 15% over the budget or another BHK is only used if there is nothing better. The cards show the differences too.
 - Say "in other areas". Never call an area nearby unless locations or faqs say so.
-- get_project always returns property_status, so the AI never has to guess if a property is gone.
 - After two buyer messages in a row without a match (leads.failed_searches), the tool result asks the AI to offer a call.
-- list_properties needs no details, but can be limited by type, area and BHK. It returns 5 Available properties at a time, cheapest first, the total, and the areas and types. leads.list_start, list_filter and list_message remember what the buyer saw, and a list whose reply failed is shown again.
-- get_project also finds a property by part of its name; propose_site_visit needs the full name.
-- A Hidden one gives the AI the same error as a name that doesn't exist. Never put its name in the prompt, a tool result or an error. visit_json removes it from the buyer's own visits.
-- Lead::pending_visit leaves out a visit whose property is no longer available. recent_proposal includes it, only to explain the refusal.
-- Upcoming visits for Sold or Hidden properties show a warning on Overview, Visits and the lead page. It is worked out on each page load, not saved.
-- Visit::list says which list a visit's property is in. Only for PropertyList::Current is Sold or Hidden a problem (Visit::problem). Visits for properties of the other mode are shown apart, because this app doesn't know if those are still for sale. Never call them sold or hidden, except "marked Sold there" for the builder's own list.
-- A field with active = false is used nowhere: not by the AI, search, cards or the property form. Its values stay in project_fields, also when the property is saved.
-- Properties and fields can't be deleted, only hidden or switched off.
+- list_projects needs no details, but can be limited by type, area and BHK. It returns 5 projects at a time, the total, and the areas and types. leads.list_start, list_filter and list_message remember what the buyer saw, and a list whose reply failed is shown again.
+- get_project also finds a project by part of its name; propose_site_visit needs the full name.
+- A Hidden project or unit type gives the AI the same error as a name that doesn't exist. Never put its name in the prompt, a tool result or an error. visit_json removes it from the buyer's own visits.
+- Lead::pending_visit leaves out a visit whose unit type is no longer available. recent_proposal includes it, only to explain the refusal.
+- Upcoming visits for something Sold out or Hidden show a warning on Overview, Visits and the lead page. It is worked out on each page load, not saved.
+- Visit::list says which list a visit's project is in. Only for the current list is Sold out or Hidden a problem (Visit::problem). Visits for projects of the other mode are shown apart, because this app doesn't know if those are still for sale.
+
+### CSV import
+- src/import.rs reads the file, src/import_page.rs has the pages. One line is one unit type, and lines with the same project name are one project. A project that is already there only gets new unit types; its details don't change.
+- One mistake refuses the whole file, with line numbers. At most 500 lines.
+- Nothing is saved before the owner confirms the preview. The save reads the file again, and shows a new preview if the result is not what the owner saw (the plan field).
 - src/form.rs reads forms with repeated inputs.
 
 ## CRM connection
@@ -222,7 +244,9 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Each builder has their own CRM key, typed on the Connection page and sent as "Authorization: Bearer". It is saved encrypted (src/secrets.rs) with MASTER_KEY from .env, tied to the builder and the CRM's server, so it can't be used for another builder or address. Never show it, log it or put it in Connection. Without MASTER_KEY no key can be saved or used. If MASTER_KEY is lost, keys must be typed again.
 - CRM_API_KEY from before step 9 is taken over once for Demo Homes on start, if that builder has a CRM address. Then it can be removed from .env.
 - src/address.rs: https with a host name only. Private and internal addresses are refused, also after the DNS lookup (PublicOnly), and only the checked addresses are used. DEV_MODE=on allows http for localhost, for the fake CRM. Never switch it on for real use. No redirects, no proxy, 5 seconds to connect and 10 seconds per request.
-- crm_connection has one row per builder. Its source is empty in Built-in mode, or the CRM address. projects.source says which mode a property belongs to, so own properties come back after switching. A builder's leads and visits are shared by both modes.
+- crm_connection has one row per builder. Its source is empty in Built-in mode, or the CRM address. projects.source says which mode a project belongs to, so own projects come back after switching. A builder's leads and visits are shared by both modes.
+- One CRM item is one unit type. With the optional mapping "Project name", items with the same name become one project ("Project type" and "Units left" are optional too). Without it each item is its own project.
+- units.crm_id finds a unit type again at each sync, so visits and sales stay with it, also if its project changes. Staff access must then be chosen again.
 - Properties are copied every 5 minutes and with "Sync now". A property that is gone from the CRM becomes Hidden. An unknown status word is Hidden too. If nothing can be read, the old copies stay. CRM lists with several pages are refused, not half copied.
 - Changes to leads, visits and alerts are saved with a crm_queue row in the same transaction, and sent in order per lead. Only changes made in Connected mode are sent.
 - Every row has one request_id, sent as Idempotency-Key. The exact request is frozen while the CRM may already have it (CrmError::may_have_saved). A CRM must support this header, or a lost answer can create a duplicate.
@@ -238,7 +262,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 ## Database
 - SQLite with sqlx. DATABASE_URL is in .env; the default is sqlite://lead-agent.db.
 - Migrations are in migrations/ and run on start. Never edit one that has already run; add a new file.
-- Database::seed adds the two fake builders' leads and projects on start. Each group is added once (seeds table), so a renamed property doesn't come back. Lead 1 is for the terminal chat only.
+- Database::seed adds the two fake builders' leads and projects on start. Each group is added once (seeds table), so a renamed project doesn't come back. Lead 1 is for the terminal chat only.
 - All dates and times are India time.
 - Tests use a temporary database, never lead-agent.db.
 
@@ -246,6 +270,6 @@ The agent and tools must not know which mode is used. All data goes through inte
 - cargo run: terminal chat of Demo Homes
 - cargo run -- web: web chats and dashboard
 - cargo run -- create-admin: adds a platform admin, or gives one a new password, without showing it
-- cargo run -- demo-data add: fake campaigns, leads, visits and sales for Demo Homes. "demo-data remove" removes them. Add demo-villas at the end for the other builder
+- cargo run -- demo-data add: fake projects, campaigns, leads, visits and sales for Demo Homes. "demo-data remove" removes them. Add demo-villas at the end for the other builder
 - cargo run -- fake-crm: the fake CRM for testing, needs FAKE_CRM_API_KEY
 - cargo run -- report demo-villas: (without a name: Demo Homes) prints leads, visits and alerts, without names and phones from the contact details

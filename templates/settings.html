@@ -30,6 +30,7 @@
       <label>Locations <span class="hint">Where you build, one per line</span> <textarea name="locations">{{ form.locations }}</textarea></label>
       <label class="wide">Buyer questions <span class="hint">Extra questions to ask when it fits the chat, one per line. Answers are shown on the lead page.</span>
         <textarea name="buyer_questions">{{ form.buyer_questions }}</textarea></label>
+      <label class="wide check"><input type="checkbox" name="show_units_left" value="yes"{% if form.show_units_left %} checked{% endif %}> Tell buyers how many units are left</label>
     </div>
   </fieldset>
 

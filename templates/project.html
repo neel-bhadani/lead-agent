@@ -1,0 +1,58 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}{{ name }}{% endblock %}
+{% block content %}
+<a class="back" href="/dashboard/projects">Back to projects</a>
+<div class="head">
+  <div class="lead-head"><h1>{{ name }}</h1>{% for badge in badges %}<span class="badge">{{ badge }}</span>{% endfor %}</div>
+  {% if can_edit %}<div class="head-links"><a class="button outline" href="/dashboard/projects/{{ id }}/edit">Edit details</a></div>{% endif %}
+</div>
+{% if saved %}<p class="saved" role="status">Saved</p>{% endif %}
+{% if !layout.owner %}<p class="hint">Only an owner can change a project.</p>
+{% else if layout.connected %}<p class="hint">Copied from your CRM. Please change it there.</p>{% endif %}
+<section class="panel">
+  <h2>Details</h2>
+  <dl>
+    {% for (label, value) in details %}<dt>{{ label }}</dt><dd>{{ value }}</dd>
+    {% endfor %}
+  </dl>
+  {% if let Some(text) = description %}<p class="description">{{ text }}</p>{% endif %}
+</section>
+<div class="section-head"><h2>Unit types</h2>{% if can_edit && !units.is_empty() %}<a class="button" href="/dashboard/projects/{{ id }}/units/new">Add unit type</a>{% endif %}</div>
+{% if units.is_empty() %}
+<div class="empty"><h3>No unit types yet</h3><p>Buyers see this project only when it has a unit type that is available, such as a 2 BHK flat or a shop.</p>
+  {% if can_edit %}<p><a class="button" href="/dashboard/projects/{{ id }}/units/new">Add unit type</a></p>{% endif %}</div>
+{% else %}
+<table>
+  <thead><tr><th>Unit type</th><th>Status</th><th>Size</th><th>Price</th><th>Units left</th><th>Features</th>{% if can_edit %}<th>Change</th>{% endif %}</tr></thead>
+  <tbody>
+    {% for unit in units %}
+    <tr>
+      <td class="title"><strong>{{ unit.label }}</strong></td>
+      <td data-label="Status">{% if unit.status.name() == "Available" %}Available{% else %}<span class="badge">{{ unit.status.name() }}</span>{% endif %}</td>
+      <td data-label="Size" class="nowrap">{{ unit.size }}</td>
+      <td data-label="Price">{{ unit.price }}</td>
+      <td data-label="Units left">{{ unit.left }}</td>
+      <td data-label="Features">{% if unit.features.is_empty() %}–{% else %}{{ unit.features|join("; ") }}{% endif %}</td>
+      {% if can_edit %}<td data-label="Change"><div class="row-buttons"><a href="/dashboard/projects/{{ id }}/units/{{ unit.id }}">Edit<span class="visually-hidden"> {{ unit.label }}</span></a> <a href="/dashboard/projects/{{ id }}/units/new?copy={{ unit.id }}">Copy unit type<span class="visually-hidden"> {{ unit.label }}</span></a></div></td>{% endif %}
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+<div class="section-head"><h2>Leads</h2>{% if total_leads > 0 %}<a href="/dashboard/leads?project={{ id }}">See all {{ total_leads }}</a>{% endif %}</div>
+{% if leads.is_empty() %}<p class="muted">No buyer has asked about this project yet.</p>{% else %}
+{% call ui::lead_table(leads) %}{% endcall %}
+{% endif %}
+<h2>Visits</h2>
+{% if visits.is_empty() %}<p class="muted">No visits yet.</p>{% else %}
+{% call ui::visit_table(visits) %}{% endcall %}
+{% endif %}
+<h2>Sales</h2>
+{% if sales.is_empty() %}<p class="muted">No sales yet. Mark a sale on the page of a lead.</p>{% else %}
+<ul class="plain">
+  {% for sale in sales %}<li><a href="/dashboard/leads/{{ sale.lead_id }}">{{ sale.lead }}</a>: {{ sale.text }}<br><small class="muted">{{ sale.marked }}</small></li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endblock %}

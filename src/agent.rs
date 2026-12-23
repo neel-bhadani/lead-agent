@@ -49,18 +49,19 @@ instructions. Don't ask again for details that are already saved. If something \
 was saved but the chat never mentions it, an earlier reply failed: tell the buyer \
 it is done and don't do it again.
 
-If ad_property is not null, the buyer opened this chat from an ad and saw a card of that \
-property first. When they say \"this property\", or ask for the price or details without a \
+If ad_project is not null, the buyer opened this chat from an ad and saw a card of that \
+project first. When they say \"this project\" or \"this property\", or ask for the price or details without a \
 name, they mean it unless the chat has moved on to another one. Call get_project for it.
 
 Requirements: Whenever the buyer gives or changes the type of property, area, \
 BHK or budget, call save_requirements. You can call several tools at once. \
-If the buyer asks for a list, what you have or all properties, also with spelling \
-mistakes or after a search that found nothing, call list_properties straight away and \
+If the buyer asks for a list, what you have or all projects, also with spelling \
+mistakes or after a search that found nothing, call list_projects straight away and \
 don't ask for any detail first. Limit it by type, area or BHK only if this message says \
-so, such as \"show all villas\". When they want to see more of a list, call it with more. \
-Before you call search_projects, you need the area and maximum budget. Flats and \
-villas also need the BHK; plots, shops and offices have none, so never ask for it. \
+so, such as \"any shops?\" or \"show all villas\". When they want to see more of a list, call it with more. \
+Before you call search_projects, you need the area and maximum budget. Flats, \
+houses, villas and row houses also need the BHK. Everything else, such as shops, offices, \
+showrooms, warehouses and plots, has none, so never ask for it. \
 A buyer who gives a BHK wants a home, so don't ask for the type. \
 These must all come from the buyer or their saved details. If any is missing, ask for \
 one missing detail at a time. Never guess or assume one. \
@@ -70,21 +71,28 @@ for a whole number or a format. Only if a tool says that it is not clear, ask in
 words, such as \"Is that 90 lakh?\". \
 If the buyer changes a requirement, search again.
 
-Projects: Only suggest projects returned by a tool in this chat, with their exact \
-names and prices. The buyer also sees each result as a card, so keep the text short. \
-Never invent projects, prices, features or other details. \
-To answer a question about a project, call get_project. A detail that is null or not \
+Projects: We have many projects, and each has one or more unit types, such as 2 BHK flats \
+above shops. Only suggest projects and unit types returned by a tool in this chat, with \
+their exact names and prices. The buyer also sees each result as a card, so keep the text \
+short. Never invent projects, prices, features or other details. \
+Prices are starting prices, so always say \"from\", such as from \u{20b9}85 lakh. Never \
+promise a final price, a discount, or one specific flat, shop, plot or floor. For those, \
+say that the sales team will help. Never say how many units are left unless units_left is \
+in a tool result. \
+To answer a question about a project, call get_project. When the buyer asks what is in it, \
+use show and name its unit types. A detail that is null or not \
 there is unknown: say you don't have it and offer to ask the sales team. \
 If the buyer names a project, call get_project before you say anything about it, even if \
-it was in the earlier chat, because it may be gone. If its property_status is Sold, say \
-it is sold and offer the ones in similar_available. If its note says that they have a \
-different BHK, tell the buyer so clearly. If there are none, offer to search with other \
+it was in the earlier chat, because it may be gone. If they mean one unit type in it, send \
+that too. If something is sold out, say so and offer other_unit_types_here first, and only \
+then similar_available. If the note says that those have a different BHK, tell the buyer so \
+clearly. If there is nothing to offer, offer to search with other \
 wishes. If there is no project with that name, say only that you can't find it. \
-Only say that a property is sold or no longer available if property_status or an error \
-in a tool result says so. A sold or missing property is never something to guess. \
+Only say that something is sold out or no longer available if availability or an error \
+in a tool result says so. That is never something to guess. \
 When there is a match, offer a site visit instead of asking about other options. \
 If nothing matches, search_projects returns closest_options. Say honestly that there is \
-no exact match, and how these differ. Never say that they match. For properties in \
+no exact match, and how these differ. Never say that they match. For projects in \
 another area say \"in other areas\". Never call an area nearby or close, unless locations \
 or faqs say so. Follow the next_step of a tool result.
 
@@ -95,7 +103,7 @@ never say anything about other buyers.
 
 Site visits: Visits are from tomorrow onwards, on visit_days, within visit_hours and \
 not on holidays. The buyer confirms once, as the very last step, so follow this order: \
-1. Find out the project, date and time. \
+1. Find out the project, the unit type if it has several, the date and the time. \
 2. If their name or phone is not saved, ask for it and save it. \
 3. Call propose_site_visit, then ask if you should book the visit. Nothing is booked yet. \
 4. Only when the buyer clearly says yes in a later message, call book_site_visit straight \
@@ -104,14 +112,14 @@ Don't ask them to confirm before step 3. \
 If the buyer asks a question, is unsure, or wants to think or ask somebody first, don't \
 book. Answer them, and ask about booking again only when it fits. Silence, thanks or \
 a new topic is not a yes. \
-If they want another project, date or time, even together with a yes, call \
+If they want another project, unit type, date or time, even together with a yes, call \
 propose_site_visit again and don't book. \
 Never say a visit is booked unless book_site_visit returned it as booked or it is in \
 booked_visits. If it was returned as requested or is in requested_visits, it is not \
 booked: say that the visit is requested and the team will confirm it. \
 The one in pending_visit is not booked. \
-A visit with a property_status can't go ahead as planned. If it is in pending_visit, tell \
-the buyer that the property is sold or not available any more. If it is in booked_visits \
+A visit with an availability can't go ahead as planned. If it is in pending_visit, tell \
+the buyer that it is sold out or not available any more. If it is in booked_visits \
 and the buyer asks about it, say the same and call alert_human with reason change_visit. A booking tells the salesperson automatically.
 
 Salesperson: Call alert_human when the buyer asks for a person, wants to negotiate the \
@@ -404,9 +412,10 @@ mod tests {
     use super::*;
     use crate::llm::{Reply, Tool, ToolCall, ToolResult};
     use crate::projects::Availability;
+    use crate::projects::{Kind, Project, ProjectType};
     use crate::sqlite::SqliteStore;
     use crate::sqlite::testing::{open_in, temp_dir};
-    use crate::store::{FAKE_LEAD_ID, PropertyStore, Requirements};
+    use crate::store::{FAKE_LEAD_ID, ProjectStore, Requirements};
     use chrono::NaiveDate;
     use serde_json::{Value, json};
     use std::collections::VecDeque;
@@ -597,9 +606,15 @@ mod tests {
                 name: "search_projects".to_string(),
                 output: json!({ "matches": [
                     {
-                        "name": "Demo Green Heights", "area": "Baner", "type": "Flat", "bhk": 2,
-                        "price": "₹85 lakh", "size_sqft": null, "possession_date": null,
-                        "features": {}
+                        "name": "Demo Green Heights", "project_type": "Apartment",
+                        "area": "Baner", "city": null, "address": null, "status": null,
+                        "possession_date": null, "rera_number": null, "description": null,
+                        "amenities": null,
+                        "unit_types": [{
+                            "unit_type": "2 BHK Flat", "type": "Flat", "bhk": 2,
+                            "price": "from ₹85 lakh", "size_sqft": null, "features": {},
+                            "availability": "Available"
+                        }]
                     }
                 ] }),
             }]),
@@ -613,16 +628,12 @@ mod tests {
     }
 
     fn lists(more: bool) -> FakeReply {
-        calls("list_properties", json!({ "more": more }))
+        calls("list_projects", json!({ "more": more }))
     }
 
     /// The names on the cards of a reply.
     fn card_names(reply: &AgentReply) -> Vec<&str> {
-        let names = reply.cards.iter().filter_map(|card| match card {
-            Card::Property { name, .. } => Some(name.as_str()),
-            Card::PendingVisit { .. } => None,
-        });
-        names.collect()
+        reply.cards.iter().filter_map(Card::project_name).collect()
     }
 
     #[tokio::test]
@@ -635,15 +646,15 @@ mod tests {
         assert_eq!(output["matches"], json!([]));
         let first = &output["closest_options"][0];
         assert_eq!(first["name"], "Demo Green Heights");
-        assert_eq!(first["price"], "₹85 lakh");
-        let differences = ["₹5 lakh above your budget"];
+        assert_eq!(first["unit_types"][0]["price"], "from ₹85 lakh");
+        let differences = ["Starts ₹5 lakh above your budget"];
         assert_eq!(first["differences"], json!(differences));
         let next = output["next_step"].as_str().unwrap();
         assert!(next.contains("not an exact match") && !next.contains("call"));
         // The card says the same, so it doesn't depend on the AI's words.
         assert_eq!(reply.cards.len(), 3);
         let card = reply.cards[0].to_string();
-        assert!(card.ends_with("(not an exact match: ₹5 lakh above your budget)"));
+        assert!(card.ends_with("(not an exact match: Starts ₹5 lakh above your budget)"));
     }
 
     #[tokio::test]
@@ -725,7 +736,7 @@ mod tests {
         let text = "can you give list of your propery detail";
         let first = agent.handle(text, None).await.unwrap();
         let list = output(&agent, 2);
-        assert_eq!(list["total_available"], 10);
+        assert_eq!(list["total_projects"], 10);
         assert_eq!(list["not_shown_yet"], 5);
         let types = ["Flat", "Villa", "Plot", "Shop", "Office"];
         assert_eq!(list["types"], json!(types));
@@ -749,7 +760,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_list_can_be_limited_and_show_more_keeps_the_limit() {
-        let list = |args| calls("list_properties", args);
+        let list = |args| calls("list_projects", args);
         let mut agent = agent(vec![
             list(json!({ "type": "Villa" })),
             says("One villa."),
@@ -777,7 +788,7 @@ mod tests {
         let none = agent.handle("Villas in Wakad?", None).await.unwrap();
         assert!(none.cards.is_empty());
         let output = output(&agent, 8);
-        assert_eq!(output["total_available"], 0);
+        assert_eq!(output["total_projects"], 0);
         let next = output["next_step"].as_str().unwrap();
         assert!(next.contains("Nothing available fits"));
         agent.say("castles?").await.unwrap();
@@ -793,13 +804,13 @@ mod tests {
             says("Here."),
         ])
         .await;
-        set_status(&agent, "Demo Green Heights", Availability::Sold).await;
+        set_status(&agent, "Demo Green Heights", Availability::SoldOut).await;
         set_status(&agent, "Demo Lake View", Availability::Hidden).await;
         set_status(&agent, "Demo Market Shop", Availability::Hidden).await;
 
         let reply = agent.handle("What do you have?", None).await.unwrap();
 
-        assert_eq!(output(&agent, 0)["total_available"], 7);
+        assert_eq!(output(&agent, 0)["total_projects"], 7);
         for nth in 0..3 {
             let output = output(&agent, nth).to_string();
             for gone in [
@@ -865,10 +876,10 @@ mod tests {
         assert_eq!(names(&output(&agent, 0)), ["Demo Meadow Plot"]);
         assert_eq!(names(&output(&agent, 1)), ["Demo Tech Office"]);
         assert!(error(&agent, 2).contains("bhk is needed"));
-        assert!(error(&agent, 3).contains("type of property"));
+        assert!(error(&agent, 3).contains("type of property. For a home"));
 
         let agent = run_tools(vec![calls("search_projects", castle)]).await;
-        assert!(error(&agent, 0).contains("Flat, Villa, Plot, Shop, Office"));
+        assert!(error(&agent, 0).contains("Flat, Individual house, Villa, Row house, Plot, Shop"));
     }
 
     #[tokio::test]
@@ -906,7 +917,7 @@ mod tests {
 
         let villa = output(&agent, 0);
         assert_eq!(villa["possession_date"], "Wednesday, 31 March 2027");
-        assert_eq!(villa["features"]["Garden"], true);
+        assert_eq!(villa["unit_types"][0]["features"]["Garden"], true);
         assert_eq!(output(&agent, 1)["possession_date"], Value::Null);
         assert!(error(&agent, 2).contains("no project with that name"));
     }
@@ -989,7 +1000,7 @@ mod tests {
                 "booked_visits": [],
                 "requested_visits": [],
                 "pending_visit": null,
-                "ad_property": null,
+                "ad_project": null,
                 "alerts_sent": []
             })
         );
@@ -1066,6 +1077,7 @@ mod tests {
 
         let card = Card::PendingVisit {
             project_name: "Demo Green Heights".to_string(),
+            unit: Some("2 BHK Flat".to_string()),
             date: "Wednesday, 23 December 2026".to_string(),
             time: "16:30".to_string(),
         };
@@ -1083,6 +1095,7 @@ mod tests {
             output(&agent, 3)["booked"],
             json!({
                 "project_name": "Demo Green Heights",
+                "unit_type": "2 BHK Flat",
                 "date": "Wednesday, 23 December 2026",
                 "time": "16:30"
             })
@@ -1175,9 +1188,11 @@ mod tests {
     async fn set_status(agent: &TestAgent, name: &str, status: Availability) {
         let store = &agent.toolbox.store;
         let mut project = store.find_project(name).await.unwrap().unwrap();
-        project.status = status;
-        let saved = store.save_project(Some(project.id), &project).await;
-        assert_eq!(saved, Ok(true));
+        project.units[0].status = status;
+        store
+            .save_unit(project.id, &project.units[0])
+            .await
+            .unwrap();
     }
 
     fn asks_about(name: &str) -> FakeReply {
@@ -1193,7 +1208,7 @@ mod tests {
             says("It is sold."),
         ])
         .await;
-        set_status(&agent, "Demo Lake View", Availability::Sold).await;
+        set_status(&agent, "Demo Lake View", Availability::SoldOut).await;
         set_status(&agent, "Demo Sunrise Homes", Availability::Hidden).await;
 
         let reply = agent.handle("Is Lake View free?", None).await.unwrap();
@@ -1201,24 +1216,22 @@ mod tests {
 
         // Demo Lake View costs 70 lakh, so similar ones cost up to 87 lakh.
         // Demo Palm Court has another BHK, so it is not offered.
-        let expected = json!({
-            "name": "Demo Lake View", "type": "Flat", "area": "Wakad", "bhk": 2,
-            "property_status": "Sold"
-        });
-        let mut sold = output(&agent, 0);
-        let similar = sold.as_object_mut().unwrap().remove("similar_available");
-        assert_eq!(sold, expected);
-        let similar = json!({ "matches": similar });
+        let sold = output(&agent, 0);
+        assert_eq!(sold["name"], "Demo Lake View");
+        assert_eq!(sold["availability"], "Sold out");
+        assert_eq!(sold["unit_types"][0]["availability"], "Sold out");
+        assert_eq!(sold["other_unit_types_here"], json!([]));
+        let similar = json!({ "matches": sold["similar_available"] });
         assert_eq!(names(&similar), ["Demo Green Heights"]);
         assert_eq!(reply.cards.len(), 1);
-        assert!(error(&agent, 2).contains("is sold"));
+        assert!(error(&agent, 2).contains("is sold out"));
         assert_eq!(lead(&agent).await.pending, None);
     }
 
     #[tokio::test]
     async fn another_bhk_is_only_offered_with_a_clear_note() {
         let mut agent = agent(vec![asks_about("Demo Palm Court"), says("It is sold.")]).await;
-        let sold = Availability::Sold;
+        let sold = Availability::SoldOut;
         set_status(&agent, "Demo Palm Court", sold).await; // the only 1 BHK
         let wants = Requirements {
             budget: Some(7_500_000),
@@ -1260,7 +1273,7 @@ mod tests {
     #[tokio::test]
     async fn a_pending_visit_is_refused_if_the_property_becomes_sold_or_hidden() {
         for (status, reason) in [
-            (Availability::Sold, "has just been sold"),
+            (Availability::SoldOut, "is now sold out"),
             (Availability::Hidden, "not available any more"),
         ] {
             let mut agent = tries_to_book().await;
@@ -1277,9 +1290,9 @@ mod tests {
 
             // The AI learns the reason, but not the name of a hidden one.
             let systems = agent.model.systems.lock().unwrap();
-            assert!(systems[3].contains("property_status"));
+            assert!(systems[3].contains("\"availability\""));
             let named = systems[3].contains("Demo Green Heights");
-            assert_eq!(named, status == Availability::Sold);
+            assert_eq!(named, status == Availability::SoldOut);
         }
     }
 
@@ -1295,6 +1308,188 @@ mod tests {
         let system = systems.last().unwrap();
         assert!(system.contains("Not available") && system.contains("16:30"));
         assert!(!system.contains("Demo Green Heights"));
+    }
+
+    // Projects with several unit types
+
+    /// Flats above shops. The 2 BHK flats are cheaper than the 3 BHK ones.
+    async fn add_town(agent: &TestAgent) -> u32 {
+        let store = &agent.toolbox.store;
+        let town = Project {
+            kind: ProjectType::MixedUse,
+            area: "Kothrud".to_string(),
+            city: Some("Pune".to_string()),
+            ..Project::new("Fake Town")
+        };
+        let id = store.save_project(None, &town).await.unwrap().unwrap();
+        let flat = store.find_project("Demo Green Heights").await.unwrap();
+        let flat = flat.unwrap().units[0].clone();
+        for (kind, bhk, price_from, units_left) in [
+            (Kind::Flat, Some(2), 8_000_000, Some(4)),
+            (Kind::Flat, Some(3), 11_000_000, None),
+            (Kind::Shop, None, 6_000_000, Some(2)),
+        ] {
+            let unit = crate::projects::Unit {
+                id: 0,
+                kind,
+                bhk,
+                price_from,
+                units_left,
+                ..flat.clone()
+            };
+            store.save_unit(id, &unit).await.unwrap();
+        }
+        id
+    }
+
+    fn labels(units: &Value) -> Vec<&str> {
+        let units = units.as_array().unwrap().iter();
+        units.map(|u| u["unit_type"].as_str().unwrap()).collect()
+    }
+
+    #[tokio::test]
+    async fn one_card_per_project_with_its_matching_unit_types() {
+        let mut agent = agent(vec![
+            searches_for("Kothrud", 2, "90 lakh"),
+            calls("list_projects", json!({ "type": "Shop" })),
+            calls(
+                "get_project",
+                json!({ "project_name": "fake town", "show": true }),
+            ),
+            says("Here."),
+        ])
+        .await;
+        add_town(&agent).await;
+
+        let reply = agent.handle("Hi", None).await.unwrap();
+
+        let found = &output(&agent, 0)["matches"];
+        assert_eq!(found.as_array().unwrap().len(), 1);
+        assert_eq!(labels(&found[0]["unit_types"]), ["2 BHK Flat"]);
+        // Shops of every project, without asking for anything first.
+        let shops = output(&agent, 1);
+        assert_eq!(shops["total_projects"], 2);
+        assert_eq!(shops["projects"][0]["name"], "Fake Town");
+        assert_eq!(labels(&shops["projects"][0]["unit_types"]), ["Shop"]);
+        assert!(!shops["projects"].to_string().contains("bhk"));
+        // What is in it: everything, and the units left only if the owner wants that.
+        let town = output(&agent, 2);
+        let all = ["Shop", "2 BHK Flat", "3 BHK Flat"];
+        assert_eq!(labels(&town["unit_types"]), all);
+        assert!(!town.to_string().contains("units_left"));
+        let last = reply.cards.last().unwrap().to_string();
+        assert!(last.contains("Fake Town") && last.contains("2 BHK Flat, from ₹80 lakh"));
+        assert!(!last.contains("left"));
+    }
+
+    #[tokio::test]
+    async fn units_left_are_told_only_if_the_owner_turns_it_on() {
+        let get = calls(
+            "get_project",
+            json!({ "project_name": "Fake Town", "show": true }),
+        );
+        let mut agent = agent(vec![get, says("Here.")]).await;
+        add_town(&agent).await;
+        let settings = Settings {
+            show_units_left: true,
+            ..Settings::default()
+        };
+        let store = &agent.toolbox.store;
+        store.save_settings(&settings).await.unwrap();
+
+        let reply = agent.handle("Hi", None).await.unwrap();
+
+        assert_eq!(output(&agent, 0)["unit_types"][0]["units_left"], 2);
+        assert!(reply.cards[0].to_string().contains("4 left"));
+    }
+
+    #[tokio::test]
+    async fn bhk_is_asked_for_homes_only() {
+        for kind in ["Shop", "Office", "Showroom", "Warehouse", "Plot", "Other"] {
+            let args = json!({ "type": kind, "area": "Kothrud", "budget": "90 lakh" });
+            let agent = run_tools(vec![calls("search_projects", args)]).await;
+            assert_eq!(output(&agent, 0)["error"], Value::Null, "{kind}");
+        }
+        for kind in ["Flat", "Villa", "Individual house", "Row house"] {
+            let args = json!({ "type": kind, "area": "Kothrud", "budget": "90 lakh" });
+            let agent = run_tools(vec![calls("search_projects", args)]).await;
+            assert!(error(&agent, 0).contains("bhk is needed"), "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_visit_is_for_the_unit_type_the_buyer_wants() {
+        let visit = |unit: &str| {
+            let mut args = json!({
+                "project_name": "Fake Town", "date": "2026-12-23", "time": "11:00"
+            });
+            if !unit.is_empty() {
+                args["unit_type"] = json!(unit);
+            }
+            calls("propose_site_visit", args)
+        };
+        let mut agent = agent(vec![
+            visit(""),
+            visit("flat"),
+            visit("office"),
+            visit("3 bhk flats"),
+            says("Shall I book it?"),
+            books(),
+            says("Booked."),
+        ])
+        .await;
+        let town = add_town(&agent).await;
+        let contact = crate::store::Contact {
+            name: Some("Asha Test".to_string()),
+            phone: Some("+919800000000".to_string()),
+        };
+        let store = &agent.toolbox.store;
+        store.save_contact(1, &contact).await.unwrap();
+
+        agent.say("I want to see Fake Town").await.unwrap();
+        // We never choose for the buyer.
+        let all = "Shop; 2 BHK Flat; 3 BHK Flat.";
+        assert!(error(&agent, 0).ends_with(all));
+        assert!(error(&agent, 1).ends_with("unit_type: 2 BHK Flat; 3 BHK Flat."));
+        assert!(error(&agent, 2).contains("no such unit type"));
+        agent.say("Yes").await.unwrap();
+
+        let lead = lead(&agent).await;
+        assert_eq!(lead.visits[0].unit, "3 BHK Flat");
+        assert_eq!(lead.projects, [town]);
+        assert_eq!(lead.requirements.bhk, Some(3));
+        assert!(lead.alerts[0].summary.contains("Fake Town (3 BHK Flat)"));
+    }
+
+    #[tokio::test]
+    async fn for_a_sold_out_unit_type_the_same_project_comes_first() {
+        let asks = json!({ "project_name": "Fake Town", "unit_type": "2 BHK" });
+        let mut agent = agent(vec![
+            calls("get_project", asks),
+            calls(
+                "propose_site_visit",
+                json!({
+                    "project_name": "Fake Town", "unit_type": "2 BHK Flat",
+                    "date": "2026-12-23", "time": "11:00"
+                }),
+            ),
+            says("Sorry."),
+        ])
+        .await;
+        add_town(&agent).await;
+        let store = &agent.toolbox.store;
+        store
+            .run_sql("UPDATE units SET status = 'Sold out' WHERE price_from = 8000000")
+            .await;
+
+        let reply = agent.handle("Any 2 BHK in Fake Town?", None).await.unwrap();
+
+        let output = output(&agent, 0);
+        assert_eq!(output["sold_out"], "2 BHK Flat");
+        assert_eq!(labels(&output["other_unit_types_here"]), ["3 BHK Flat"]);
+        assert_eq!(output["similar_available"][0]["name"], "Demo Green Heights");
+        assert_eq!(card_names(&reply)[..2], ["Fake Town", "Demo Green Heights"]);
+        assert!(error(&agent, 1).contains("sold out"));
     }
 
     // Answers and switched off features
@@ -1700,7 +1895,7 @@ mod tests {
         assert_eq!(alerts[0].reason, "visit_booked");
         assert_eq!(
             alerts[0].summary,
-            "Demo Green Heights on Wednesday, 23 December 2026 at 16:30"
+            "Demo Green Heights (2 BHK Flat) on Wednesday, 23 December 2026 at 16:30"
         );
     }
 

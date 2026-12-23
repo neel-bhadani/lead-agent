@@ -1,0 +1,28 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Projects of {{ name }}{% endblock %}
+{% block content %}
+<a class="back" href="/dashboard/users">Back to users</a>
+<h1>Projects of {{ name }}</h1>
+{% call ui::messages(errors, false) %}{% endcall %}
+<form class="edit" method="post" action="/dashboard/users/{{ id }}/projects">
+  <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+  <fieldset>
+    <legend>What can they see?</legend>
+    <div class="fields">
+      <label class="wide check"><input type="radio" name="access" value="all"{% if all %} checked{% endif %}> All projects, also new ones</label>
+      <label class="wide check"><input type="radio" name="access" value="chosen"{% if !all %} checked{% endif %}> Only the projects ticked below</label>
+      <p class="wide hint">With chosen projects, they see only the leads, visits, alerts, sales and campaigns of these. Leads that have not asked about a project yet are seen by owners and by staff with all projects.</p>
+    </div>
+  </fieldset>
+  <fieldset>
+    <legend>Projects</legend>
+    <div class="fields">
+      {% for project in projects %}<label class="check"><input type="checkbox" name="project" value="{{ project.id }}"{% if project.selected %} checked{% endif %}> {{ project.name }}</label>
+      {% endfor %}
+      {% if projects.is_empty() %}<p class="wide muted">There are no projects yet.</p>{% endif %}
+    </div>
+  </fieldset>
+  <div class="actions"><button>Save</button><a class="button outline" href="/dashboard/users">Cancel</a></div>
+</form>
+{% endblock %}

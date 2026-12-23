@@ -35,6 +35,7 @@ struct SettingsForm {
     holidays: Vec<String>,
     alert_contacts: Vec<(String, String)>,
     faqs: Vec<(String, String)>,
+    show_units_left: bool,
 }
 
 impl From<Settings> for SettingsForm {
@@ -62,6 +63,7 @@ impl From<Settings> for SettingsForm {
                 .into_iter()
                 .map(|faq| (faq.question, faq.answer))
                 .collect(),
+            show_units_left: s.show_units_left,
         }
     }
 }
@@ -88,6 +90,7 @@ impl From<&FormData> for SettingsForm {
                 .collect(),
             alert_contacts: data.pairs("contact_name", "contact_phone"),
             faqs: data.pairs("faq_question", "faq_answer"),
+            show_units_left: data.get("show_units_left") == "yes",
         }
     }
 }
@@ -201,6 +204,7 @@ impl SettingsForm {
                 holidays,
                 alert_contacts,
                 faqs,
+                show_units_left: self.show_units_left,
             }),
             _ => Err(errors),
         }

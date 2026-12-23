@@ -43,3 +43,13 @@ document.querySelector("[data-copy]")?.addEventListener("click", async (event) =
     note.textContent = "Please copy the selected link";
   }
 });
+
+// The file for the import is read here and sent as text, so the preview can show it.
+const fileInput = document.querySelector("[data-file]");
+if (fileInput) {
+  fileInput.closest("[data-needs-script]").hidden = false;
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files[0];
+    if (file) document.getElementById(fileInput.dataset.file).value = await file.text();
+  });
+}

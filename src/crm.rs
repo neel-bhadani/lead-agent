@@ -14,7 +14,8 @@ use sqlx::FromRow;
 
 use crate::address::{self, PrivateAddress, PublicOnly, check_address};
 use crate::projects::{
-    Availability, CustomField, Feature, FieldKind, FieldValue, Kind, LAKH, Project, same,
+    Availability, CustomField, Feature, FieldKind, FieldValue, Kind, LAKH, Project, ProjectType,
+    Unit, name_units, same,
 };
 use crate::store::Lead;
 use crate::tools::{one_line, split_list};
@@ -89,7 +90,7 @@ pub const VISITS: &str = "Site visits";
 pub const ALERTS: &str = "Alerts";
 pub const GROUPS: [&str; 5] = [PATHS, PROPERTIES, LEADS, VISITS, ALERTS];
 
-pub const SLOTS: [Slot; 31] = [
+pub const SLOTS: [Slot; 34] = [
     slot(PATHS, "properties_path", "Properties", true, "units"),
     slot(PATHS, "leads_path", "Leads", true, "contacts"),
     slot(PATHS, "visits_path", "Site visits", true, "bookings"),
@@ -124,6 +125,15 @@ pub const SLOTS: [Slot; 31] = [
         false,
         "ready_by",
     ),
+    slot(PROPERTIES, "project", "Project name", false, "project_name"),
+    slot(
+        PROPERTIES,
+        "project_type",
+        "Project type",
+        false,
+        "project_kind",
+    ),
+    slot(PROPERTIES, "units_left", "Units left", false, "units_free"),
     slot(LEADS, "lead_id", "Id", true, "contact_id"),
     slot(LEADS, "lead_name", "Name", true, "full_name"),
     slot(LEADS, "lead_phone", "Phone", true, "mobile"),
@@ -279,8 +289,8 @@ pub enum Change {
     },
     Visit {
         visit_id: u32,
-        project_id: u32,
-        project_crm_id: Option<String>,
+        unit_id: u32,
+        unit_crm_id: Option<String>,
         lead_crm_id: Option<String>,
         date: NaiveDate,
         time: NaiveTime,
@@ -337,25 +347,50 @@ pub struct QueueItem {
     pub current: bool,
 }
 
+/// One item from the CRM. For us it is a unit type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// The CRM's id, as JSON.
+    pub id: String,
+    name: String,
+    /// The project it belongs to, if the CRM says so. Otherwise it is its own project.
+    project: Option<String>,
+    project_type: Option<ProjectType>,
+    area: String,
+    possession: Option<NaiveDate>,
+    pub unit: Unit,
+}
+
+/// A project made from the items of a CRM.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrmProject {
+    /// The id of its only item, or "project:name|area" for one with a project name.
+    pub crm_id: String,
+    pub project: Project,
+    /// The CRM's id for each unit type in `project`, in the same order.
+    pub unit_ids: Vec<String>,
+}
+
 /// What a read of the CRM's list gave us.
 #[derive(Debug, PartialEq)]
 pub struct Listing {
-    /// With the CRM's id, as JSON.
-    pub properties: Vec<(String, Project)>,
+    pub items: Vec<Item>,
     /// Why the others were left out.
     pub skipped: Vec<&'static str>,
 }
 
 impl Listing {
-    /// For the dashboard, such as "6 properties read: 4 Available, 1 Sold, 1 Hidden."
+    /// For the dashboard, such as "6 unit types in 5 projects read: 4 Available, 1 Sold
+    /// out, 1 Hidden."
     pub fn note(&self) -> String {
         let count = |status| {
-            let found = self.properties.iter().filter(|(_, p)| p.status == status);
+            let found = self.items.iter().filter(|item| item.unit.status == status);
             format!("{} {}", found.count(), status.name())
         };
         let mut note = format!(
-            "{} properties read: {}.",
-            self.properties.len(),
+            "{} unit types in {} projects read: {}.",
+            self.items.len(),
+            self.projects().len(),
             Availability::ALL.map(count).join(", ")
         );
         if let Some(reason) = self.skipped.first() {
@@ -365,6 +400,64 @@ impl Listing {
             );
         }
         note
+    }
+
+    /// Puts items with the same project name and area together.
+    pub fn projects(&self) -> Vec<CrmProject> {
+        let mut found: Vec<CrmProject> = vec![];
+        for item in &self.items {
+            let crm_id = match &item.project {
+                Some(name) => {
+                    let key = |text: &str| text.trim().to_lowercase();
+                    format!("project:{}|{}", key(name), key(&item.area))
+                }
+                None => item.id.clone(),
+            };
+            if let Some(same) = found.iter_mut().find(|project| project.crm_id == crm_id) {
+                let project = &mut same.project;
+                // Different dates say nothing about the whole project.
+                if project.possession_date != item.possession {
+                    project.possession_date = None;
+                }
+                project.active |= item.unit.status != Availability::Hidden;
+                project.units.push(item.unit.clone());
+                same.unit_ids.push(item.id.clone());
+                continue;
+            }
+            found.push(CrmProject {
+                crm_id,
+                project: Project {
+                    area: item.area.clone(),
+                    possession_date: item.possession,
+                    active: item.unit.status != Availability::Hidden,
+                    units: vec![item.unit.clone()],
+                    ..Project::new(item.project.as_ref().unwrap_or(&item.name))
+                },
+                unit_ids: vec![item.id.clone()],
+            });
+        }
+
+        // The agent finds a project by its name, so equal names get something extra.
+        let names: Vec<String> = found.iter().map(|p| p.project.name.clone()).collect();
+        for CrmProject {
+            crm_id,
+            project,
+            unit_ids,
+        } in &mut found
+        {
+            let first = self.items.iter().filter(|item| unit_ids.contains(&item.id));
+            project.kind = first
+                .clone()
+                .find_map(|item| item.project_type)
+                .unwrap_or_else(|| ProjectType::of_units(&project.units));
+            let equal = names.iter().filter(|name| same(name, &project.name));
+            if equal.count() > 1 {
+                let extra = id_text(crm_id).filter(|_| *crm_id == unit_ids[0]);
+                let extra = extra.unwrap_or_else(|| project.area.clone());
+                project.name = format!("{} ({extra})", project.name);
+            }
+        }
+        found
     }
 }
 
@@ -439,19 +532,19 @@ impl Crm {
         connection: &Connection,
         fields: &[CustomField],
         crm_id: &str,
-    ) -> Result<Option<Project>, CrmError> {
+    ) -> Result<Option<Unit>, CrmError> {
         let mapping = &connection.mapping;
         let list_path = path_of(mapping, "properties_path")?;
         let mut path = list_path.clone();
         path.push(id_text(crm_id).ok_or(CrmError::CantBuild)?);
         let read = |item: &Value| {
-            let (found, project) =
+            let found =
                 read_property(item, mapping, fields).map_err(|_| CrmError::UnclearProperty)?;
             // A wrong path could give us another property.
-            if found != crm_id || read_status(item, mapping).is_none() {
+            if found.id != crm_id || read_status(item, mapping).is_none() {
                 return Err(CrmError::UnclearProperty);
             }
-            Ok(Some(project))
+            Ok(Some(found.unit))
         };
 
         let unclear = |error| match error {
@@ -662,7 +755,7 @@ fn read_status(item: &Value, mapping: &Mapping) -> Option<Availability> {
     let word = mapping.text(item, "status")?;
     [
         ("available_word", Availability::Available),
-        ("sold_word", Availability::Sold),
+        ("sold_word", Availability::SoldOut),
         ("hidden_word", Availability::Hidden),
     ]
     .into_iter()
@@ -677,47 +770,29 @@ fn read_list(
 ) -> Result<Listing, CrmError> {
     let items = list_items(answer)?;
     let mut listing = Listing {
-        properties: vec![],
+        items: vec![],
         skipped: vec![],
     };
     for item in items {
         match read_property(item, mapping, fields) {
-            Ok(found) => listing.properties.push(found),
+            Ok(found) => listing.items.push(found),
             Err(reason) => listing.skipped.push(reason),
         }
     }
     // Probably a wrong mapping. Better keep the old copies than hide everything.
-    if listing.properties.is_empty() && !items.is_empty() {
+    if listing.items.is_empty() && !items.is_empty() {
         return Err(CrmError::Unreadable);
-    }
-
-    // The agent finds a property by its name, so equal names get the CRM's id.
-    let names: Vec<String> = listing
-        .properties
-        .iter()
-        .map(|(_, project)| project.name.clone())
-        .collect();
-    for (id, project) in &mut listing.properties {
-        if names
-            .iter()
-            .filter(|name| same(name, &project.name))
-            .count()
-            > 1
-        {
-            let id = id_text(id).unwrap_or_default();
-            project.name = format!("{} ({id})", project.name);
-        }
     }
     Ok(listing)
 }
 
-/// One property from the CRM, with its id. What is optional and can't be read becomes
+/// One property from the CRM. What is optional and can't be read becomes
 /// None, which means unknown. We never guess.
 fn read_property(
     item: &Value,
     mapping: &Mapping,
     fields: &[CustomField],
-) -> Result<(String, Project), &'static str> {
+) -> Result<Item, &'static str> {
     let id = mapping
         .read(item, "id")
         .and_then(id_json)
@@ -725,7 +800,7 @@ fn read_property(
     let kind = mapping
         .text(item, "type")
         .and_then(|text| Kind::from_name(&text))
-        .ok_or("the type is not Flat, Villa, Plot, Shop or Office")?;
+        .ok_or("the type is not one that this app knows, such as Flat or Shop")?;
     let price = mapping
         .read(item, "price")
         .and_then(|price| rupees(price, mapping.rupees))
@@ -750,28 +825,48 @@ fn read_property(
         })
         .collect();
 
-    let project = Project {
+    let short_text = |key: &str| {
+        let text = mapping.text(item, key);
+        text.filter(|text| text.chars().count() <= 150)
+    };
+    let mut units = [Unit {
         id: 0, // the database gives the real one
-        name: mapping
-            .text(item, "name")
-            .filter(|name| name.chars().count() <= 150)
-            .ok_or("the name is missing or too long")?,
-        status,
-        area: mapping.text(item, "area").ok_or("the area is missing")?,
+        label: String::new(),
         kind,
         bhk,
-        price_rupees: price,
         size_sqft: mapping
             .read(item, "size")
             .and_then(number)
             .filter(|size| (1.0..=10_000_000.0).contains(size))
             .map(|size| size as u32),
-        possession_date: mapping
+        price_from: price,
+        price_to: None,
+        units_left: mapping
+            .read(item, "units_left")
+            .and_then(number)
+            .filter(|count| (0.0..=1_000_000.0).contains(count) && count.fract() == 0.0)
+            .map(|count| count as u32),
+        status,
+        features,
+    }];
+    name_units(&mut units);
+    let [mut unit] = units;
+    if unit.units_left == Some(0) && unit.is_available() {
+        unit.status = Availability::SoldOut;
+    }
+    Ok(Item {
+        id,
+        name: short_text("name").ok_or("the name is missing or too long")?,
+        project: short_text("project"),
+        project_type: mapping
+            .text(item, "project_type")
+            .and_then(|text| ProjectType::from_name(&text)),
+        area: mapping.text(item, "area").ok_or("the area is missing")?,
+        possession: mapping
             .text(item, "possession")
             .and_then(|text| text.get(..10)?.parse().ok()),
-        features,
-    };
-    Ok((id, project))
+        unit,
+    })
 }
 
 /// A number, or a text such as "88,45,000".
@@ -865,7 +960,7 @@ pub fn build_request(mapping: &Mapping, change: &Change) -> Result<Request, CrmE
             );
         }
         Change::Visit {
-            project_crm_id,
+            unit_crm_id,
             lead_crm_id,
             date,
             time,
@@ -873,7 +968,7 @@ pub fn build_request(mapping: &Mapping, change: &Change) -> Result<Request, CrmE
         } => {
             path = path_of(mapping, "visits_path")?;
             put("visit_lead", Some(known(lead_crm_id)?));
-            put("visit_property", Some(known(project_crm_id)?));
+            put("visit_property", Some(known(unit_crm_id)?));
             put("visit_date", Some(json!(date.to_string())));
             put("visit_time", Some(json!(time.format("%H:%M").to_string())));
         }
@@ -954,22 +1049,22 @@ mod tests {
 
         // Ids may be numbers or texts, and equal names stay apart.
         let units = json!([unit(json!(1), "Same"), unit(json!("B-2"), "same")]);
-        let found = read(units.clone()).unwrap().properties;
+        let found = read(units.clone()).unwrap().projects();
         assert_eq!(
-            (found[0].0.as_str(), found[0].1.name.as_str()),
+            (found[0].crm_id.as_str(), found[0].project.name.as_str()),
             ("1", "Same (1)")
         );
         assert_eq!(
-            (found[1].0.as_str(), found[1].1.name.as_str()),
+            (found[1].crm_id.as_str(), found[1].project.name.as_str()),
             ("\"B-2\"", "same (B-2)")
         );
-        assert_eq!(found[0].1.price_rupees, 8_845_000);
+        assert_eq!(found[0].project.units[0].price_from, 8_845_000);
 
         // One bad property is left out, but the others are used.
         let mut bad = unit(json!(3), "Bad");
         bad["cost"] = json!("ask us");
         let listing = read(json!({ "items": [units[0], bad] })).unwrap();
-        assert_eq!((listing.properties.len(), listing.skipped.len()), (1, 1));
+        assert_eq!((listing.items.len(), listing.skipped.len()), (1, 1));
         assert!(listing.note().contains("the price can't be read"));
 
         // If nothing can be read, the mapping is wrong. An empty list is fine.
@@ -978,7 +1073,7 @@ mod tests {
             read(json!({ "message": "hello" })),
             Err(CrmError::Unreadable)
         );
-        assert!(read(json!([])).unwrap().properties.is_empty());
+        assert!(read(json!([])).unwrap().items.is_empty());
         let pages = json!({ "data": units, "next": "https://crm.example.com/?page=2" });
         assert_eq!(read(pages), Err(CrmError::TooManyPages));
     }
@@ -987,14 +1082,61 @@ mod tests {
     fn an_unknown_status_is_hidden() {
         for (stage, expected) in [
             (json!("OPEN"), Availability::Available),
-            (json!("closed"), Availability::Sold),
+            (json!("closed"), Availability::SoldOut),
             (json!("maybe"), Availability::Hidden),
             (json!(null), Availability::Hidden),
         ] {
             let mut unit = unit(json!(1), "Test");
             unit["stage"] = stage;
-            let (_, project) = read_property(&unit, &mapping(), &[]).unwrap();
-            assert_eq!(project.status, expected);
+            let item = read_property(&unit, &mapping(), &[]).unwrap();
+            assert_eq!(item.unit.status, expected);
         }
+    }
+
+    #[test]
+    fn items_with_a_project_name_become_one_project() {
+        let item = |id: i64, category: &str, project: Value, kind: Value, left: Value| {
+            let mut unit = unit(json!(id), &format!("Item {id}"));
+            unit["category"] = json!(category);
+            unit["project_name"] = project;
+            unit["project_kind"] = kind;
+            unit["units_free"] = left;
+            unit
+        };
+        let town = || json!("Fake River Town");
+        let items = json!([
+            item(1, "Flat", town(), json!(null), json!(4)),
+            item(
+                2,
+                "Shop",
+                json!("fake river town "),
+                json!(null),
+                json!("0")
+            ),
+            item(3, "Office", json!(null), json!(null), json!(null)),
+            item(
+                4,
+                "Plot",
+                json!("Fake Fields"),
+                json!("Industrial"),
+                json!(-1)
+            ),
+        ]);
+        let found = read_list(&items, &mapping(), &[]).unwrap().projects();
+
+        assert_eq!(found.len(), 3);
+        let town = &found[0];
+        assert_eq!(town.crm_id, "project:fake river town|baner");
+        assert_eq!(town.unit_ids, ["1", "2"]);
+        assert_eq!(town.project.kind, ProjectType::MixedUse); // the CRM didn't say it
+        assert_eq!(town.project.units[0].units_left, Some(4));
+        assert_eq!(town.project.units[1].status, Availability::SoldOut); // none left
+        // Without a project name it is its own project, as before.
+        assert_eq!(
+            (found[1].crm_id.as_str(), found[1].project.name.as_str()),
+            ("3", "Item 3")
+        );
+        assert_eq!(found[2].project.kind, ProjectType::Industrial);
+        assert_eq!(found[2].project.units[0].units_left, None);
     }
 }

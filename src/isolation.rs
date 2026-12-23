@@ -20,8 +20,7 @@ use crate::llm::ToolCall;
 use crate::sqlite::SqliteStore;
 use crate::sqlite::testing::{database_in, temp_dir};
 use crate::store::{
-    Answer, Contact, LeadStore, PropertyStore, Requirements, SessionStore, SettingsStore,
-    VisitState,
+    Answer, Contact, LeadStore, ProjectStore, Requirements, SessionStore, SettingsStore, VisitState,
 };
 use crate::tools::Toolbox;
 use crate::users::Role;
@@ -111,12 +110,12 @@ impl Two {
             "INSERT INTO messages (builder_id, lead_id, sender, body, sent_at, reply_to)
              VALUES (2, 2, 'ai', 'Villa Secret reply', '2026-12-22T14:01:00', 1)",
             "INSERT INTO site_visits
-                 (builder_id, lead_id, project_id, visit_date, visit_time)
-             SELECT 2, 2, id, '2026-12-23', '11:00:00' FROM projects
+                 (builder_id, lead_id, project_id, unit_id, visit_date, visit_time)
+             SELECT 2, 2, id, id, '2026-12-23', '11:00:00' FROM projects
              WHERE name = 'Demo Hillside Villa'",
-            "INSERT INTO pending_visits (builder_id, lead_id, project_id, visit_date,
+            "INSERT INTO pending_visits (builder_id, lead_id, project_id, unit_id, visit_date,
                  visit_time, proposed_at, last_message_id)
-             SELECT 2, 2, id, '2026-12-24', '11:00:00', '2026-12-22T14:00:30', 1
+             SELECT 2, 2, id, id, '2026-12-24', '11:00:00', '2026-12-22T14:00:30', 1
              FROM projects WHERE name = 'Demo Valley Plot'",
             "INSERT INTO alerts (builder_id, lead_id, visit_id, reason, summary, created_at)
              VALUES (2, 2, 1, 'visit_booked', 'Villa Secret alert', '2026-12-22T14:01:00')",
@@ -133,9 +132,16 @@ impl Two {
             "INSERT INTO lead_campaigns (builder_id, lead_id, first_id, latest_id, latest_at)
              VALUES (2, 2, 1, 1, '2026-12-22T14:00:00')",
             "INSERT INTO sales
-                 (builder_id, lead_id, project_id, sold_on, price_rupees, created_by, created_at)
-             SELECT 2, 2, p.id, '2026-12-22', 77712300, u.id, '2026-12-22T14:00:00'
+                 (builder_id, lead_id, project_id, unit_id, sold_on, price_rupees, created_by,
+                 created_at)
+             SELECT 2, 2, p.id, p.id, '2026-12-22', 77712300, u.id, '2026-12-22T14:00:00'
              FROM projects p, users u WHERE p.name = 'Demo Hillside Villa' AND u.builder_id = 2",
+            "INSERT INTO lead_projects (lead_id, project_id, builder_id)
+             SELECT 2, id, 2 FROM projects WHERE name = 'Demo Hillside Villa'",
+            "INSERT INTO users (id, builder_id, role, name, email, password_hash, all_projects)
+             VALUES (90, 2, 'staff', 'Villa Secret Staff', 'villa-staff@example.com', 'x', 0)",
+            "INSERT INTO user_projects (user_id, project_id, builder_id)
+             SELECT 90, id, 2 FROM projects WHERE name = 'Demo Hillside Villa'",
         ] {
             villas.run_sql(sql).await;
         }
@@ -150,7 +156,7 @@ impl Two {
                 .count("SELECT MIN(id) FROM custom_fields WHERE builder_id = 2")
                 .await,
             user: villas
-                .count("SELECT id FROM users WHERE builder_id = 2")
+                .count("SELECT MIN(id) FROM users WHERE builder_id = 2")
                 .await,
             campaign: villas.count("SELECT id FROM campaigns").await,
         };
@@ -177,7 +183,7 @@ impl Two {
             ids.alert
         } else if route.contains("/features/") {
             ids.field
-        } else if route.contains("/properties/") {
+        } else if route.contains("/projects/") && !route.contains("/users/") {
             ids.project
         } else if route.contains("/campaigns/") {
             ids.campaign
@@ -189,6 +195,7 @@ impl Two {
         route
             .replace("{id}", &id.to_string())
             .replace("{user}", &ids.user.to_string())
+            .replace("{unit}", &ids.project.to_string()) // the same number
             .replace("{slug}", "demo-homes")
     }
 }
@@ -278,7 +285,7 @@ const BUYER: [&str; 5] = [
 ];
 const ACCOUNT: [&str; 3] = ["/login", "/logout", "/password"];
 /// The method, the route, and the lowest role that may use it.
-const DASHBOARD: [(&str, &str, Role); 35] = [
+const DASHBOARD: [(&str, &str, Role); 46] = [
     ("POST", "/dashboard/leads/{id}/sale", Role::Staff),
     ("POST", "/dashboard/leads/{id}/sale/undo", Role::Staff),
     ("GET", "/dashboard/campaigns", Role::Staff),
@@ -295,14 +302,25 @@ const DASHBOARD: [(&str, &str, Role); 35] = [
     ("GET", "/dashboard/visits", Role::Staff),
     ("GET", "/dashboard/alerts", Role::Staff),
     ("POST", "/dashboard/alerts/{id}/done", Role::Staff),
-    ("GET", "/dashboard/properties", Role::Staff),
-    ("POST", "/dashboard/properties", Role::Owner),
-    ("GET", "/dashboard/properties/new", Role::Owner),
-    ("GET", "/dashboard/properties/{id}", Role::Staff),
-    ("POST", "/dashboard/properties/{id}", Role::Owner),
-    ("GET", "/dashboard/properties/features", Role::Owner),
-    ("POST", "/dashboard/properties/features", Role::Owner),
-    ("POST", "/dashboard/properties/features/{id}", Role::Owner),
+    ("GET", "/dashboard/projects", Role::Staff),
+    ("POST", "/dashboard/projects", Role::Owner),
+    ("GET", "/dashboard/projects/new", Role::Owner),
+    ("GET", "/dashboard/projects/{id}", Role::Staff),
+    ("POST", "/dashboard/projects/{id}", Role::Owner),
+    ("GET", "/dashboard/projects/{id}/edit", Role::Owner),
+    ("POST", "/dashboard/projects/{id}/units", Role::Owner),
+    ("GET", "/dashboard/projects/{id}/units/new", Role::Owner),
+    ("GET", "/dashboard/projects/{id}/units/{unit}", Role::Owner),
+    ("POST", "/dashboard/projects/{id}/units/{unit}", Role::Owner),
+    ("GET", "/dashboard/projects/import", Role::Owner),
+    ("POST", "/dashboard/projects/import", Role::Owner),
+    ("POST", "/dashboard/projects/import/save", Role::Owner),
+    ("GET", "/dashboard/projects/import/sample.csv", Role::Owner),
+    ("GET", "/dashboard/projects/features", Role::Owner),
+    ("POST", "/dashboard/projects/features", Role::Owner),
+    ("POST", "/dashboard/projects/features/{id}", Role::Owner),
+    ("GET", "/dashboard/users/{id}/projects", Role::Owner),
+    ("POST", "/dashboard/users/{id}/projects", Role::Owner),
     ("GET", "/dashboard/connection", Role::Owner),
     ("POST", "/dashboard/connection", Role::Owner),
     ("POST", "/dashboard/connection/sync", Role::Owner),
@@ -342,11 +360,19 @@ async fn form_for(two: &Two, route: &str, csrf: &str) -> String {
         ("email", "new@example.com"),
         ("role", "admin"),
         ("active", "no"),
-        ("kind", "Flat"),
+        (
+            "kind",
+            match route {
+                "/dashboard/projects" | "/dashboard/projects/{id}" => "Apartment",
+                "/dashboard/projects/features" => "text",
+                _ => "Flat",
+            },
+        ),
         ("status", "Available"),
         ("area", "Baner"),
         ("bhk", "2"),
-        ("price_lakh", "1"),
+        ("price_from", "1"),
+        ("price_lakh", ""),
         (&field, "no"),
         ("slug", "new-builder"),
         ("leads", "1"),
@@ -357,11 +383,18 @@ async fn form_for(two: &Two, route: &str, csrf: &str) -> String {
         ("sold_on", "2026-12-22"),
         (
             "project",
-            if route.contains("/sale") {
+            if route.contains("/users/") {
                 &project
             } else {
                 ""
             },
+        ),
+        ("unit", &project),
+        ("access", "chosen"),
+        (
+            "csv",
+            "Project,Project type,Area,Unit type,Price from (lakh)\n\
+             demo hillside villa,Plots,Changed by Homes,Plot,1",
         ),
         ("sale", "1"),
         ("spend", "5"),
@@ -441,7 +474,7 @@ async fn the_other_owner_sees_exactly_their_own_data() {
     for own in ["Villa Secret Buyer", "Villa Secret message", "Demo Villas"] {
         assert!(lead.body.contains(own), "{own} is missing");
     }
-    let list = two.site.get("/dashboard/properties", &cookie).await.body;
+    let list = two.site.get("/dashboard/projects", &cookie).await.body;
     for own in [
         "Demo Hillside Villa",
         "Demo Garden Villa",
@@ -470,7 +503,7 @@ async fn staff_cannot_open_owner_pages_or_send_their_forms() {
 
     for (method, route, role) in DASHBOARD {
         // Ids that do exist at their own builder.
-        let path = route.replace("{id}", "1");
+        let path = route.replace("{id}", "1").replace("{unit}", "1");
         let answer = match method {
             "GET" => two.site.get(&path, &cookie).await,
             _ => {
@@ -540,7 +573,7 @@ async fn no_ai_tool_reaches_another_builder() {
     let villa = json!({ "project_name": "Demo Hillside Villa" });
     let visit = json!({ "project_name": "Demo Hillside Villa", "date": "2026-12-24",
         "time": "11:00" });
-    let wants = json!({ "area": "Bavdhan", "property_type": "Villa", "bhk": 4,
+    let wants = json!({ "area": "Bavdhan", "type": "Villa", "bhk": 4,
         "budget": "4 crore" });
 
     // The buyer is one of Demo Homes. Then the impossible case, that our own code mixes
@@ -548,7 +581,7 @@ async fn no_ai_tool_reaches_another_builder() {
     for lead_id in [1, two.ids.lead] {
         for tool in crate::tools::definitions() {
             let args = match tool.name {
-                "get_lead" | "book_site_visit" | "list_properties" => json!({}),
+                "get_lead" | "book_site_visit" | "list_projects" => json!({}),
                 "search_projects" | "save_requirements" => wants.clone(),
                 "get_project" => villa.clone(),
                 "save_contact" => json!({ "name": "Changed", "phone": "9800000001" }),
@@ -614,16 +647,37 @@ async fn the_database_refuses_rows_that_join_two_builders() {
     let villa = two.ids.project;
     for sql in [
         format!(
-            "INSERT INTO site_visits (builder_id, lead_id, project_id, visit_date, visit_time)
-             VALUES (1, 1, {villa}, '2026-12-30', '11:00:00')"
+            "INSERT INTO site_visits
+                 (builder_id, lead_id, project_id, unit_id, visit_date, visit_time)
+             VALUES (1, 1, {villa}, {villa}, '2026-12-30', '11:00:00')"
         ),
-        "INSERT INTO site_visits (builder_id, lead_id, project_id, visit_date, visit_time)
-         VALUES (1, 2, 1, '2026-12-30', '11:00:00')"
+        "INSERT INTO site_visits
+             (builder_id, lead_id, project_id, unit_id, visit_date, visit_time)
+         VALUES (1, 2, 1, 1, '2026-12-30', '11:00:00')"
             .to_string(),
-        "INSERT INTO site_visits (builder_id, lead_id, project_id, visit_date, visit_time)
-         VALUES (2, 2, 1, '2026-12-30', '11:00:00')"
+        "INSERT INTO site_visits
+             (builder_id, lead_id, project_id, unit_id, visit_date, visit_time)
+         VALUES (2, 2, 1, 1, '2026-12-30', '11:00:00')"
             .to_string(),
-        format!("UPDATE site_visits SET project_id = 1 WHERE project_id = {villa}"),
+        // A unit type of another project of the same builder.
+        "INSERT INTO site_visits
+             (builder_id, lead_id, project_id, unit_id, visit_date, visit_time)
+         VALUES (1, 1, 1, 2, '2026-12-30', '11:00:00')"
+            .to_string(),
+        format!("UPDATE site_visits SET project_id = 1, unit_id = 1 WHERE project_id = {villa}"),
+        format!("UPDATE units SET project_id = 1 WHERE id = {villa}"),
+        format!("UPDATE units SET builder_id = 1 WHERE id = {villa}"),
+        format!(
+            "INSERT INTO units (builder_id, project_id, kind, price_from)
+             VALUES (1, {villa}, 'Flat', 1)"
+        ),
+        format!(
+            "INSERT INTO lead_projects (lead_id, project_id, builder_id) VALUES (1, {villa}, 1)"
+        ),
+        "INSERT INTO lead_projects (lead_id, project_id, builder_id) VALUES (2, 1, 1)".to_string(),
+        "INSERT INTO user_projects (user_id, project_id, builder_id) VALUES (90, 1, 1)".to_string(),
+        "INSERT INTO user_projects (user_id, project_id, builder_id) VALUES (90, 1, 2)".to_string(),
+        "UPDATE pending_visits SET unit_id = 1".to_string(),
         "UPDATE pending_visits SET project_id = 1".to_string(),
         "UPDATE site_visits SET builder_id = 1".to_string(),
         "UPDATE leads SET builder_id = 1 WHERE id = 2".to_string(),
@@ -640,7 +694,7 @@ async fn the_database_refuses_rows_that_join_two_builders() {
          VALUES ('x', 2, 1, '2026-12-22T14:00:00')"
             .to_string(),
         format!(
-            "INSERT INTO project_fields (builder_id, project_id, field_id, value)
+            "INSERT INTO unit_fields (builder_id, unit_id, field_id, value)
              VALUES (2, {villa}, 1, 'true')"
         ),
         "INSERT INTO crm_leads (builder_id, source, lead_id, crm_id) VALUES (1, 'x', 2, '1')"
@@ -655,8 +709,8 @@ async fn the_database_refuses_rows_that_join_two_builders() {
              VALUES (1, 'x', 'x', 'Google', '2026-12-01', {villa})"
         ),
         format!(
-            "INSERT INTO sales (builder_id, lead_id, project_id, sold_on, created_at)
-             VALUES (1, 1, {villa}, '2026-12-22', '2026-12-22T14:00:00')"
+            "INSERT INTO sales (builder_id, lead_id, project_id, unit_id, sold_on, created_at)
+             VALUES (1, 1, {villa}, {villa}, '2026-12-22', '2026-12-22T14:00:00')"
         ),
         "UPDATE sales SET undone_by = (SELECT id FROM users WHERE builder_id = 1)".to_string(),
         "INSERT INTO users (builder_id, role, name, email, password_hash)
@@ -1000,7 +1054,7 @@ async fn a_crm_that_hangs_only_holds_up_its_own_builder() {
 
     sync.expect("Demo Villas had to wait").unwrap();
     assert!(!stuck.is_finished());
-    assert_eq!(villas.all_projects().await.unwrap().len(), 6);
+    assert_eq!(villas.all_projects().await.unwrap().len(), 7);
     stuck.abort();
 }
 
@@ -1070,7 +1124,7 @@ async fn both_modes_work_for_each_builder() {
     assert_eq!(crm.count("bookings").await, 1);
     assert_eq!(homes.find_project("Fake Lotus Heights").await, Ok(None));
     assert_eq!(homes.all_projects().await.unwrap().len(), 10);
-    assert_eq!(homes.properties_are_read_only().await, Ok(false));
+    assert_eq!(homes.projects_are_read_only().await, Ok(false));
 
     // Both Connected to the same address: each has their own copies and leads.
     connect(&homes, &crm.url).await;
@@ -1356,7 +1410,8 @@ async fn every_password_reset_is_recorded_and_shown_to_the_owners() {
     );
     let cookie = site.log_in_as(OWNER, &starting).await.cookie();
     for (_, route, _) in DASHBOARD.iter().filter(|(method, ..)| *method == "GET") {
-        let page = site.get(&route.replace("{id}", "1"), &cookie).await;
+        let path = route.replace("{id}", "1").replace("{unit}", "1");
+        let page = site.get(&path, &cookie).await;
         assert_eq!(page.status, StatusCode::SEE_OTHER, "{route}");
         assert_eq!(page.headers["location"], "/password", "{route}");
     }
@@ -1391,26 +1446,28 @@ async fn every_password_reset_is_recorded_and_shown_to_the_owners() {
 }
 
 #[tokio::test]
-async fn staff_can_look_at_properties_but_get_nothing_to_change() {
+async fn staff_can_look_at_projects_but_get_nothing_to_change() {
     let two = Two::start().await;
     let site = &two.site;
     let staff = two.log_in(STAFF).await;
     let owner = two.log_in(OWNER).await;
-    let list = site.get("/dashboard/properties", &staff).await.body;
-    assert!(list.contains("Demo Green Heights") && list.contains("href=\"/dashboard/properties\""));
-    let property = site.get("/dashboard/properties/1", &staff).await.body;
-    assert!(property.contains("Only an owner can change a property"));
-    assert_eq!(property.matches("<fieldset disabled>").count(), 2);
+    let list = site.get("/dashboard/projects", &staff).await.body;
+    assert!(list.contains("Demo Green Heights") && list.contains("href=\"/dashboard/projects\""));
+    let project = site.get("/dashboard/projects/1", &staff).await.body;
+    assert!(project.contains("Only an owner can change a project"));
     for link in [
-        "Add property",
-        "Save property",
-        "/properties/features",
+        "Add project",
+        "Import CSV",
+        "Edit details",
+        "Add unit type",
+        "Copy unit type",
+        "/projects/features",
         "/dashboard/connection",
     ] {
-        assert!(!list.contains(link) && !property.contains(link), "{link}");
+        assert!(!list.contains(link) && !project.contains(link), "{link}");
     }
-    let property = site.get("/dashboard/properties/1", &owner).await.body;
-    assert!(property.contains("Save property") && !property.contains("<fieldset disabled>"));
+    let project = site.get("/dashboard/projects/1", &owner).await.body;
+    assert!(project.contains("Edit details") && project.contains("Copy unit type"));
 }
 
 #[tokio::test]
@@ -1521,7 +1578,7 @@ async fn data_from_before_moves_to_demo_homes() {
         (11, Some(11))
     );
     let flat = store.find_project("Old Flat").await.unwrap().unwrap();
-    assert_eq!((flat.id, flat.features.len()), (4, 1));
+    assert_eq!((flat.id, flat.units[0].features.len()), (4, 1));
     assert_eq!(store.settings().await.unwrap().builder_name, "Old Name");
     assert_eq!(store.connection().await.unwrap().sync_note, "Old note");
     assert_eq!(store.count("SELECT COUNT(*) FROM crm_queue").await, 1);

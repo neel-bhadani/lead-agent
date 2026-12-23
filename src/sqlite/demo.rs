@@ -1,12 +1,12 @@
-//! Fake campaigns with fake leads, visits and sales, to show the report. Every row is
-//! marked as demo data and can be removed again.
+//! Fake projects, and fake campaigns with leads, visits and sales, to show the dashboard.
+//! Every row is marked as demo data and can be removed again.
 
 use chrono::{NaiveDateTime, NaiveTime, TimeDelta};
 
-use super::SqliteStore;
+use super::{SqliteStore, write_project};
 use crate::campaigns::Source;
-use crate::projects::Availability;
-use crate::store::{LeadStore, StoreError};
+use crate::projects::{Project, demo_projects, same};
+use crate::store::{FIRST_BUILDER_ID, LeadStore, StoreError};
 use crate::token::short_code;
 
 /// The only builders that can get demo data.
@@ -59,10 +59,51 @@ impl SqliteStore {
     /// Returns false if the demo data is already there; then nothing changes. The rows
     /// are written directly, so none of them goes to a CRM.
     pub async fn add_demo_data(&self, now: NaiveDateTime) -> Result<bool, StoreError> {
-        let mut projects = self.all_projects().await?;
-        projects.retain(|project| project.status == Availability::Available);
+        let new_projects = self.add_demo_projects().await?;
+        Ok(self.add_demo_campaigns(now).await? || new_projects)
+    }
+
+    /// The projects go into the builder's own list, which Connected mode doesn't use.
+    async fn add_demo_projects(&self) -> Result<bool, StoreError> {
+        let mut tx = self.begin().await?;
+        let there: Vec<(u32, String, bool)> =
+            sqlx::query_as("SELECT id, name, active FROM projects WHERE demo AND builder_id = ?")
+                .bind(self.builder_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let mut changed = false;
+        for project in demo_projects(self.builder_id != FIRST_BUILDER_ID) {
+            let old = there.iter().find(|(_, name, _)| same(name, &project.name));
+            match old {
+                Some((.., true)) => {}
+                // It was hidden and not deleted, because a real buyer had to do with it.
+                Some((id, ..)) => {
+                    sqlx::query("UPDATE projects SET active = 1 WHERE id = ? AND builder_id = ?")
+                        .bind(id)
+                        .bind(self.builder_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    changed = true;
+                }
+                None => {
+                    let added =
+                        write_project(&mut tx, self.builder_id, None, "", None, &project).await?;
+                    changed |= added.is_some();
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    async fn add_demo_campaigns(&self, now: NaiveDateTime) -> Result<bool, StoreError> {
+        let projects = self.all_projects().await?;
+        let projects: Vec<Project> = projects
+            .iter()
+            .filter_map(Project::only_available)
+            .collect();
         if projects.is_empty() {
-            let message = "demo data needs at least one property that is Available";
+            let message = "demo data needs at least one project with an available unit type";
             return Err(StoreError(message.to_string()));
         }
         // All or nothing.
@@ -82,7 +123,7 @@ impl SqliteStore {
             let ends_on = plan
                 .lasts
                 .map(|days| started.date() + TimeDelta::days(days));
-            // The first campaign has a property, so its link shows a card.
+            // The first campaign has a project, so its link shows a card.
             let campaign: u32 = sqlx::query_scalar(
                 "INSERT INTO campaigns (builder_id, code, name, source, starts_on, ends_on,
                      project_id, active, spend_rupees, demo)
@@ -104,6 +145,7 @@ impl SqliteStore {
             for n in 0..leads {
                 number += 1;
                 let project = &projects[number as usize % projects.len()];
+                let unit = &project.units[number as usize % project.units.len()];
                 let came = started + TimeDelta::days(n + 1);
                 let lead: u32 = sqlx::query_scalar(
                     "INSERT INTO leads (builder_id, name, contact_name, phone, property_type,
@@ -114,10 +156,10 @@ impl SqliteStore {
                 .bind(format!("Demo visitor {number}"))
                 .bind((n < phones).then(|| format!("Demo Buyer {number}")))
                 .bind((n < phones).then(|| format!("+9198000001{number:02}")))
-                .bind(project.kind.name())
+                .bind(unit.kind.name())
                 .bind(&project.area)
-                .bind(project.bhk)
-                .bind(project.price_rupees as i64)
+                .bind(unit.bhk)
+                .bind(unit.price_from as i64)
                 .bind(came)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -145,12 +187,13 @@ impl SqliteStore {
                 if n < visits {
                     sqlx::query(
                         "INSERT INTO site_visits
-                             (builder_id, lead_id, project_id, visit_date, visit_time)
-                         VALUES (?, ?, ?, ?, ?)",
+                             (builder_id, lead_id, project_id, unit_id, visit_date, visit_time)
+                         VALUES (?, ?, ?, ?, ?, ?)",
                     )
                     .bind(self.builder_id)
                     .bind(lead)
                     .bind(project.id)
+                    .bind(unit.id)
                     .bind(came.date() + TimeDelta::days(2))
                     .bind(NaiveTime::from_hms_opt(11, 0, 0))
                     .execute(&mut *tx)
@@ -159,15 +202,16 @@ impl SqliteStore {
                 if n < sales {
                     let sold = came + TimeDelta::days(5);
                     sqlx::query(
-                        "INSERT INTO sales (builder_id, lead_id, project_id, sold_on,
+                        "INSERT INTO sales (builder_id, lead_id, project_id, unit_id, sold_on,
                              price_rupees, created_at)
-                         VALUES (?, ?, ?, ?, ?, ?)",
+                         VALUES (?, ?, ?, ?, ?, ?, ?)",
                     )
                     .bind(self.builder_id)
                     .bind(lead)
                     .bind(project.id)
+                    .bind(unit.id)
                     .bind(sold.date())
-                    .bind(project.price_rupees as i64)
+                    .bind(unit.price_from as i64)
                     .bind(sold)
                     .execute(&mut *tx)
                     .await?;
@@ -179,7 +223,8 @@ impl SqliteStore {
     }
 
     /// Removes exactly the rows marked as demo data and what hangs on them. A real lead
-    /// that came through a demo link stays and becomes Direct. Returns false if there was
+    /// that came through a demo link stays and becomes Direct. A demo project that a real
+    /// lead, campaign or user has to do with is only hidden. Returns false if there was
     /// nothing to remove.
     pub async fn remove_demo_data(&self) -> Result<bool, StoreError> {
         let mut tx = self.begin().await?;
@@ -192,6 +237,8 @@ impl SqliteStore {
             "DELETE FROM site_visits WHERE builder_id = ?1
              AND lead_id IN (SELECT id FROM leads WHERE demo AND builder_id = ?1)",
             "DELETE FROM messages WHERE builder_id = ?1
+             AND lead_id IN (SELECT id FROM leads WHERE demo AND builder_id = ?1)",
+            "DELETE FROM lead_projects WHERE builder_id = ?1
              AND lead_id IN (SELECT id FROM leads WHERE demo AND builder_id = ?1)",
             "DELETE FROM lead_campaigns WHERE builder_id = ?1
              AND lead_id IN (SELECT id FROM leads WHERE demo AND builder_id = ?1)",
@@ -213,7 +260,24 @@ impl SqliteStore {
             .bind(self.builder_id)
             .execute(&mut *tx)
             .await?;
+        let mut projects = 0;
+        for sql in [
+            "UPDATE projects SET active = 0 WHERE demo AND active AND builder_id = ?1",
+            "DELETE FROM unit_fields WHERE builder_id = ?1 AND unit_id IN (
+                 SELECT u.id FROM units u JOIN unused_demo p ON p.id = u.project_id
+                 WHERE p.builder_id = ?1)",
+            "DELETE FROM units WHERE builder_id = ?1
+             AND project_id IN (SELECT id FROM unused_demo WHERE builder_id = ?1)",
+            "DELETE FROM projects WHERE builder_id = ?1
+             AND id IN (SELECT id FROM unused_demo WHERE builder_id = ?1)",
+        ] {
+            let changed = sqlx::query(sql)
+                .bind(self.builder_id)
+                .execute(&mut *tx)
+                .await?;
+            projects += changed.rows_affected();
+        }
         tx.commit().await?;
-        Ok(leads.rows_affected() + campaigns.rows_affected() > 0)
+        Ok(leads.rows_affected() + campaigns.rows_affected() + projects > 0)
     }
 }

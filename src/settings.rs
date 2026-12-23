@@ -63,6 +63,8 @@ pub struct Settings {
     pub holidays: Vec<NaiveDate>,
     pub alert_contacts: Vec<AlertContact>,
     pub faqs: Vec<Faq>,
+    /// If buyers may know how many units are left.
+    pub show_units_left: bool,
 }
 
 /// A fixed list, so the tone can't be used to give the AI other instructions.
@@ -130,6 +132,7 @@ impl Default for Settings {
             holidays: vec![],
             alert_contacts: vec![],
             faqs: vec![],
+            show_units_left: false,
         }
     }
 }

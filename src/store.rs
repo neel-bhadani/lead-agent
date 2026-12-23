@@ -7,7 +7,7 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use serde::{Serialize, Serializer};
 
 use crate::cards::{Card, price_text};
-use crate::projects::{Availability, CustomField, Kind, Project, Search};
+use crate::projects::{Availability, CustomField, Kind, Project, Unit};
 use crate::settings::Settings;
 
 /// The lead used in the terminal chat until real ones arrive.
@@ -31,6 +31,9 @@ pub struct Lead {
     pub pending: Option<PendingVisit>,
     pub alerts: Vec<Alert>,
     pub origin: Origin,
+    /// The ids of every project this lead has to do with: asked about in the chat, from an
+    /// ad, visited or bought.
+    pub projects: Vec<u32>,
     /// A person marked this lead as sold. The AI can neither see nor change it.
     pub sold: bool,
     pub created_at: Option<NaiveDateTime>,
@@ -38,14 +41,14 @@ pub struct Lead {
 }
 
 impl Lead {
-    /// The visit waiting for the buyer's yes, unless it is too old or its property
+    /// The visit waiting for the buyer's yes, unless it is too old or its unit type
     /// is not available any more.
     pub fn pending_visit(&self, now: NaiveDateTime) -> Option<&PendingVisit> {
         self.recent_proposal(now)
-            .filter(|p| p.visit.project_status == Availability::Available)
+            .filter(|p| p.visit.status == Availability::Available)
     }
 
-    /// Like `pending_visit`, but also if the property became Sold or Hidden. Used to
+    /// Like `pending_visit`, but also if it became Sold out or Hidden. Used to
     /// tell the buyer why it can't be booked.
     pub fn recent_proposal(&self, now: NaiveDateTime) -> Option<&PendingVisit> {
         self.pending
@@ -54,15 +57,15 @@ impl Lead {
     }
 }
 
-/// Where a lead came from. Only `ad_property` is told to the AI.
+/// Where a lead came from. Only `ad_project` is told to the AI.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Origin {
     /// The name of the campaign that brought the lead. None means Direct.
     pub campaign: Option<String>,
     /// The last campaign they came through. It can be the same one.
     pub latest_campaign: Option<String>,
-    /// The property of that last campaign, if it is available.
-    pub ad_property: Option<String>,
+    /// The project of that last campaign, if it is available.
+    pub ad_project: Option<String>,
     /// Made by the demo-data command.
     pub demo: bool,
 }
@@ -113,24 +116,28 @@ pub struct Answer {
 pub struct Visit {
     pub project_name: String,
     pub project_id: u32,
+    /// The unit type the buyer wants to see, such as "2 BHK Flat".
+    pub unit: String,
+    pub unit_id: u32,
     pub state: VisitState,
-    /// The status of the property now, not when the visit was made.
-    pub project_status: Availability,
+    /// The status of the unit type now, not when the visit was made. Also Hidden if the
+    /// whole project is.
+    pub status: Availability,
     pub list: PropertyList,
     pub date: NaiveDate,
     pub time: NaiveTime,
 }
 
 impl Visit {
-    /// Sold or Hidden, if the property is in the list that is used now. For another list
+    /// Sold out or Hidden, if the project is in the list that is used now. For another list
     /// nobody keeps the status up to date.
     pub fn problem(&self) -> Option<Availability> {
         let known = self.list == PropertyList::Current;
-        (known && self.project_status != Availability::Available).then_some(self.project_status)
+        (known && self.status != Availability::Available).then_some(self.status)
     }
 }
 
-/// Which list a visit's property is in. A builder has one list for each mode, and only
+/// Which list a visit's project is in. A builder has one list for each mode, and only
 /// the one of today's mode is offered to buyers.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum PropertyList {
@@ -175,14 +182,14 @@ pub enum Booking {
     Refused,
     /// The same visit was saved before.
     AlreadyBooked,
-    /// The property is Sold, or Hidden or missing, and that is certain. Nothing was saved.
+    /// It is Sold out, or Hidden or missing, and that is certain. Nothing was saved.
     NotAvailable(Availability),
 }
 
-/// Where the last property list was, for "show more".
+/// Where the last project list was, for "show more".
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LastList {
-    /// The first property of the page, from 0.
+    /// The first project of the page, from 0.
     pub start: u32,
     /// What the list was limited to, as tools.rs wrote it.
     pub filter: String,
@@ -207,6 +214,8 @@ pub struct Alert {
     pub created_at: NaiveDateTime,
     /// None while the alert is open.
     pub done_at: Option<NaiveDateTime>,
+    /// Only for an alert about a visit.
+    pub project_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -253,18 +262,15 @@ pub trait LeadStore: Send + Sync {
         answer: &Answer,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    /// Every property, by name, also the Sold and Hidden ones.
+    /// Every project with its unit types, by name, also what is Sold out or Hidden.
+    /// Nothing of this may reach a buyer without `projects::for_buyers`.
     fn all_projects(&self) -> impl Future<Output = Result<Vec<Project>, StoreError>> + Send;
-    /// The available properties that match, cheapest first.
-    fn search_projects(
+    /// Remembers that the buyer asked about this project.
+    fn add_interest(
         &self,
-        search: &Search,
-    ) -> impl Future<Output = Result<Vec<Project>, StoreError>> + Send;
-    /// Finds a project by its full name, in any letter case and with any status.
-    fn find_project(
-        &self,
-        name: &str,
-    ) -> impl Future<Output = Result<Option<Project>, StoreError>> + Send;
+        lead_id: u32,
+        project_id: u32,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Remembers if a search found something. Returns how many buyer messages in a row
     /// had a search that found nothing. More searches for one message count once.
@@ -273,7 +279,7 @@ pub trait LeadStore: Send + Sync {
         lead_id: u32,
         found: bool,
     ) -> impl Future<Output = Result<u32, StoreError>> + Send;
-    /// The property list this buyer asked for last.
+    /// The project list this buyer asked for last.
     fn last_list(&self, lead_id: u32) -> impl Future<Output = Result<LastList, StoreError>> + Send;
     /// Remembers the list for the buyer message that is being answered.
     fn save_list(
@@ -293,7 +299,7 @@ pub trait LeadStore: Send + Sync {
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// Saves a visit for the buyer to confirm. It replaces an earlier one. Fails if
-    /// the property is not available.
+    /// the unit type is not available.
     fn propose_visit(
         &self,
         lead_id: u32,
@@ -301,8 +307,8 @@ pub trait LeadStore: Send + Sync {
         now: NaiveDateTime,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Turns the pending visit into a saved one with an alert: either all of it is
-    /// saved or nothing. Only `Booking::Booked` means that it is booked. Fails if exactly this visit is not pending, or if
-    /// its property is not available any more.
+    /// saved or nothing. Only `Booking::Booked` means that it is booked. Fails if exactly
+    /// this visit is not pending, or if its unit type is not available any more.
     fn book_visit(
         &self,
         lead_id: u32,
@@ -352,17 +358,24 @@ pub trait SettingsStore: Send + Sync {
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
-/// Adding and editing properties, for builders who use our dashboard.
-pub trait PropertyStore: Send + Sync {
-    /// True if the properties are copies that can only be changed in the CRM.
-    fn properties_are_read_only(&self) -> impl Future<Output = Result<bool, StoreError>> + Send;
-    /// `id` is None for a new property. Returns false if the name is already used.
-    /// Values of fields that are switched off are kept as they are.
+/// Adding and editing projects, for builders who use our dashboard.
+pub trait ProjectStore: Send + Sync {
+    /// True if the projects are copies that can only be changed in the CRM.
+    fn projects_are_read_only(&self) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    /// Saves a project and the unit types in it. Other unit types it has stay as they are.
+    /// `id` is None for a new project. Returns its id, or None if the name is already used.
     fn save_project(
         &self,
         id: Option<u32>,
         project: &Project,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    ) -> impl Future<Output = Result<Option<u32>, StoreError>> + Send;
+    /// Adds a unit type if its id is 0, or changes it. Values of fields that are switched
+    /// off are kept as they are.
+    fn save_unit(
+        &self,
+        project_id: u32,
+        unit: &Unit,
+    ) -> impl Future<Output = Result<u32, StoreError>> + Send;
     /// `id` is None for a new field. The type of an old field never changes, because
     /// its saved values would no longer fit. Returns false if the name is already used.
     fn save_field(

@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS units (
     unit_id INTEGER PRIMARY KEY, title TEXT NOT NULL, category TEXT NOT NULL,
     flat_type TEXT, locality TEXT NOT NULL, cost INTEGER NOT NULL, carpet_sqft INTEGER,
     ready_by TEXT, stage TEXT NOT NULL CHECK (stage IN ('open', 'closed', 'blocked')),
-    parking_slots INTEGER, has_garden INTEGER
+    parking_slots INTEGER, has_garden INTEGER, project_name TEXT, project_kind TEXT,
+    units_free INTEGER
 );
 CREATE TABLE IF NOT EXISTS contacts (
     contact_id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, mobile TEXT, wants TEXT,
@@ -42,13 +43,29 @@ CREATE TABLE IF NOT EXISTS notices (
 );
 -- The answer to every accepted request. The same id again gets the same answer.
 CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, answer TEXT NOT NULL);
-INSERT OR IGNORE INTO units VALUES
+";
+
+/// 501 to 506 are in the old format: each is its own project. The others are the unit types
+/// of one project.
+const UNITS: &str = "
+INSERT OR IGNORE INTO units (unit_id, title, category, flat_type, locality, cost, carpet_sqft,
+    ready_by, stage, parking_slots, has_garden) VALUES
     (501, 'Fake Lotus Heights', 'Flat', '2 BHK', 'Baner', 8845000, 1080, '2027-08-31', 'open', 1, NULL),
     (502, 'Fake Banyan Court', 'Flat', '3 BHK', 'Baner', 13250000, 1520, '2027-11-30', 'open', 2, 0),
     (503, 'Fake Peacock Villa', 'Villa', '4 BHK', 'Baner', 28500000, 3000, '2027-03-31', 'open', 2, 1),
     (504, 'Fake Sunset Plot', 'Plot', NULL, 'Talegaon', 6200000, 2200, NULL, 'open', NULL, NULL),
     (505, 'Fake Corner Shop', 'Shop', NULL, 'Hinjewadi', 7800000, 420, '2027-02-28', 'closed', NULL, NULL),
     (506, 'Fake Cloud Office', 'Office', NULL, 'Baner', 17500000, 1300, '2027-10-31', 'blocked', 5, NULL);
+INSERT OR IGNORE INTO units (unit_id, title, category, flat_type, locality, cost, carpet_sqft,
+    ready_by, stage, project_name, project_kind, units_free) VALUES
+    (511, 'River Town 2 BHK', 'Flat', '2 BHK', 'Kharadi', 9150000, 1040, '2028-03-31', 'open',
+        'Fake River Town', 'Mixed use', 8),
+    (512, 'River Town 3 BHK', 'Flat', '3 BHK', 'Kharadi', 12900000, 1460, '2028-03-31', 'open',
+        'Fake River Town', 'Mixed use', 3),
+    (513, 'River Town shop', 'Shop', NULL, 'Kharadi', 6400000, 380, '2028-03-31', 'open',
+        'Fake River Town', 'Mixed use', 2),
+    (514, 'River Town 1 BHK', 'Flat', '1 BHK', 'Kharadi', 5600000, 640, '2028-03-31', 'closed',
+        'Fake River Town', 'Mixed use', 0);
 ";
 
 pub struct FakeCrm {
@@ -64,6 +81,31 @@ impl FakeCrm {
         let options = SqliteConnectOptions::from_str(url)?.create_if_missing(true);
         let pool = SqlitePool::connect_with(options).await?;
         sqlx::raw_sql(TABLES).execute(&pool).await?;
+        // A fake-crm.db from before there were projects.
+        for (name, add) in [
+            (
+                "project_name",
+                "ALTER TABLE units ADD COLUMN project_name TEXT",
+            ),
+            (
+                "project_kind",
+                "ALTER TABLE units ADD COLUMN project_kind TEXT",
+            ),
+            (
+                "units_free",
+                "ALTER TABLE units ADD COLUMN units_free INTEGER",
+            ),
+        ] {
+            let there = "SELECT EXISTS (SELECT 1 FROM pragma_table_info('units') WHERE name = ?)";
+            let there: bool = sqlx::query_scalar(there)
+                .bind(name)
+                .fetch_one(&pool)
+                .await?;
+            if !there {
+                sqlx::raw_sql(add).execute(&pool).await?;
+            }
+        }
+        sqlx::raw_sql(UNITS).execute(&pool).await?;
         Ok(Self {
             pool,
             key_hash: token::hash(key.trim()),
@@ -133,7 +175,8 @@ impl From<sqlx::Error> for Problem {
 const UNIT_JSON: &str = "SELECT json_object('unit_id', unit_id, 'title', title,
     'category', category, 'flat_type', flat_type, 'locality', locality, 'cost', cost,
     'carpet_sqft', carpet_sqft, 'ready_by', ready_by, 'stage', stage,
-    'parking_slots', parking_slots,
+    'parking_slots', parking_slots, 'project_name', project_name,
+    'project_kind', project_kind, 'units_free', units_free,
     'has_garden', json(CASE has_garden WHEN 1 THEN 'true' WHEN 0 THEN 'false' ELSE 'null' END))
     FROM units WHERE ?1 IS NULL OR unit_id = ?1 ORDER BY unit_id";
 
@@ -341,6 +384,8 @@ struct UnitRow {
     locality: String,
     cost: i64,
     stage: String,
+    project_name: Option<String>,
+    units_free: Option<i64>,
 }
 
 #[derive(FromRow)]

@@ -14,14 +14,19 @@ mod dashboard;
 #[cfg(test)]
 mod end_to_end;
 mod fake_crm;
+mod features_page;
 mod form;
+mod import;
+mod import_page;
 #[cfg(test)]
 mod isolation;
 mod llm;
 mod login_page;
 mod money;
+#[cfg(test)]
+mod project_tests;
 mod projects;
-mod properties_page;
+mod projects_page;
 mod report;
 mod sales_page;
 mod secrets;
@@ -31,6 +36,7 @@ mod sqlite;
 mod store;
 mod token;
 mod tools;
+mod units_page;
 mod usage;
 mod users;
 mod users_page;
@@ -111,7 +117,7 @@ async fn report(slug: Option<String>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Adds fake campaigns with leads, visits and sales to one of the fake builders, or
+/// Adds fake projects and campaigns with leads, visits and sales to one of the fake builders, or
 /// removes exactly those again.
 async fn demo_data(what: Option<String>, slug: Option<String>) -> Result<(), Box<dyn Error>> {
     let slug = slug.unwrap_or("demo-homes".to_string());
@@ -126,7 +132,10 @@ async fn demo_data(what: Option<String>, slug: Option<String>) -> Result<(), Box
     let store = database.builder(builder.id);
     let done = match what.as_deref() {
         Some("add") => match store.add_demo_data(india_now()).await? {
-            true => "Added 3 fake campaigns with leads, visits and sales.",
+            true => {
+                "Added fake projects, and 3 fake campaigns with leads, visits and sales.\n\
+                 The projects are in the builder's own list, so they show in Built-in mode only."
+            }
             false => "The demo data is already there. Nothing was changed.",
         },
         Some("remove") => match store.remove_demo_data().await? {

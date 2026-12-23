@@ -15,7 +15,8 @@ use serde::Deserialize;
 use crate::cards::{Card, price_text};
 use crate::connector::{ConnectionStore, Connector};
 use crate::login_page::{please_log_in, visitor, wrong_csrf};
-use crate::projects::Availability;
+use crate::projects::{Availability, Project};
+use crate::projects_page::choices;
 use crate::sales_page::SalePanel;
 use crate::settings::Settings;
 use crate::sqlite::{Usage, User};
@@ -24,7 +25,7 @@ use crate::store::{
 };
 use crate::token;
 use crate::tools::{VISIT_BOOKED, VISIT_REFUSED, VISIT_REQUESTED, visit_text};
-use crate::users::Role;
+use crate::users::{Access, Role};
 use crate::web::{App, CONTACT_FORM, WebModel, colour_file};
 
 const LATEST_LEADS: usize = 5;
@@ -49,10 +50,20 @@ pub struct Layout {
     pub switched_off: bool,
 }
 
+/// One project in a filter.
+pub struct Choice {
+    pub id: u32,
+    pub name: String,
+    pub selected: bool,
+}
+
 #[derive(Template)]
 #[template(path = "overview.html")]
 struct OverviewPage {
     layout: Layout,
+    projects: Vec<Choice>,
+    /// Added to the links, so the next page has the same filter: "?project=3" or "".
+    query: String,
     new_today: usize,
     upcoming_visits: usize,
     visits_to_check: usize,
@@ -70,6 +81,7 @@ struct OverviewPage {
 struct LeadsPage {
     layout: Layout,
     filters: Filters,
+    projects: Vec<Choice>,
     statuses: [Status; 5],
     areas: Vec<String>,
     bhks: Vec<String>,
@@ -82,6 +94,8 @@ struct LeadsPage {
 pub struct LeadPage {
     layout: Layout,
     lead: LeadRow,
+    /// The projects the buyer asked about, visited or bought in.
+    projects: Vec<String>,
     pub sale: SalePanel,
     /// Set if the buyer came back through another campaign.
     latest_campaign: Option<String>,
@@ -98,6 +112,7 @@ pub struct LeadPage {
 #[template(path = "visits.html")]
 struct VisitsPage {
     layout: Layout,
+    projects: Vec<Choice>,
     visits_to_check: usize,
     upcoming: Vec<VisitRow>,
     /// Also upcoming, but for a property in the list of the other mode.
@@ -128,7 +143,7 @@ struct OwnersOnlyPage {
 // Rows with everything already turned into text.
 
 #[derive(Clone, Copy, PartialEq)]
-enum Status {
+pub enum Status {
     NeedsAttention,
     Sold,
     VisitBooked,
@@ -174,7 +189,7 @@ impl Status {
     }
 
     /// Used in the address bar and as a CSS class.
-    fn key(&self) -> &'static str {
+    pub fn key(&self) -> &'static str {
         match self {
             Self::NeedsAttention => "attention",
             Self::Sold => "sold",
@@ -184,7 +199,7 @@ impl Status {
         }
     }
 
-    fn label(&self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Self::NeedsAttention => "Needs attention",
             Self::Sold => "Sold",
@@ -195,19 +210,19 @@ impl Status {
     }
 }
 
-struct LeadRow {
-    id: u32,
-    name: String,
-    phone: Option<String>,
-    kind: String,
-    area: String,
-    bhk: String,
-    budget: String,
-    status: Status,
-    last_message: String,
+pub struct LeadRow {
+    pub id: u32,
+    pub name: String,
+    pub phone: Option<String>,
+    pub kind: String,
+    pub area: String,
+    pub bhk: String,
+    pub budget: String,
+    pub status: Status,
+    pub last_message: String,
     /// The campaign that brought the lead, or "Direct".
-    campaign: String,
-    demo: bool,
+    pub campaign: String,
+    pub demo: bool,
 }
 
 impl LeadRow {
@@ -230,23 +245,24 @@ impl LeadRow {
     }
 }
 
-struct VisitRow {
-    lead_id: u32,
-    name: String,
-    phone: Option<String>,
-    project_name: String,
-    starts_at: NaiveDateTime,
-    date: String,
-    time: String,
-    past: bool,
+pub struct VisitRow {
+    pub lead_id: u32,
+    pub name: String,
+    pub phone: Option<String>,
+    pub project_name: String,
+    pub unit: String,
+    pub starts_at: NaiveDateTime,
+    pub date: String,
+    pub time: String,
+    pub past: bool,
     /// Set if the visit is still to come but the property is Sold or Hidden now.
-    problem: Option<&'static str>,
+    pub problem: Option<&'static str>,
     /// Set if the property is not in the list of today's mode. Then nobody here knows if
     /// it is still for sale.
-    other_list: Option<&'static str>,
+    pub other_list: Option<&'static str>,
     /// Set if the visit is not booked in the builder's CRM.
-    not_booked: Option<&'static str>,
-    refused: bool,
+    pub not_booked: Option<&'static str>,
+    pub refused: bool,
 }
 
 fn visit_rows(lead: &Lead, now: NaiveDateTime) -> Vec<VisitRow> {
@@ -259,6 +275,7 @@ fn visit_rows(lead: &Lead, now: NaiveDateTime) -> Vec<VisitRow> {
                 name: display_name(lead),
                 phone: lead.contact.phone.clone(),
                 project_name: visit.project_name.clone(),
+                unit: visit.unit.clone(),
                 starts_at,
                 date: visit.date.format("%a, %-d %b %Y").to_string(),
                 time: visit.time.format("%H:%M").to_string(),
@@ -280,13 +297,15 @@ fn visit_rows(lead: &Lead, now: NaiveDateTime) -> Vec<VisitRow> {
 }
 
 fn other_list(visit: &Visit) -> Option<&'static str> {
-    match (visit.list, visit.project_status) {
+    match (visit.list, visit.status) {
         (PropertyList::Current, _) => None,
         // The builder's own list only changes by hand, so what it says is still true.
-        (PropertyList::BuiltIn, Availability::Available) => Some("Built-in property"),
-        (PropertyList::BuiltIn, Availability::Sold) => Some("Built-in property, marked Sold there"),
+        (PropertyList::BuiltIn, Availability::Available) => Some("Built-in project"),
+        (PropertyList::BuiltIn, Availability::SoldOut) => {
+            Some("Built-in project, marked Sold out there")
+        }
         (PropertyList::BuiltIn, Availability::Hidden) => {
-            Some("Built-in property, marked Hidden there")
+            Some("Built-in project, marked Hidden there")
         }
         // Copied some time ago, so its status may be wrong.
         (PropertyList::OtherCrm, _) => Some("From a CRM that is not connected now"),
@@ -402,11 +421,12 @@ pub struct Filters {
     status: String,
     area: String,
     bhk: String,
+    project: String,
 }
 
 impl Filters {
     fn active(&self) -> bool {
-        [&self.q, &self.status, &self.area, &self.bhk]
+        [&self.q, &self.status, &self.area, &self.bhk, &self.project]
             .iter()
             .any(|value| !value.trim().is_empty())
     }
@@ -430,6 +450,13 @@ impl Filters {
             || row.area.to_lowercase().contains(&q)
             || (!compact.is_empty() && phone.contains(&compact))
     }
+}
+
+/// `?project=3` in the address shows only what belongs to that project.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct ProjectFilter {
+    pub project: String,
 }
 
 /// `?saved=true` in the address shows "Saved" after a form was sent.
@@ -502,7 +529,63 @@ pub struct Start {
     pub store: Connector,
     pub user: User,
     leads: Vec<Lead>,
+    /// The projects of today's mode that this person may see.
+    pub projects: Vec<Project>,
+    pub access: Access,
     pub now: NaiveDateTime,
+}
+
+impl Start {
+    /// If this person only sees chosen projects.
+    pub fn is_limited(&self) -> bool {
+        self.access != Access::All
+    }
+
+    /// Leaves only what belongs to this project.
+    pub fn only_project(&mut self, id: u32) {
+        limit(&mut self.leads, &Access::Only(BTreeSet::from([id])));
+    }
+
+    /// The same for a filter in the address. Returns the project, if there is such a one.
+    pub fn filter(&mut self, project: &str) -> Option<u32> {
+        let found = self.projects.iter().find(|p| p.id.to_string() == project);
+        let id = found.map(|project| project.id)?;
+        self.only_project(id);
+        Some(id)
+    }
+
+    /// The newest lead first.
+    pub fn lead_rows(&self) -> Vec<LeadRow> {
+        let leads = self.leads.iter().rev();
+        leads.map(|lead| LeadRow::new(lead, self.now)).collect()
+    }
+
+    /// The latest visit first.
+    pub fn visit_rows(&self) -> Vec<VisitRow> {
+        let leads = self.leads.iter();
+        let mut rows: Vec<_> = leads.flat_map(|lead| visit_rows(lead, self.now)).collect();
+        rows.sort_by_key(|visit| Reverse(visit.starts_at));
+        rows
+    }
+}
+
+/// Takes out every lead that has nothing to do with these projects, and from the others the
+/// visits and alerts for other projects.
+fn limit(leads: &mut Vec<Lead>, access: &Access) {
+    if *access == Access::All {
+        return;
+    }
+    for lead in leads.iter_mut() {
+        lead.projects.retain(|id| access.allows(*id));
+        lead.visits.retain(|visit| access.allows(visit.project_id));
+        lead.alerts
+            .retain(|alert| alert.project_id.is_none_or(|id| access.allows(id)));
+        lead.pending = lead
+            .pending
+            .take()
+            .filter(|pending| access.allows(pending.visit.project_id));
+    }
+    leads.retain(|lead| !lead.projects.is_empty());
 }
 
 /// Checks the login and loads the leads. `role` is who may open the page. If that
@@ -531,14 +614,35 @@ async fn load<M: WebModel>(
         let settings = store.settings().await?;
         let leads = store.all_leads().await?;
         let connected = store.connection().await?.connected;
-        Ok::<_, StoreError>((builder, settings, leads, connected))
+        let projects = store.all_projects().await?;
+        let access = store.local().access_of(&user).await?;
+        let campaigns = store.local().campaigns().await?;
+        Ok::<_, StoreError>((
+            builder, settings, leads, connected, projects, access, campaigns,
+        ))
     };
-    let (builder, settings, leads, connected) = match loaded.await {
-        Ok(loaded) => loaded,
-        Err(error) => return Err(Box::new(problem(&error))),
-    };
+    let (builder, settings, mut leads, connected, mut projects, access, campaigns) =
+        match loaded.await {
+            Ok(loaded) => loaded,
+            Err(error) => return Err(Box::new(problem(&error))),
+        };
+    // The only place that limits what sales staff see. Every page gets its data from here.
+    projects.retain(|project| access.allows(project.id));
+    limit(&mut leads, &access);
+    if access != Access::All {
+        let seen = |name: &String| {
+            let mut campaigns = campaigns.iter().filter(|c| c.name == *name);
+            campaigns.any(|c| c.project_id.is_some_and(|id| access.allows(id)))
+        };
+        for lead in &mut leads {
+            for name in [&mut lead.origin.campaign, &mut lead.origin.latest_campaign] {
+                if name.as_ref().is_some_and(|name| !seen(name)) {
+                    *name = Some("Another campaign".to_string());
+                }
+            }
+        }
+    }
     // By the day they came. Demo leads are made later than the dates they have.
-    let mut leads = leads;
     leads.sort_by_key(|lead| (lead.created_at, lead.id));
     let open_alerts = leads
         .iter()
@@ -562,6 +666,8 @@ async fn load<M: WebModel>(
         store,
         user,
         leads,
+        projects,
+        access,
         now: (app.clock)(),
     })
 }
@@ -581,17 +687,24 @@ pub async fn brand_css<M: WebModel>(
     }
 }
 
-pub async fn overview<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: CookieJar) -> Response {
+pub async fn overview<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
+    cookies: CookieJar,
+    Query(query): Query<ProjectFilter>,
+) -> Response {
+    let mut start = match start(&app, &cookies, Role::Staff, "overview").await {
+        Ok(start) => start,
+        Err(response) => return *response,
+    };
+    let project = start.filter(&query.project);
     let Start {
         layout,
         leads,
         now,
         store,
+        projects,
         ..
-    } = match start(&app, &cookies, Role::Staff, "overview").await {
-        Ok(start) => start,
-        Err(response) => return *response,
-    };
+    } = start;
     let created_today = |lead: &&Lead| lead.created_at.is_some_and(|at| at.date() == now.date());
     let queue = match store.queue().await {
         Ok(queue) => queue,
@@ -607,6 +720,8 @@ pub async fn overview<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: Cook
     };
     let template = OverviewPage {
         layout,
+        projects: choices(&projects, project),
+        query: project.map_or(String::new(), |id| format!("?project={id}")),
         waiting: queued(false),
         failed: queued(true),
         warnings: usage.warnings(),
@@ -634,12 +749,19 @@ pub async fn leads<M: WebModel>(
     cookies: CookieJar,
     Query(filters): Query<Filters>,
 ) -> Response {
-    let Start {
-        layout, leads, now, ..
-    } = match start(&app, &cookies, Role::Staff, "leads").await {
+    let mut start = match start(&app, &cookies, Role::Staff, "leads").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
+    let total = start.leads.len();
+    let project = start.filter(&filters.project);
+    let Start {
+        layout,
+        leads,
+        now,
+        projects,
+        ..
+    } = start;
     // Sets keep each choice once and in order. The key ignores letter case.
     let areas: BTreeMap<String, String> = leads
         .iter()
@@ -650,10 +772,11 @@ pub async fn leads<M: WebModel>(
 
     let template = LeadsPage {
         layout,
+        projects: choices(&projects, project),
         statuses: Status::ALL,
         areas: areas.into_values().collect(),
         bhks: bhks.into_iter().map(|n| n.to_string()).collect(),
-        total: leads.len(),
+        total,
         // The newest lead first.
         leads: leads
             .iter()
@@ -689,6 +812,8 @@ pub async fn prepare_lead<M: WebModel>(
         leads,
         now,
         store,
+        projects,
+        access,
         ..
     } = start(app, cookies, Role::Staff, "leads").await?;
     let Some(lead) = leads.iter().find(|lead| lead.id == id) else {
@@ -697,11 +822,23 @@ pub async fn prepare_lead<M: WebModel>(
     };
     let failed = |error| Box::new(problem(&error));
     let messages = store.recent_messages(id, u32::MAX).await.map_err(failed)?;
-    let projects = store.all_projects().await.map_err(failed)?;
-    let sales = store.local().sales_of(id).await.map_err(failed)?;
+    let sales = store.local().sales(Some(id), None);
+    let sales = sales.await.map_err(failed)?;
     Ok(LeadPage {
+        projects: projects
+            .iter()
+            .filter(|project| lead.projects.contains(&project.id))
+            .map(|project| project.name.clone())
+            .collect(),
+        sale: SalePanel::new(
+            lead,
+            &projects,
+            sales,
+            &access,
+            layout.connected,
+            now.date(),
+        ),
         layout,
-        sale: SalePanel::new(lead, &projects, sales, now.date()),
         latest_campaign: lead
             .origin
             .latest_campaign
@@ -733,13 +870,23 @@ fn sorted_alerts(mut alerts: Vec<AlertRow>) -> Vec<AlertRow> {
     alerts
 }
 
-pub async fn visits<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: CookieJar) -> Response {
-    let Start {
-        layout, leads, now, ..
-    } = match start(&app, &cookies, Role::Staff, "visits").await {
+pub async fn visits<M: WebModel>(
+    State(app): State<Arc<App<M>>>,
+    cookies: CookieJar,
+    Query(query): Query<ProjectFilter>,
+) -> Response {
+    let mut start = match start(&app, &cookies, Role::Staff, "visits").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
+    let project = start.filter(&query.project);
+    let Start {
+        layout,
+        leads,
+        now,
+        projects,
+        ..
+    } = start;
     let (mut past, mut upcoming): (Vec<_>, Vec<_>) = leads
         .iter()
         .flat_map(|lead| visit_rows(lead, now))
@@ -751,6 +898,7 @@ pub async fn visits<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: Cookie
         .partition(|visit| visit.other_list.is_some());
     let template = VisitsPage {
         layout,
+        projects: choices(&projects, project),
         visits_to_check: visits_to_check(&leads, now),
         upcoming,
         other_list,
@@ -793,7 +941,15 @@ pub async fn alert_done<M: WebModel>(
         Ok(login) => login,
         Err(response) => return *response,
     };
-    // An alert of another builder is not found, so nothing happens.
+    // Sales staff can only close alerts that they can see.
+    let start = match start(&app, &cookies, Role::Staff, "alerts").await {
+        Ok(start) => start,
+        Err(response) => return *response,
+    };
+    let mut alerts = start.leads.iter().flat_map(|lead| &lead.alerts);
+    if !alerts.any(|alert| alert.id == id) {
+        return Redirect::to("/dashboard/alerts").into_response();
+    }
     if let Err(error) = login.store.mark_alert_done(id, (app.clock)()).await {
         return problem(&error);
     }
@@ -851,6 +1007,7 @@ mod tests {
             last_message_at: None,
             origin: Origin::default(),
             sold: false,
+            projects: vec![],
         }
     }
 
@@ -861,6 +1018,7 @@ mod tests {
             summary: "Test".to_string(),
             created_at: now(),
             done_at: done.then(now),
+            project_id: None,
         }
     }
 
@@ -875,7 +1033,9 @@ mod tests {
         lead.visits.push(Visit {
             project_id: 1,
             state: VisitState::Booked,
-            project_status: Availability::Available,
+            unit: "2 BHK Flat".to_string(),
+            unit_id: 1,
+            status: Availability::Available,
             list: PropertyList::Current,
             project_name: "Demo Lake View".to_string(),
             date,
@@ -907,6 +1067,7 @@ mod tests {
             status: status.to_string(),
             area: area.to_string(),
             bhk: bhk.to_string(),
+            project: String::new(),
         };
         for ok in [
             filters("", "", "", ""),

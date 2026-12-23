@@ -1,6 +1,6 @@
 //! Who may log in: roles, passwords and the limits against guessing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -52,6 +52,23 @@ impl Role {
 
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|role| role.key() == key)
+    }
+}
+
+/// The projects that a person may see on the dashboard.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Access {
+    All,
+    /// Only for sales staff.
+    Only(BTreeSet<u32>),
+}
+
+impl Access {
+    pub fn allows(&self, project_id: u32) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(projects) => projects.contains(&project_id),
+        }
     }
 }
 
