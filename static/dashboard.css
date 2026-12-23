@@ -1,0 +1,113 @@
+/* Login */
+.login { max-width: 380px; margin: 12vh auto 0; padding: 0 16px; }
+.login-box { padding: 28px 24px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.login h1 { margin: 16px 0 4px; }
+.login form { display: grid; gap: 8px; margin-top: 20px; }
+.login button { margin-top: 8px; }
+.login .error { margin-top: 16px; }
+
+/* Layout: a menu on the left, or on top on phones */
+.layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); min-height: 100vh; }
+.menu { padding: 20px 14px; border-right: 1px solid var(--line); background: var(--surface); }
+.menu-inner { position: sticky; top: 20px; display: grid; gap: 20px; }
+.builder { display: flex; align-items: center; gap: 10px; font: 600 1.1rem/1.2 Georgia, "Times New Roman", serif; }
+.menu nav { display: grid; gap: 4px; }
+.menu nav a { display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 8px 12px; border-radius: 8px; color: var(--text); text-decoration: none; }
+.menu nav a:hover { background: var(--page); }
+.menu nav a[aria-current] { background: var(--tint); color: var(--main); font-weight: 600; }
+.count { min-width: 24px; padding: 0 7px; border-radius: 12px; background: var(--main); color: #fff; font-size: .82rem; font-weight: 600; text-align: center; }
+.menu form button { width: 100%; }
+
+.content { width: 100%; max-width: 1180px; padding: 28px 32px 56px; }
+.content > h1 { margin-bottom: 20px; }
+.content > h2, .panel > h2 { margin-bottom: 12px; }
+.content > h2 { margin-top: 32px; }
+.section-head { display: flex; justify-content: space-between; align-items: baseline; margin: 32px 0 12px; }
+
+.numbers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.numbers a { padding: 16px 18px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text); text-decoration: none; }
+.numbers a:hover { border-color: var(--main); }
+.numbers strong { display: block; color: var(--main); font: 600 2rem/1.2 Georgia, "Times New Roman", serif; }
+
+.filters { display: grid; grid-template-columns: minmax(200px, 2fr) repeat(3, minmax(120px, 1fr)) auto; align-items: end; gap: 12px; margin-bottom: 18px; }
+.filters label { display: grid; gap: 4px; font-size: .88rem; font-weight: 600; }
+.filters input, .filters select { width: 100%; font-weight: 400; font-size: 1rem; }
+.filter-buttons { display: flex; gap: 8px; }
+
+table { width: 100%; border: 1px solid var(--line); border-spacing: 0; border-radius: 10px; background: var(--surface); }
+th, td { padding: 12px 14px; text-align: left; vertical-align: top; overflow-wrap: break-word; }
+th { color: var(--muted); font-size: .85rem; white-space: nowrap; }
+td { border-top: 1px solid var(--line); }
+.nowrap { white-space: nowrap; }
+td a.name { font-weight: 600; }
+
+.badge { display: inline-block; padding: 1px 9px; border: 1px solid var(--line); border-radius: 5px; background: var(--page); font-size: .85rem; font-weight: 600; white-space: nowrap; }
+.badge.attention { border-color: var(--main); background: var(--main); color: #fff; }
+.badge.booked { border-color: var(--main); background: var(--tint); color: var(--main); }
+.badge.new { background: var(--surface); color: var(--muted); }
+
+.showing { margin-bottom: 10px; }
+.empty { padding: 32px 20px; border: 1px dashed var(--control); border-radius: 10px; text-align: center; }
+.empty p { max-width: 46ch; margin: 4px auto 0; color: var(--muted); }
+
+.alerts { display: grid; gap: 10px; list-style: none; }
+.alerts li { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.alerts li > div { min-width: 0; overflow-wrap: anywhere; }
+.alerts li.open { border-left: 4px solid var(--main); }
+.alerts form { flex: none; }
+
+/* One lead */
+.back { display: inline-block; margin-bottom: 12px; }
+.lead-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 20px; overflow-wrap: anywhere; }
+.lead-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; gap: 16px; }
+.lead-grid > div { display: grid; gap: 16px; }
+.panel { padding: 18px 20px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.panel dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 20px; }
+.panel dt { color: var(--muted); }
+.panel dd { overflow-wrap: anywhere; }
+.panel .alerts li { padding: 12px 14px; flex-wrap: wrap; }
+.plain { display: grid; gap: 8px; list-style: none; }
+.history { display: grid; gap: 12px; }
+.history div { padding: 10px 14px; border-left: 3px solid var(--line); overflow-wrap: anywhere; }
+.history .ai { border-left-color: var(--main); background: var(--tint); }
+.history p { white-space: pre-wrap; }
+.history small { color: var(--muted); }
+
+@media (max-width: 960px) {
+  .lead-grid { grid-template-columns: minmax(0, 1fr); }
+  .filters { grid-template-columns: 1fr 1fr 1fr; }
+  .filters .search { grid-column: 1 / -1; }
+}
+
+/* Phones and tablets, where the wide tables don't fit */
+@media (max-width: 1120px) {
+  .layout { display: block; }
+  .menu { padding: 12px 16px 0; border-right: 0; border-bottom: 1px solid var(--line); }
+  .menu-inner { position: static; grid-template-columns: 1fr auto; align-items: center; gap: 10px; }
+  .menu nav { grid-column: 1 / -1; grid-row: 2; grid-template-columns: repeat(4, auto); justify-content: space-between; margin: 0 -8px; }
+  .menu nav a { gap: 5px; padding: 8px; border-radius: 0; font-size: .95rem; }
+  .menu nav a[aria-current] { background: none; box-shadow: inset 0 -3px var(--main); }
+  .count { min-width: 20px; padding: 0 5px; }
+  .content { padding: 20px 16px 40px; }
+  .numbers { gap: 8px; }
+  .numbers a { padding: 12px; font-size: .88rem; line-height: 1.35; }
+  .numbers strong { font-size: 1.6rem; }
+  .filters { grid-template-columns: 1fr 1fr; }
+  .filter-buttons > * { flex: 1; padding: 9px 6px; text-align: center; }
+
+  /* Each table row becomes a card. data-label is the column's name. */
+  table, tr, td { display: block; }
+  table { border: 0; background: none; }
+  tbody { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 310px), 1fr)); gap: 12px; }
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  tr { padding: 12px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+  td { display: flex; justify-content: space-between; gap: 16px; padding: 4px 0; border: 0; text-align: right; overflow-wrap: anywhere; }
+  td::before { content: attr(data-label); flex: none; color: var(--muted); }
+  td.title { display: block; padding-bottom: 8px; font-size: 1.08rem; text-align: left; }
+  td.title::before { content: none; }
+}
+
+@media (max-width: 600px) {
+  .alerts li { flex-direction: column; align-items: stretch; }
+  .alerts form button { width: 100%; }
+}

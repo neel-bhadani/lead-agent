@@ -14,6 +14,13 @@ fn lead_text(lead: &Lead) -> String {
     let wants = &lead.requirements;
     let or_unknown = |value: Option<String>| value.unwrap_or("not given".to_string());
 
+    // The details themselves are only on the dashboard, not in the terminal.
+    let contact = match (&lead.contact.name, &lead.contact.phone) {
+        (Some(_), Some(_)) => "saved",
+        (None, None) => "not given",
+        _ => "incomplete",
+    };
+
     let mut lines = vec![
         format!("Lead {}: {}", lead.id, one_line(&lead.name)),
         format!(
@@ -22,6 +29,7 @@ fn lead_text(lead: &Lead) -> String {
             or_unknown(wants.bhk.map(|n| n.to_string())),
             or_unknown(wants.max_price_lakh.map(|n| format!("Rs {n} lakh"))),
         ),
+        format!("  Contact: {contact}"),
         format!("  Visits: {}", lead.visits.len()),
     ];
     for visit in &lead.visits {
@@ -43,13 +51,20 @@ fn lead_text(lead: &Lead) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Alert, Requirements, Visit};
+    use crate::store::{Alert, Contact, Requirements, Visit};
 
     #[test]
     fn shows_leads_visits_and_alerts() {
         let lead = Lead {
             id: 1,
             name: "Test Buyer".to_string(),
+            contact: Contact {
+                name: Some("Secret Name".to_string()),
+                phone: Some("+919800000000".to_string()),
+            },
+            pending: None,
+            created_at: None,
+            last_message_at: None,
             requirements: Requirements {
                 area: Some("Baner".to_string()),
                 bhk: Some(2),
@@ -61,6 +76,8 @@ mod tests {
                 time: "16:30:00".parse().unwrap(),
             }],
             alerts: vec![Alert {
+                id: 1,
+                done_at: None,
                 reason: "upset".to_string(),
                 summary: "Waited too long.".to_string(),
                 created_at: "2026-12-22T14:30:00".parse().unwrap(),
@@ -70,6 +87,7 @@ mod tests {
         let expected = "\
 Lead 1: Test Buyer
   Area: Baner | BHK: 2 | Budget: not given
+  Contact: saved
   Visits: 1
     - Demo Green Heights on Wednesday, 23 December 2026 at 16:30
   Alerts: 1

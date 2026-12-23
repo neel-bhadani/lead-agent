@@ -1,0 +1,16 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Visits{% endblock %}
+{% block content %}
+<h1>Visits</h1>
+<h2>Upcoming</h2>
+{% if upcoming.is_empty() %}
+<div class="empty"><h3>No upcoming visits</h3><p>A visit appears here after a buyer confirms it in the chat.</p></div>
+{% else %}
+{% call ui::visit_table(upcoming) %}{% endcall %}
+{% endif %}
+{% if !past.is_empty() %}
+<h2>Past</h2>
+{% call ui::visit_table(past) %}{% endcall %}
+{% endif %}
+{% endblock %}

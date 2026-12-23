@@ -4,14 +4,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+askama = "0.16.1"
+axum = "0.8.9"
+axum-extra = { version = "0.12.7", features = ["cookie"] }
 chrono = { version = "0.4.46", default-features = false, features = ["std", "now"] }
 dotenvy = "0.15.7"
 fastrand = "2.5.0"
+getrandom = "0.4.4"
 reqwest = { version = "0.13.5", features = ["json"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "chrono", "migrate", "macros"] }
 tokio = { version = "1.55.0", features = ["full"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }

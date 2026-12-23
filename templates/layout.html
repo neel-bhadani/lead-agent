@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{% endblock %}: {{ layout.brand }}</title>
+  <link rel="stylesheet" href="/brand.css">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <div class="layout">
+    <header class="menu">
+      <div class="menu-inner">
+        <div class="builder"><span class="monogram" aria-hidden="true">{{ crate::brand::initial() }}</span>{{ layout.brand }}</div>
+        <nav aria-label="Dashboard">
+          <a href="/dashboard"{% if layout.active == "overview" %} aria-current="page"{% endif %}>Overview</a>
+          <a href="/dashboard/leads"{% if layout.active == "leads" %} aria-current="page"{% endif %}>Leads</a>
+          <a href="/dashboard/visits"{% if layout.active == "visits" %} aria-current="page"{% endif %}>Visits</a>
+          <a href="/dashboard/alerts"{% if layout.active == "alerts" %} aria-current="page"{% endif %}>Alerts{% if layout.open_alerts > 0 %} <span class="count">{{ layout.open_alerts }}<span class="visually-hidden"> open</span></span>{% endif %}</a>
+        </nav>
+        <form method="post" action="/dashboard/logout">
+          <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+          <button class="outline">Log out</button>
+        </form>
+      </div>
+    </header>
+    <main class="content">
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</body>
+</html>

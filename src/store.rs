@@ -3,21 +3,57 @@
 
 use std::fmt;
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use serde::Serialize;
 
+use crate::cards::Card;
 use crate::projects::Project;
 
 /// The lead used in the terminal chat until real ones arrive.
 pub const FAKE_LEAD_ID: u32 = 1;
+/// After this a pending visit no longer counts and must be proposed again.
+const PENDING_VISIT_HOURS: i64 = 24;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lead {
     pub id: u32,
+    /// A label from us, such as "Web visitor 5". The buyer's own name is in `contact`.
     pub name: String,
+    pub contact: Contact,
     pub requirements: Requirements,
     pub visits: Vec<Visit>,
+    /// Use `pending_visit()` to read it, because it may have expired.
+    pub pending: Option<PendingVisit>,
     pub alerts: Vec<Alert>,
+    pub created_at: Option<NaiveDateTime>,
+    pub last_message_at: Option<NaiveDateTime>,
+}
+
+impl Lead {
+    /// The visit waiting for the buyer's yes, unless it is too old.
+    pub fn pending_visit(&self, now: NaiveDateTime) -> Option<&PendingVisit> {
+        self.pending
+            .as_ref()
+            .filter(|p| now - p.proposed_at < TimeDelta::hours(PENDING_VISIT_HOURS))
+    }
+}
+
+/// How to reach the buyer. None means they have not told us yet.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Contact {
+    pub name: Option<String>,
+    /// Always in one format, such as +919800000000.
+    pub phone: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingVisit {
+    pub visit: Visit,
+    pub proposed_at: NaiveDateTime,
+    /// A reply was sent after the proposal, so the buyer could see it.
+    pub shown: bool,
+    /// The buyer wrote again after that reply.
+    pub answered: bool,
 }
 
 /// What the buyer wants. None means they have not told us yet.
@@ -35,12 +71,23 @@ pub struct Visit {
     pub time: NaiveTime,
 }
 
-/// A message for the salesperson.
+/// A new message for the salesperson.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Alert {
+pub struct NewAlert {
     pub reason: String,
     pub summary: String,
     pub created_at: NaiveDateTime,
+}
+
+/// A saved alert.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alert {
+    pub id: u32,
+    pub reason: String,
+    pub summary: String,
+    pub created_at: NaiveDateTime,
+    /// None while the alert is open.
+    pub done_at: Option<NaiveDateTime>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -49,46 +96,116 @@ pub enum Sender {
     Ai,
 }
 
-/// One line of the chat, as plain text.
+/// One message of the chat, as plain text.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ChatMessage {
+pub struct NewMessage {
     pub sender: Sender,
     pub text: String,
     pub sent_at: NaiveDateTime,
+    /// The channel's own id for a buyer message, used to spot a retry.
+    pub client_id: Option<String>,
+    /// For the AI: the buyer message this answers.
+    pub reply_to: Option<u32>,
+    pub cards: Vec<Card>,
 }
 
-pub trait LeadStore {
-    async fn lead(&self, lead_id: u32) -> Result<Option<Lead>, StoreError>;
-    async fn all_leads(&self) -> Result<Vec<Lead>, StoreError>;
-    async fn save_requirements(&self, lead_id: u32, wants: &Requirements)
-    -> Result<(), StoreError>;
+/// A saved message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatMessage {
+    pub id: u32,
+    pub message: NewMessage,
+}
 
-    async fn search_projects(
+/// `Send` means the work may move between threads, which the web server needs
+/// because it answers many buyers at once.
+pub trait LeadStore: Send + Sync {
+    fn lead(&self, lead_id: u32) -> impl Future<Output = Result<Option<Lead>, StoreError>> + Send;
+    fn all_leads(&self) -> impl Future<Output = Result<Vec<Lead>, StoreError>> + Send;
+    fn save_requirements(
+        &self,
+        lead_id: u32,
+        wants: &Requirements,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn search_projects(
         &self,
         area: &str,
         bhk: u8,
         max_price_lakh: u32,
-    ) -> Result<Vec<Project>, StoreError>;
+    ) -> impl Future<Output = Result<Vec<Project>, StoreError>> + Send;
     /// Finds a project by its full name, in any letter case.
-    async fn find_project(&self, name: &str) -> Result<Option<Project>, StoreError>;
+    fn find_project(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<Project>, StoreError>> + Send;
 
-    /// Saves the visit and its alert together: either both are saved or neither.
-    /// Returns false if the same visit is already booked.
-    async fn book_visit(
+    fn save_contact(
+        &self,
+        lead_id: u32,
+        contact: &Contact,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// Saves a visit for the buyer to confirm. It replaces an earlier one.
+    fn propose_visit(
         &self,
         lead_id: u32,
         visit: &Visit,
-        alert: &Alert,
-    ) -> Result<bool, StoreError>;
-    async fn add_alert(&self, lead_id: u32, alert: &Alert) -> Result<(), StoreError>;
+        now: NaiveDateTime,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    /// Turns the pending visit into a booked one and saves its alert: either all
+    /// of it is saved or nothing. Fails if exactly this visit is not pending.
+    /// Returns false if the same visit is already booked.
+    fn book_visit(
+        &self,
+        lead_id: u32,
+        visit: &Visit,
+        alert: &NewAlert,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    fn add_alert(
+        &self,
+        lead_id: u32,
+        alert: &NewAlert,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    async fn add_message(&self, lead_id: u32, message: &ChatMessage) -> Result<(), StoreError>;
+    fn add_message(
+        &self,
+        lead_id: u32,
+        message: &NewMessage,
+    ) -> impl Future<Output = Result<u32, StoreError>> + Send;
+    /// Returns false if there is no such open alert.
+    fn mark_alert_done(
+        &self,
+        alert_id: u32,
+        now: NaiveDateTime,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Finds a buyer message by the channel's id, and the reply it got, if any.
+    fn find_message(
+        &self,
+        lead_id: u32,
+        client_id: &str,
+    ) -> impl Future<Output = Result<Option<(ChatMessage, Option<ChatMessage>)>, StoreError>> + Send;
     /// The newest `limit` messages, oldest first.
-    async fn recent_messages(
+    fn recent_messages(
         &self,
         lead_id: u32,
         limit: u32,
-    ) -> Result<Vec<ChatMessage>, StoreError>;
+    ) -> impl Future<Output = Result<Vec<ChatMessage>, StoreError>> + Send;
+}
+
+/// Which browser belongs to which lead. Separate from `LeadStore`, because this
+/// stays in our own database even if a builder's leads live in their CRM.
+pub trait SessionStore: Send + Sync {
+    fn lead_for_session(
+        &self,
+        token_hash: &str,
+    ) -> impl Future<Output = Result<Option<u32>, StoreError>> + Send;
+    /// Creates a new lead for a new browser and returns the lead's id.
+    fn start_session(
+        &self,
+        token_hash: &str,
+        now: NaiveDateTime,
+    ) -> impl Future<Output = Result<u32, StoreError>> + Send;
 }
 
 #[derive(Debug, PartialEq)]

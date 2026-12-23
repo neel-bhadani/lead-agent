@@ -1,0 +1,17 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Overview{% endblock %}
+{% block content %}
+<h1>Overview</h1>
+<div class="numbers">
+  <a href="/dashboard/leads"><strong>{{ new_today }}</strong> New leads today</a>
+  <a href="/dashboard/visits"><strong>{{ upcoming_visits }}</strong> Upcoming visits</a>
+  <a href="/dashboard/alerts"><strong>{{ layout.open_alerts }}</strong> Open alerts</a>
+</div>
+<div class="section-head"><h2>Latest leads</h2><a href="/dashboard/leads">See all leads</a></div>
+{% if latest.is_empty() %}
+<div class="empty"><h3>No leads yet</h3><p>A lead appears here when a buyer sends their first message in the web chat.</p></div>
+{% else %}
+{% call ui::lead_table(latest) %}{% endcall %}
+{% endif %}
+{% endblock %}

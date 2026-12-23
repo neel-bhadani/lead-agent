@@ -1,0 +1,58 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}{{ lead.name }}{% endblock %}
+{% block content %}
+<a class="back" href="/dashboard/leads">Back to leads</a>
+<div class="lead-head"><h1>{{ lead.name }}</h1><span class="badge {{ lead.status.key() }}">{{ lead.status.label() }}</span></div>
+<div class="lead-grid">
+  <div>
+    <section class="panel">
+      <h2>Contact</h2>
+      <dl>
+        <dt>Phone</dt><dd>{% call ui::phone(lead.phone) %}{% endcall %}</dd>
+        <dt>First seen</dt><dd>{{ first_seen }}</dd>
+        <dt>Last message</dt><dd>{{ lead.last_message }}</dd>
+      </dl>
+    </section>
+    <section class="panel">
+      <h2>Requirements</h2>
+      <dl>
+        <dt>Area</dt><dd>{{ lead.area }}</dd>
+        <dt>BHK</dt><dd>{{ lead.bhk }}</dd>
+        <dt>Budget</dt><dd>{{ lead.budget }}</dd>
+      </dl>
+    </section>
+    <section class="panel">
+      <h2>Visits</h2>
+      {% if let Some(visit) = pending %}<p><strong>Not booked, waiting for the buyer:</strong> {{ visit }}</p>{% endif %}
+      {% if visits.is_empty() %}<p class="muted">No booked visits yet.</p>{% else %}
+      <ul class="plain">
+        {% for visit in visits %}<li><strong>{{ visit.project_name }}</strong><br>{{ visit.date }} at {{ visit.time }}{% if visit.past %} <span class="muted">(past)</span>{% endif %}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+    <section class="panel">
+      <h2>Alerts</h2>
+      {% if alerts.is_empty() %}<p class="muted">No alerts for this buyer.</p>{% else %}
+      {% call ui::alert_list(alerts, layout.csrf, true) %}{% endcall %}
+      {% endif %}
+    </section>
+  </div>
+  <section class="panel">
+    <h2>Chat history</h2>
+    {% if messages.is_empty() %}<p class="muted">No messages yet.</p>{% else %}
+    <div class="history">
+      {% for message in messages %}
+      <div class="{% if message.from_ai %}ai{% else %}buyer{% endif %}">
+        <small><strong>{% if message.from_ai %}AI assistant{% else %}Buyer{% endif %}</strong>, {{ message.time }}</small>
+        <p>{{ message.text }}</p>
+        {% for card in message.cards %}<small>{{ card }}</small><br>
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

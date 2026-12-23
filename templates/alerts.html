@@ -1,0 +1,16 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Alerts{% endblock %}
+{% block content %}
+<h1>Alerts</h1>
+<h2>Open</h2>
+{% if open.is_empty() %}
+<div class="empty"><h3>Nothing needs your attention</h3><p>An alert appears here when a buyer books a visit, wants a person or asks something the assistant can't answer.</p></div>
+{% else %}
+{% call ui::alert_list(open, layout.csrf, false) %}{% endcall %}
+{% endif %}
+{% if !done.is_empty() %}
+<h2>Done</h2>
+{% call ui::alert_list(done, layout.csrf, false) %}{% endcall %}
+{% endif %}
+{% endblock %}

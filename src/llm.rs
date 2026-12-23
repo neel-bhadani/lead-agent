@@ -19,13 +19,13 @@ const RETRY_WAITS: [Duration; 3] = [
 const MAX_EXTRA_WAIT_MS: u64 = 500;
 
 /// What the app needs from any AI model.
-pub trait ChatModel {
-    async fn reply(
+pub trait ChatModel: Send + Sync {
+    fn reply(
         &self,
         system: &str,
         tools: &[Tool],
         history: &[Message],
-    ) -> Result<Reply, LlmError>;
+    ) -> impl Future<Output = Result<Reply, LlmError>> + Send;
 }
 
 /// One entry in the chat history.
@@ -141,6 +141,7 @@ impl From<reqwest::Error> for LlmError {
 }
 
 /// Google Gemini. It has no `Debug` on purpose, so the key can't be printed by accident.
+#[derive(Clone)]
 pub struct Gemini {
     client: reqwest::Client,
     api_key: HeaderValue,
@@ -179,9 +180,13 @@ impl Gemini {
             .header("x-goog-api-key", self.api_key.clone())
             .json(body)
             .send()
-            .await?;
+            .await
+            .inspect_err(|_| eprintln!("{}", failure_line(model, None)))?;
 
         let status = response.status().as_u16();
+        if !response.status().is_success() {
+            eprintln!("{}", failure_line(model, Some(status)));
+        }
         let body = response.text().await?;
 
         parse_response(status, &body)
@@ -200,42 +205,56 @@ impl ChatModel for Gemini {
         with_retries(
             &self.model,
             self.fallback_model.as_deref(),
-            async |model: &str| self.send(model, &body).await,
-            async |wait| tokio::time::sleep(add_random_delay(wait)).await,
+            |model| {
+                let body = &body;
+                async move { self.send(&model, body).await }
+            },
+            |wait| tokio::time::sleep(add_random_delay(wait)),
         )
         .await
     }
 }
 
+/// The line for our terminal when a model fails. It is only given the model name
+/// and status code, so it can't leak the key or the buyer's message.
+fn failure_line(model: &str, status: Option<u16>) -> String {
+    match status {
+        Some(status) => format!("AI model {model} failed with status {status}."),
+        None => format!("AI model {model} failed with no status code (no answer)."),
+    }
+}
+
 /// Tries `model`, retrying when it is busy or times out. If it is still busy
-/// at the end, tries `fallback` once.
+/// at the end, tries `fallback` once. A rate limit (429) goes to `fallback`
+/// straight away, because retrying the same model would only hit the limit again.
 ///
 /// `send` and `sleep` are passed in so tests can use fakes: no network, no waiting.
-async fn with_retries<T>(
+async fn with_retries<T, Sending, Sleeping>(
     model: &str,
     fallback: Option<&str>,
-    send: impl AsyncFn(&str) -> Result<T, LlmError>,
-    sleep: impl AsyncFn(Duration),
-) -> Result<T, LlmError> {
-    let mut result = send(model).await;
+    send: impl Fn(String) -> Sending,
+    sleep: impl Fn(Duration) -> Sleeping,
+) -> Result<T, LlmError>
+where
+    Sending: Future<Output = Result<T, LlmError>>,
+    Sleeping: Future<Output = ()>,
+{
+    let mut result = send(model.to_string()).await;
 
     for wait in RETRY_WAITS {
         if !matches!(result, Err(LlmError::Busy | LlmError::Timeout)) {
-            return result;
+            break;
         }
         eprintln!("AI is busy, trying again...");
         sleep(wait).await;
-        result = send(model).await;
+        result = send(model.to_string()).await;
     }
 
     match (result, fallback) {
-        (Err(LlmError::Busy), Some(fallback)) => {
-            eprintln!("AI is still busy, trying the backup model...");
-            match send(fallback).await {
-                // Everything failed, so show the friendly message, not the raw error.
-                Err(LlmError::Api { .. } | LlmError::Timeout) => Err(LlmError::Busy),
-                result => result,
-            }
+        (Err(LlmError::Busy | LlmError::RateLimit), Some(fallback)) => {
+            eprintln!("Trying the backup model...");
+            // If everything failed, show the friendly message, not the raw error.
+            send(fallback.to_string()).await.or(Err(LlmError::Busy))
         }
         (result, _) => result,
     }
@@ -563,8 +582,8 @@ mod tests {
         let result = with_retries(
             "main",
             fallback,
-            async |model: &str| {
-                calls.borrow_mut().push(model.to_string());
+            async |model: String| {
+                calls.borrow_mut().push(model);
                 answers.borrow_mut().next().expect("too many requests")
             },
             async |wait: Duration| waits.borrow_mut().push(wait.as_secs()),
@@ -628,7 +647,7 @@ mod tests {
 
     #[tokio::test]
     async fn does_not_retry_other_errors() {
-        for (status, body) in [(400, WRONG_KEY), (400, BAD_REQUEST), (429, RATE_LIMIT)] {
+        for (status, body) in [(400, WRONG_KEY), (400, BAD_REQUEST)] {
             let answers = vec![saved_error(status, body)];
             let (result, calls, waits) = run_fake(Some("backup"), answers).await;
 
@@ -636,6 +655,66 @@ mod tests {
             assert_eq!(calls, ["main"]);
             assert!(waits.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_uses_the_fallback_straight_away() {
+        let answers = vec![saved_error(429, RATE_LIMIT), hello()];
+        let (result, calls, waits) = run_fake(Some("backup"), answers).await;
+
+        assert_eq!(result, hello());
+        assert_eq!(calls, ["main", "backup"]);
+        assert!(waits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_during_retries_also_uses_the_fallback() {
+        let answers = vec![Err(LlmError::Busy), Err(LlmError::RateLimit), hello()];
+        let (result, calls, waits) = run_fake(Some("backup"), answers).await;
+
+        assert_eq!(result, hello());
+        assert_eq!(calls, ["main", "main", "backup"]);
+        assert_eq!(waits, [1]);
+    }
+
+    #[tokio::test]
+    async fn after_a_rate_limit_the_fallback_is_tried_only_once() {
+        for fallback_error in [
+            LlmError::RateLimit,
+            LlmError::Busy,
+            LlmError::Timeout,
+            LlmError::ModelNotFound,
+            bad_request(),
+        ] {
+            let answers = vec![Err(LlmError::RateLimit), Err(fallback_error)];
+            let (result, calls, waits) = run_fake(Some("backup"), answers).await;
+
+            assert_eq!(result, Err(LlmError::Busy)); // the friendly message
+            assert_eq!(calls, ["main", "backup"]);
+            assert!(waits.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_without_a_fallback_is_not_retried() {
+        let answers = vec![Err(LlmError::RateLimit)];
+        let (result, calls, waits) = run_fake(None, answers).await;
+
+        assert_eq!(result, Err(LlmError::RateLimit));
+        assert_eq!(calls, ["main"]);
+        assert!(waits.is_empty());
+    }
+
+    #[test]
+    fn the_failure_line_has_only_the_model_and_status() {
+        assert_eq!(
+            failure_line("fake-model", Some(429)),
+            "AI model fake-model failed with status 429."
+        );
+        assert_eq!(
+            failure_line("fake-model", None),
+            "AI model fake-model failed with no status code (no answer)."
+        );
     }
 
     #[test]

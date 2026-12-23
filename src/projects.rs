@@ -5,6 +5,9 @@ use serde::Serialize;
 pub struct Project {
     pub name: String,
     pub area: String,
+    /// Flat, Villa and so on.
+    #[serde(rename = "type")]
+    pub kind: String,
     pub bhk: u8,
     pub price_lakh: u32,
 }
@@ -14,6 +17,7 @@ pub fn fake_projects() -> [Project; 4] {
     let project = |name: &str, area: &str, bhk, price_lakh| Project {
         name: name.to_string(),
         area: area.to_string(),
+        kind: "Flat".to_string(),
         bhk,
         price_lakh,
     };

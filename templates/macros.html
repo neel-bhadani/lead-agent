@@ -1,0 +1,58 @@
+{% macro phone(value) %}{% if let Some(number) = value %}<a class="nowrap" href="tel:{{ number }}">{{ number }}</a>{% else %}<span class="muted">Not given</span>{% endif %}{% endmacro %}
+
+{% macro lead_table(leads) %}
+<table>
+  <thead><tr><th>Name</th><th>Phone</th><th>Area</th><th>BHK</th><th>Budget</th><th>Status</th><th>Last message</th></tr></thead>
+  <tbody>
+    {% for lead in leads %}
+    <tr>
+      <td class="title"><a class="name" href="/dashboard/leads/{{ lead.id }}">{{ lead.name }}</a></td>
+      <td data-label="Phone">{% call phone(lead.phone) %}{% endcall %}</td>
+      <td data-label="Area">{{ lead.area }}</td>
+      <td data-label="BHK">{{ lead.bhk }}</td>
+      <td data-label="Budget" class="nowrap">{{ lead.budget }}</td>
+      <td data-label="Status"><span class="badge {{ lead.status.key() }}">{{ lead.status.label() }}</span></td>
+      <td data-label="Last message">{{ lead.last_message }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}
+
+{% macro visit_table(visits) %}
+<table>
+  <thead><tr><th>Buyer</th><th>Phone</th><th>Project</th><th>Date</th><th>Time</th></tr></thead>
+  <tbody>
+    {% for visit in visits %}
+    <tr>
+      <td class="title"><a class="name" href="/dashboard/leads/{{ visit.lead_id }}">{{ visit.name }}</a></td>
+      <td data-label="Phone">{% call phone(visit.phone) %}{% endcall %}</td>
+      <td data-label="Project">{{ visit.project_name }}</td>
+      <td data-label="Date" class="nowrap">{{ visit.date }}</td>
+      <td data-label="Time">{{ visit.time }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endmacro %}
+
+{% macro alert_list(alerts, csrf, on_lead_page) %}
+<ul class="alerts">
+  {% for alert in alerts %}
+  <li{% if alert.done.is_none() %} class="open"{% endif %}>
+    <div>
+      <h3>{{ alert.reason }}</h3>
+      <p>{{ alert.summary }}</p>
+      <p class="muted">{% if !on_lead_page %}<a href="/dashboard/leads/{{ alert.lead_id }}">{{ alert.name }}</a>, {% if alert.phone.is_some() %}{% call phone(alert.phone) %}{% endcall %}{% else %}no phone yet{% endif %}. {% endif %}{{ alert.time }}{% if let Some(time) = alert.done %}. Done: {{ time }}{% endif %}</p>
+    </div>
+    {% if alert.done.is_none() %}
+    <form method="post" action="/dashboard/alerts/{{ alert.id }}/done" data-keep-scroll>
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      {% if on_lead_page %}<input type="hidden" name="lead" value="{{ alert.lead_id }}">{% endif %}
+      <button class="outline">Mark as done</button>
+    </form>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% endmacro %}

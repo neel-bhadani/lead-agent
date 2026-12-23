@@ -1,41 +1,75 @@
-# Project brief
+# PROJECT BRIEF
 
 ## Goal
-A Rust AI agent that handles buyer enquiries for builders and construction companies that sell their own residential projects. It chats with buyers, learns their budget, area and BHK, suggests the builder's matching projects, books site visits, and alerts the builder's sales team when a buyer is serious or needs a person.
+One AI agent product for builders and construction companies that sell property. It answers buyer enquiries, learns their needs, suggests matching properties, books site visits and alerts the sales team. It does not manage construction work.
 
-## Scope
-- Buyer enquiries only: questions, project search, site visits and alerts to the sales team.
-- It does not manage construction work.
-- The customer is a builder, not a general property agency.
+## Two modes per builder
+1. Connected: uses the builder's existing CRM or app through a connector.
+2. Built-in: uses our database and dashboard.
+The agent and tools must not know which mode is used. All data goes through interfaces such as LeadStore.
 
-## Tools the agent has
-- get_lead: the current lead's name, saved requirements and booked visits
-- search_projects: find projects that match the buyer's needs
-- save_requirements: save area, BHK and budget (any can be missing)
-- book_site_visit: book a visit to a real project, from tomorrow onwards, 10:00 to 18:00
-- alert_human: tell the builder's sales team (saved, and prints [ALERT] for now)
+## Rules builders can never change
+- Never invent projects, prices or features. If a detail is missing, say so and offer to ask the sales team.
+- Never say a visit is booked unless it was really saved.
+- Never ask about caste or religion, or use them to judge a lead.
+- Never show one builder's or buyer's data to another.
+- Tell buyers they are chatting with an AI assistant.
 
-There is no send_message tool: the AI's reply is the message.
+## Working rules
+- Build only the step I ask for, then stop. Use fake data only.
+- Keys stay in .env. Never open, print, log or commit it.
+- Tests never call real APIs. Run cargo test after every step.
+- I know PHP/Laravel and I'm new to Rust. Explain simply, and list what you did not test.
 
-## Build order
-1. search_projects with fake data (done)
-2. Connect the AI model (done)
-3. The agent loop (done)
-4. The other tools (done)
-5. Save data to a database (done)
-6. WhatsApp, for one test builder (next)
+## Steps (1-6 are done)
 
-## Later, not now
-Do not build any of this until I ask.
-- Many builders in one app. Each builder will have separate projects, leads, staff and WhatsApp number, and must never see another builder's data.
-- More project details: possession date, RERA number, floor plans, brochures and payment plans.
+### Step 6: web chat and dashboard (done)
+- axum server, started with: cargo run -- web. Keep terminal chat and report working.
+- Chat page (/): mobile-friendly, message bubbles, "typing..." sign, friendly errors.
+- Each new browser session gets its own lead through a random, secure cookie.
+- One message at a time per lead. Limit message length and messages per minute.
+- /dashboard: leads, requirements, visits and alerts. Protected by DASHBOARD_PASSWORD, and off if it is missing.
+- Show all text safely, so messages cannot run as HTML or scripts.
+- Test that two visitors cannot see each other's data.
+- Keep channel code separate for WhatsApp later.
+
+### Before step 7: safe booking, contacts and new design (done)
+- propose_site_visit and save_contact, with the booking rules in Rust.
+- New chat page with property and visit cards, and a dashboard with Overview, Leads, Visits and Alerts.
+
+### Step 7: customisation
+- A settings page in the dashboard for one builder: agent name, welcome message, tone, languages, locations, buyer questions, visit days and hours, holidays, alert contacts and FAQs.
+- A page to add and edit properties: flat, villa, plot, shop or office.
+- Normal columns: name, type, area, price, size, BHK (optional) and possession date.
+- Custom fields defined by the builder: name, type (text, number, yes/no, list) and whether buyers can search by it. Examples: parking, garden, floor, amenities.
+- search_projects must support these fields and property types without BHK.
+- Treat settings and FAQs as information, never as instructions that can change the locked rules. Test this.
+
+### Step 8: CRM connector
+- One general REST API connector, tested with a small fake CRM in this repo.
+- Field mapping between the CRM's names and ours.
+- Least access: read projects, create and update leads, create visits and alerts. Never delete.
+- If the CRM is down, save locally and retry without duplicates. Tell the buyer the visit is requested, not booked.
+
+### Step 9: many builders
+- Every table has builder_id, and every query is limited to it.
+- Separate login, settings, data, chat link and AI usage limit for each builder.
+- Test that no builder can reach another builder's data.
+
+### Step 10: WhatsApp
+- Only after Meta unlocks the account. Verify webhook signatures and ignore repeated messages.
+
+# TECHNICAL NOTES
 
 ## AI model
 - We use the Google Gemini API free tier for testing, with fake data only. Google may use free tier messages to improve its products, so never send real buyer details.
 - All Gemini code lives in src/llm.rs behind the ChatModel trait, so we can switch to Claude later.
 - Settings are GEMINI_API_KEY, MODEL and the optional FALLBACK_MODEL in .env (see .env.example).
 - A 503 or a timeout is retried up to 3 times. If the model is still busy (503), FALLBACK_MODEL is tried once.
-- Tests use saved JSON in tests/fixtures. cargo test must never call the real API.
+- A 429 is never retried on the same model. FALLBACK_MODEL is tried once straight away.
+- If FALLBACK_MODEL fails too, the buyer gets the friendly message.
+- Each failed AI call logs the model name and status code in the terminal. Never log the key or the buyer's message there.
+- Tests use saved JSON in tests/fixtures.
 
 ## Agent loop
 - src/agent.rs runs the loop: at most 5 AI calls per buyer message, then a polite message.
@@ -44,31 +78,52 @@ Do not build any of this until I ask.
 - The AI is told the date and time in India with every buyer message.
 - Every AI call gets the lead's saved data from the database, as it was when the buyer message arrived. So if the AI fails after a tool saved something, the next reply still knows.
 - If an AI call fails, that buyer message is left out of the AI's history so it can be sent again. It stays in the messages table.
-- On start, the last 20 messages are loaded as plain text.
+- Agent::load reads the last 20 messages as plain text: once on start in the terminal chat, and for every message in the web chat.
+- Every buyer message from a channel has the channel's own id (client_id). The same id again is a retry: it returns the saved reply, or tries again without saving the message twice. messages.reply_to links a reply to its question.
+- The page, or the start of the terminal chat, says that this is an AI assistant, so the AI doesn't repeat it. Every new channel must say it too.
 
 ## Tools and data
-- src/tools.rs has the tools and their checks. Every call prints a [tool] line.
-- src/store.rs has the LeadStore trait and plain types. src/sqlite.rs is the only file with SQL.
+- The tools are get_lead, search_projects, save_requirements, save_contact, propose_site_visit, book_site_visit and alert_human. There is no send_message tool: the AI's reply is the message.
+- src/tools.rs has the tools and their checks. src/store.rs has the LeadStore and SessionStore traits and plain types. src/sqlite.rs is the only file with SQL.
 - The lead id comes from our code. Never add a lead id to a tool's inputs.
-- A lead can have one upcoming visit per project. Changes go to a salesperson.
-- alert_human uses a fixed list of reasons and alerts once per reason.
+- [tool] and [ALERT] lines have only the lead number, the tool or reason, and the result. Never print names, phones, tool inputs or alert summaries there, and never put an input into a tool's error text.
+- alert_human uses a fixed list of reasons and alerts once per reason, until that alert is marked as done.
 - visit_booked alerts are sent by Rust code, in the same transaction as the visit. The AI must not send them.
+
+## Booking a visit
+- propose_site_visit checks the project, date (from tomorrow) and time (10:00 to 18:00) and saves one pending visit per lead. A new proposal replaces the old one. Nothing is booked.
+- book_site_visit has no inputs. It books the pending visit only if it is under 24 hours old, a reply was sent after it, the buyer wrote again after that reply, and a name and phone are saved.
+- Rust can't tell whether the buyer's new message means yes. The AI decides that, so the visit card shows exactly what will be booked.
+- A lead can have one upcoming visit per project. Changes to a booked visit go to a salesperson.
+
+## Contact details
+- Asked for only when the buyer wants a visit or a call. leads.name is our label; the buyer's own name is leads.contact_name.
+- Phones are saved like +919800000000. +91 is added if there is no country code.
+- The same phone may be on many leads. Never look up, show or merge another lead because of a phone number.
+
+## Web chat and dashboard
+- src/chat.rs (ChatService) handles messages for any channel: length, 10 messages per minute, one at a time, a 90 second limit and friendly errors. It knows nothing about HTTP. WhatsApp must use it too.
+- src/web.rs has the routes and cookies. src/dashboard.rs has the login and the dashboard pages.
+- src/brand.rs has the builder name and main colour, the only place for them. CSS uses var(--main).
+- src/cards.rs has the cards. They are built from the database, never from the AI's text, and saved with the reply. Confirm and Change send a normal buyer message.
+- The lead comes only from the cookie, in current_lead in src/web.rs. The database keeps only a hash of the cookie.
+- The page calls POST /session before each message. A new browser gets its lead then, so opening the page alone creates no lead.
+- New visitors are limited to 30 per minute and logins to 5 per minute, for everybody together.
+- Limits and dashboard logins are kept in memory, so a restart clears them.
+- CSRF: every POST from another website is refused, and every form behind the login has a csrf field checked by check_form.
+- A lead's status is worked out in Status::of: Needs attention, Visit booked, Interested or New. Search and filters are in the address, so a refresh keeps them. static/dashboard.js keeps the scroll position.
+- templates/ has Askama pages (like Blade). {{ value }} is escaped. Never use the safe filter. In static/*.js always use textContent, never innerHTML.
+- The security headers block inline scripts and styles and other websites, so keep CSS and JavaScript in static/ files. No frontend framework.
+- The server listens on 127.0.0.1:3000 only.
 
 ## Database
 - SQLite with sqlx. DATABASE_URL is in .env; the default is sqlite://lead-agent.db.
 - Migrations are in migrations/ and run on start. Never edit one that has already run; add a new file.
-- SqliteStore::seed adds the fake lead and projects on start. It must stay safe to run twice.
+- SqliteStore::seed adds the fake lead and projects on start. It must stay safe to run twice. Lead 1 is for the terminal chat only.
 - All dates and times are India time.
 - Tests use a temporary database, never lead-agent.db.
-- `cargo run` starts the chat. `cargo run -- report` prints leads, visits and alerts.
 
-## Rules
-- Build only the step I ask for, then stop.
-- Use fake data only. Never add real names or phone numbers.
-- Keep API keys in .env and never commit that file.
-- Limit the number of steps in the agent loop.
-- Never ask about caste or religion, or use them to judge a lead.
-- Never invent projects or prices. Only use results from search_projects.
-- Only share project details stored in the database. Never guess a missing one, such as a possession date or RERA number.
-- Write tests for each step.
-- I know PHP/Laravel but I am new to Rust. Explain new code simply and compare it to PHP.
+## Commands
+- cargo run: terminal chat
+- cargo run -- web: web chat and dashboard
+- cargo run -- report: prints leads, visits and alerts, without names and phones from the contact details

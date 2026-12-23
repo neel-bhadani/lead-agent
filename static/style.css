@@ -1,0 +1,86 @@
+/* Shared by every page. --main comes from /brand.css. */
+:root {
+  --tint: color-mix(in srgb, var(--main) 9%, white);
+  --page: #f6f4f0;
+  --surface: #fff;
+  --line: #dfdad1;
+  --control: #8d877c;
+  --text: #24221e;
+  --muted: #625d54;
+  --danger: #a3261c;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html { background: var(--page); }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+h1, h2, h3, p, dl, dd, ul { margin: 0; padding: 0; }
+h1 { font: 600 1.6rem/1.25 Georgia, "Times New Roman", serif; }
+h2 { font-size: 1.05rem; line-height: 1.35; }
+h3 { font-size: 1rem; line-height: 1.4; }
+a { color: var(--main); }
+
+button, .button {
+  display: inline-block;
+  min-height: 44px; /* easy to tap */
+  padding: 9px 18px;
+  border: 1px solid var(--main);
+  border-radius: 8px;
+  background: var(--main);
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+button:hover, .button:hover { background: color-mix(in srgb, var(--main) 88%, black); }
+button:disabled { opacity: .55; cursor: default; }
+button.outline, .button.outline { background: var(--surface); color: var(--main); }
+button.outline:hover, .button.outline:hover { background: var(--tint); }
+button.link {
+  min-height: 0;
+  padding: 4px 2px;
+  border: 0;
+  background: none;
+  color: var(--main);
+  text-decoration: underline;
+}
+
+input, select, textarea {
+  min-height: 44px;
+  padding: 9px 12px;
+  border: 1px solid var(--control);
+  border-radius: 8px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit; /* 16px, so iPhones don't zoom in */
+}
+:focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+
+.muted { color: var(--muted); }
+.error { padding: 10px 14px; border-radius: 8px; background: #fbeceb; color: var(--danger); }
+.monogram {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border-radius: 8px;
+  background: var(--main);
+  color: #fff;
+  font: 600 1.35rem/1 Georgia, "Times New Roman", serif;
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

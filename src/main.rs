@@ -1,10 +1,16 @@
 mod agent;
+mod brand;
+mod cards;
+mod chat;
+mod dashboard;
 mod llm;
 mod projects;
 mod report;
 mod sqlite;
 mod store;
+mod token;
 mod tools;
+mod web;
 
 use std::error::Error;
 use std::io::{self, Write};
@@ -13,11 +19,15 @@ use std::process::ExitCode;
 use chrono::{FixedOffset, NaiveDateTime, Utc};
 
 use agent::Agent;
+use chat::ChatService;
+use dashboard::Dashboard;
 use llm::Gemini;
 use sqlite::SqliteStore;
 use store::{FAKE_LEAD_ID, LeadStore};
 use tools::Toolbox;
 
+/// Only this computer can connect directly. Codespaces forwards the port for us.
+const WEB_ADDRESS: &str = "127.0.0.1:3000";
 const DEFAULT_DATABASE_URL: &str = "sqlite://lead-agent.db";
 
 #[tokio::main]
@@ -43,7 +53,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
             println!("{}", report::report(&leads));
             Ok(())
         }
-        Some(_) => Err("Unknown command. Use: cargo run, or cargo run -- report".into()),
+        Some("web") => serve_web().await,
+        Some(_) => {
+            Err("Unknown command. Use: cargo run, cargo run -- web, or cargo run -- report".into())
+        }
     }
 }
 
@@ -67,6 +80,10 @@ async fn chat() -> Result<(), Box<dyn Error>> {
     };
     let mut agent = Agent::load(model, toolbox, india_now).await?;
 
+    println!(
+        "{} AI assistant (you are chatting with an AI).",
+        brand::BUILDER_NAME
+    );
     println!("Type a buyer message, or \"exit\" to stop.");
 
     loop {
@@ -86,12 +103,42 @@ async fn chat() -> Result<(), Box<dyn Error>> {
             continue;
         }
 
-        match agent.handle(message).await {
-            Ok(reply) => println!("AI: {reply}"),
+        match agent.handle(message, None).await {
+            Ok(reply) => {
+                println!("AI: {}", reply.text);
+                for card in reply.cards {
+                    println!("  [{card}]");
+                }
+            }
             // Keep the chat open, so the message can be sent again.
             Err(error) => eprintln!("Error: {error}"),
         }
     }
+}
+
+async fn serve_web() -> Result<(), Box<dyn Error>> {
+    let model = Gemini::from_env()?;
+    let store = open_database().await?;
+    // This also keeps lead 1 for the terminal chat, so no web visitor can get it.
+    store.seed().await?;
+
+    let password = std::env::var("DASHBOARD_PASSWORD").ok();
+    let dashboard = Dashboard::new(password.as_deref());
+    let dashboard_note = match &dashboard {
+        Some(_) => "http://localhost:3000/dashboard",
+        None => "off (set DASHBOARD_PASSWORD in .env to turn it on)",
+    };
+
+    let app = web::router(ChatService::new(model, store, india_now), dashboard);
+    let listener = tokio::net::TcpListener::bind(WEB_ADDRESS)
+        .await
+        .map_err(|error| format!("Could not start on {WEB_ADDRESS}: {error}"))?;
+
+    println!("Chat: http://localhost:3000");
+    println!("Dashboard: {dashboard_note}");
+    println!("Press Ctrl+C to stop.");
+    axum::serve(listener, app).await?;
+    Ok(())
 }
 
 /// India is UTC+5:30 all year, so a fixed offset is enough.

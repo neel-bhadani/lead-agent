@@ -1,14 +1,16 @@
 //! The SQLite version of `LeadStore`. All SQL lives here and in `migrations/`.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
-use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{FromRow, SqlitePool};
 
 use crate::projects::{Project, fake_projects};
 use crate::store::{
-    Alert, ChatMessage, FAKE_LEAD_ID, Lead, LeadStore, Requirements, Sender, StoreError, Visit,
+    Alert, ChatMessage, Contact, FAKE_LEAD_ID, Lead, LeadStore, NewAlert, NewMessage, PendingVisit,
+    Requirements, Sender, SessionStore, StoreError, Visit,
 };
 
 impl From<sqlx::Error> for StoreError {
@@ -23,19 +25,88 @@ impl From<sqlx::migrate::MigrateError> for StoreError {
     }
 }
 
-/// Name, area, BHK and budget.
-type LeadRow = (String, Option<String>, Option<u8>, Option<u32>);
-type ProjectRow = (String, String, u8, u32);
+#[derive(FromRow)]
+struct LeadRow {
+    id: u32,
+    name: String,
+    contact_name: Option<String>,
+    phone: Option<String>,
+    area: Option<String>,
+    bhk: Option<u8>,
+    max_price_lakh: Option<u32>,
+    created_at: Option<NaiveDateTime>,
+    last_message_at: Option<NaiveDateTime>,
+}
 
-fn to_project((name, area, bhk, price_lakh): ProjectRow) -> Project {
+#[derive(FromRow)]
+struct AlertRow {
+    id: u32,
+    lead_id: u32,
+    reason: String,
+    summary: String,
+    created_at: NaiveDateTime,
+    done_at: Option<NaiveDateTime>,
+}
+
+#[derive(FromRow)]
+struct PendingRow {
+    lead_id: u32,
+    name: String,
+    visit_date: NaiveDate,
+    visit_time: NaiveTime,
+    proposed_at: NaiveDateTime,
+    shown: bool,
+    answered: bool,
+}
+
+#[derive(FromRow)]
+struct MessageRow {
+    id: u32,
+    sender: String,
+    body: String,
+    sent_at: NaiveDateTime,
+    client_id: Option<String>,
+    reply_to: Option<u32>,
+    cards: Option<String>,
+}
+
+fn to_message(row: MessageRow) -> ChatMessage {
+    ChatMessage {
+        id: row.id,
+        message: NewMessage {
+            sender: if row.sender == "ai" {
+                Sender::Ai
+            } else {
+                Sender::Buyer
+            },
+            text: row.body,
+            sent_at: row.sent_at,
+            client_id: row.client_id,
+            reply_to: row.reply_to,
+            // Unreadable cards are left out, so the chat still opens.
+            cards: row
+                .cards
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or_default(),
+        },
+    }
+}
+
+/// Name, area, type, BHK and price.
+type ProjectRow = (String, String, String, u8, u32);
+
+fn to_project((name, area, kind, bhk, price_lakh): ProjectRow) -> Project {
     Project {
         name,
         area,
+        kind,
         bhk,
         price_lakh,
     }
 }
 
+/// Cheap to clone: every clone shares the same database connections.
+#[derive(Clone)]
 pub struct SqliteStore {
     pool: SqlitePool,
 }
@@ -65,11 +136,12 @@ impl SqliteStore {
 
         for project in fake_projects() {
             sqlx::query(
-                "INSERT INTO projects (name, area, bhk, price_lakh) VALUES (?, ?, ?, ?)
+                "INSERT INTO projects (name, area, kind, bhk, price_lakh) VALUES (?, ?, ?, ?, ?)
                  ON CONFLICT (name) DO NOTHING",
             )
             .bind(project.name)
             .bind(project.area)
+            .bind(project.kind)
             .bind(project.bhk)
             .bind(project.price_lakh)
             .execute(&self.pool)
@@ -80,70 +152,159 @@ impl SqliteStore {
     }
 }
 
-impl LeadStore for SqliteStore {
-    async fn lead(&self, lead_id: u32) -> Result<Option<Lead>, StoreError> {
-        let row: Option<LeadRow> =
-            sqlx::query_as("SELECT name, area, bhk, max_price_lakh FROM leads WHERE id = ?")
-                .bind(lead_id)
-                .fetch_optional(&self.pool)
-                .await?;
-        let Some((name, area, bhk, max_price_lakh)) = row else {
-            return Ok(None);
-        };
+impl SqliteStore {
+    /// Loads one lead, or all of them if `lead_id` is None, oldest first.
+    async fn load_leads(&self, lead_id: Option<u32>) -> Result<Vec<Lead>, StoreError> {
+        let rows: Vec<LeadRow> = sqlx::query_as(
+            "SELECT id, name, contact_name, phone, area, bhk, max_price_lakh, created_at,
+                 (SELECT MAX(sent_at) FROM messages WHERE lead_id = leads.id) AS last_message_at
+             FROM leads WHERE ?1 IS NULL OR id = ?1 ORDER BY id",
+        )
+        .bind(lead_id)
+        .fetch_all(&self.pool)
+        .await?;
 
-        let visits: Vec<(String, NaiveDate, NaiveTime)> = sqlx::query_as(
-            "SELECT p.name, v.visit_date, v.visit_time
+        let visits: Vec<(u32, String, NaiveDate, NaiveTime)> = sqlx::query_as(
+            "SELECT v.lead_id, p.name, v.visit_date, v.visit_time
              FROM site_visits v JOIN projects p ON p.id = v.project_id
-             WHERE v.lead_id = ? ORDER BY v.visit_date, v.visit_time",
+             WHERE ?1 IS NULL OR v.lead_id = ?1 ORDER BY v.visit_date, v.visit_time",
         )
         .bind(lead_id)
         .fetch_all(&self.pool)
         .await?;
 
-        let alerts: Vec<(String, String, NaiveDateTime)> = sqlx::query_as(
-            "SELECT reason, summary, created_at FROM alerts WHERE lead_id = ? ORDER BY id",
+        let alerts: Vec<AlertRow> = sqlx::query_as(
+            "SELECT id, lead_id, reason, summary, created_at, done_at FROM alerts
+             WHERE ?1 IS NULL OR lead_id = ?1 ORDER BY id",
         )
         .bind(lead_id)
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(Some(Lead {
-            id: lead_id,
-            name,
-            requirements: Requirements {
-                area,
-                bhk,
-                max_price_lakh,
-            },
-            visits: visits
-                .into_iter()
-                .map(|(project_name, date, time)| Visit {
+        // shown: the AI replied after the proposal.
+        // answered: the buyer wrote again after the first such reply.
+        let pending: Vec<PendingRow> = sqlx::query_as(
+            "SELECT w.lead_id, p.name, w.visit_date, w.visit_time, w.proposed_at,
+                 EXISTS (SELECT 1 FROM messages ai WHERE ai.lead_id = w.lead_id
+                     AND ai.sender = 'ai' AND ai.id > w.last_message_id) AS shown,
+                 EXISTS (SELECT 1 FROM messages buyer WHERE buyer.lead_id = w.lead_id
+                     AND buyer.sender = 'buyer' AND buyer.id > (
+                         SELECT MIN(ai.id) FROM messages ai WHERE ai.lead_id = w.lead_id
+                         AND ai.sender = 'ai' AND ai.id > w.last_message_id)) AS answered
+             FROM pending_visits w JOIN projects p ON p.id = w.project_id
+             WHERE ?1 IS NULL OR w.lead_id = ?1",
+        )
+        .bind(lead_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut leads: Vec<Lead> = rows
+            .into_iter()
+            .map(|row| Lead {
+                id: row.id,
+                name: row.name,
+                contact: Contact {
+                    name: row.contact_name,
+                    phone: row.phone,
+                },
+                requirements: Requirements {
+                    area: row.area,
+                    bhk: row.bhk,
+                    max_price_lakh: row.max_price_lakh,
+                },
+                visits: vec![],
+                pending: None,
+                alerts: vec![],
+                created_at: row.created_at,
+                last_message_at: row.last_message_at,
+            })
+            .collect();
+
+        // Put each row with its own lead, like groupBy('lead_id') in Laravel.
+        let positions: HashMap<u32, usize> =
+            leads.iter().enumerate().map(|(i, l)| (l.id, i)).collect();
+        for (lead_id, project_name, date, time) in visits {
+            if let Some(&i) = positions.get(&lead_id) {
+                leads[i].visits.push(Visit {
                     project_name,
                     date,
                     time,
-                })
-                .collect(),
-            alerts: alerts
-                .into_iter()
-                .map(|(reason, summary, created_at)| Alert {
-                    reason,
-                    summary,
-                    created_at,
-                })
-                .collect(),
-        }))
+                });
+            }
+        }
+        for row in alerts {
+            if let Some(&i) = positions.get(&row.lead_id) {
+                leads[i].alerts.push(Alert {
+                    id: row.id,
+                    reason: row.reason,
+                    summary: row.summary,
+                    created_at: row.created_at,
+                    done_at: row.done_at,
+                });
+            }
+        }
+        for row in pending {
+            if let Some(&i) = positions.get(&row.lead_id) {
+                leads[i].pending = Some(PendingVisit {
+                    visit: Visit {
+                        project_name: row.name,
+                        date: row.visit_date,
+                        time: row.visit_time,
+                    },
+                    proposed_at: row.proposed_at,
+                    shown: row.shown,
+                    answered: row.answered,
+                });
+            }
+        }
+        Ok(leads)
+    }
+}
+
+impl LeadStore for SqliteStore {
+    async fn lead(&self, lead_id: u32) -> Result<Option<Lead>, StoreError> {
+        Ok(self.load_leads(Some(lead_id)).await?.pop())
     }
 
     async fn all_leads(&self) -> Result<Vec<Lead>, StoreError> {
-        let ids: Vec<u32> = sqlx::query_scalar("SELECT id FROM leads ORDER BY id")
-            .fetch_all(&self.pool)
-            .await?;
+        self.load_leads(None).await
+    }
 
-        let mut leads = Vec::new();
-        for id in ids {
-            leads.extend(self.lead(id).await?);
+    async fn save_contact(&self, lead_id: u32, contact: &Contact) -> Result<(), StoreError> {
+        sqlx::query("UPDATE leads SET contact_name = ?, phone = ? WHERE id = ?")
+            .bind(&contact.name)
+            .bind(&contact.phone)
+            .bind(lead_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn propose_visit(
+        &self,
+        lead_id: u32,
+        visit: &Visit,
+        now: NaiveDateTime,
+    ) -> Result<(), StoreError> {
+        // REPLACE removes the lead's earlier pending visit, if there is one.
+        let saved = sqlx::query(
+            "REPLACE INTO pending_visits
+                 (lead_id, project_id, visit_date, visit_time, proposed_at, last_message_id)
+             SELECT ?1, id, ?2, ?3, ?4,
+                 (SELECT COALESCE(MAX(id), 0) FROM messages WHERE lead_id = ?1)
+             FROM projects WHERE name = ?5",
+        )
+        .bind(lead_id)
+        .bind(visit.date)
+        .bind(visit.time)
+        .bind(now)
+        .bind(&visit.project_name)
+        .execute(&self.pool)
+        .await?;
+        if saved.rows_affected() == 0 {
+            return Err(StoreError("that project does not exist".to_string()));
         }
-        Ok(leads)
+        Ok(())
     }
 
     async fn save_requirements(
@@ -168,7 +329,7 @@ impl LeadStore for SqliteStore {
         max_price_lakh: u32,
     ) -> Result<Vec<Project>, StoreError> {
         let rows: Vec<ProjectRow> = sqlx::query_as(
-            "SELECT name, area, bhk, price_lakh FROM projects
+            "SELECT name, area, kind, bhk, price_lakh FROM projects
              WHERE LOWER(area) = LOWER(?) AND bhk = ? AND price_lakh <= ?
              ORDER BY price_lakh, name",
         )
@@ -182,7 +343,7 @@ impl LeadStore for SqliteStore {
 
     async fn find_project(&self, name: &str) -> Result<Option<Project>, StoreError> {
         let row: Option<ProjectRow> = sqlx::query_as(
-            "SELECT name, area, bhk, price_lakh FROM projects WHERE LOWER(name) = LOWER(?)",
+            "SELECT name, area, kind, bhk, price_lakh FROM projects WHERE LOWER(name) = LOWER(?)",
         )
         .bind(name)
         .fetch_optional(&self.pool)
@@ -194,10 +355,25 @@ impl LeadStore for SqliteStore {
         &self,
         lead_id: u32,
         visit: &Visit,
-        alert: &Alert,
+        alert: &NewAlert,
     ) -> Result<bool, StoreError> {
         // If we return before commit(), sqlx undoes everything done with `tx`.
         let mut tx = self.pool.begin().await?;
+
+        let pending = sqlx::query(
+            "DELETE FROM pending_visits
+             WHERE lead_id = ? AND visit_date = ? AND visit_time = ?
+             AND project_id = (SELECT id FROM projects WHERE name = ?)",
+        )
+        .bind(lead_id)
+        .bind(visit.date)
+        .bind(visit.time)
+        .bind(&visit.project_name)
+        .execute(&mut *tx)
+        .await?;
+        if pending.rows_affected() == 0 {
+            return Err(StoreError("that visit is not pending".to_string()));
+        }
 
         let result = sqlx::query(
             "INSERT INTO site_visits (lead_id, project_id, visit_date, visit_time)
@@ -234,7 +410,7 @@ impl LeadStore for SqliteStore {
         Ok(true)
     }
 
-    async fn add_alert(&self, lead_id: u32, alert: &Alert) -> Result<(), StoreError> {
+    async fn add_alert(&self, lead_id: u32, alert: &NewAlert) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO alerts (lead_id, reason, summary, created_at) VALUES (?, ?, ?, ?)",
         )
@@ -247,19 +423,61 @@ impl LeadStore for SqliteStore {
         Ok(())
     }
 
-    async fn add_message(&self, lead_id: u32, message: &ChatMessage) -> Result<(), StoreError> {
+    async fn mark_alert_done(&self, alert_id: u32, now: NaiveDateTime) -> Result<bool, StoreError> {
+        let updated = sqlx::query("UPDATE alerts SET done_at = ? WHERE id = ? AND done_at IS NULL")
+            .bind(now)
+            .bind(alert_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(updated.rows_affected() > 0)
+    }
+
+    async fn add_message(&self, lead_id: u32, message: &NewMessage) -> Result<u32, StoreError> {
         let sender = match message.sender {
             Sender::Buyer => "buyer",
             Sender::Ai => "ai",
         };
-        sqlx::query("INSERT INTO messages (lead_id, sender, body, sent_at) VALUES (?, ?, ?, ?)")
-            .bind(lead_id)
-            .bind(sender)
-            .bind(&message.text)
-            .bind(message.sent_at)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let cards = match message.cards.is_empty() {
+            true => None,
+            false => serde_json::to_string(&message.cards).ok(),
+        };
+        let id = sqlx::query_scalar(
+            "INSERT INTO messages (lead_id, sender, body, sent_at, client_id, reply_to, cards)
+             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(lead_id)
+        .bind(sender)
+        .bind(&message.text)
+        .bind(message.sent_at)
+        .bind(&message.client_id)
+        .bind(message.reply_to)
+        .bind(cards)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    async fn find_message(
+        &self,
+        lead_id: u32,
+        client_id: &str,
+    ) -> Result<Option<(ChatMessage, Option<ChatMessage>)>, StoreError> {
+        let message: Option<MessageRow> =
+            sqlx::query_as("SELECT * FROM messages WHERE lead_id = ? AND client_id = ?")
+                .bind(lead_id)
+                .bind(client_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some(message) = message.map(to_message) else {
+            return Ok(None);
+        };
+        let reply: Option<MessageRow> =
+            sqlx::query_as("SELECT * FROM messages WHERE lead_id = ? AND reply_to = ?")
+                .bind(lead_id)
+                .bind(message.id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(Some((message, reply.map(to_message))))
     }
 
     async fn recent_messages(
@@ -267,28 +485,49 @@ impl LeadStore for SqliteStore {
         lead_id: u32,
         limit: u32,
     ) -> Result<Vec<ChatMessage>, StoreError> {
-        let rows: Vec<(String, String, NaiveDateTime)> = sqlx::query_as(
-            "SELECT sender, body, sent_at FROM messages WHERE lead_id = ? ORDER BY id DESC LIMIT ?",
-        )
-        .bind(lead_id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows: Vec<MessageRow> =
+            sqlx::query_as("SELECT * FROM messages WHERE lead_id = ? ORDER BY id DESC LIMIT ?")
+                .bind(lead_id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?;
 
         // The query returns the newest first, so turn the list around.
-        Ok(rows
-            .into_iter()
-            .rev()
-            .map(|(sender, text, sent_at)| ChatMessage {
-                sender: if sender == "ai" {
-                    Sender::Ai
-                } else {
-                    Sender::Buyer
-                },
-                text,
-                sent_at,
-            })
-            .collect())
+        Ok(rows.into_iter().rev().map(to_message).collect())
+    }
+}
+
+impl SessionStore for SqliteStore {
+    async fn lead_for_session(&self, token_hash: &str) -> Result<Option<u32>, StoreError> {
+        let id = sqlx::query_scalar("SELECT lead_id FROM web_sessions WHERE token_hash = ?")
+            .bind(token_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(id)
+    }
+
+    async fn start_session(&self, token_hash: &str, now: NaiveDateTime) -> Result<u32, StoreError> {
+        let mut tx = self.pool.begin().await?;
+
+        // The number makes visitors easy to tell apart in alerts and the dashboard.
+        let lead_id: u32 = sqlx::query_scalar(
+            "INSERT INTO leads (name, created_at)
+             SELECT 'Web visitor ' || (COALESCE(MAX(id), 0) + 1), ? FROM leads
+             RETURNING id",
+        )
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query("INSERT INTO web_sessions (token_hash, lead_id, created_at) VALUES (?, ?, ?)")
+            .bind(token_hash)
+            .bind(lead_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(lead_id)
     }
 }
 
@@ -335,12 +574,19 @@ mod tests {
         }
     }
 
-    fn alert() -> Alert {
-        Alert {
+    fn alert() -> NewAlert {
+        NewAlert {
             reason: "visit_booked".to_string(),
             summary: "A visit".to_string(),
             created_at: "2026-12-22T14:30:00".parse().unwrap(),
         }
+    }
+
+    /// Proposes the visit and books it at once. The rules in between are in tools.rs.
+    async fn book(store: &SqliteStore) -> Result<bool, StoreError> {
+        let visit = visit("16:30:00");
+        store.propose_visit(1, &visit, alert().created_at).await?;
+        store.book_visit(1, &visit, &alert()).await
     }
 
     async fn search(area: &str, bhk: u8, max_price_lakh: u32) -> Vec<String> {
@@ -394,12 +640,44 @@ mod tests {
         let dir = temp_dir();
         let store = open_in(&dir).await;
 
-        let first = store.book_visit(1, &visit("16:30:00"), &alert()).await;
-        let second = store.book_visit(1, &visit("16:30:00"), &alert()).await;
+        let first = book(&store).await;
+        let second = book(&store).await;
 
         assert_eq!((first, second), (Ok(true), Ok(false)));
         assert_eq!(store.count("SELECT COUNT(*) FROM site_visits").await, 1);
         assert_eq!(store.count("SELECT COUNT(*) FROM alerts").await, 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_exact_pending_visit_can_be_booked() {
+        let dir = temp_dir();
+        let store = open_in(&dir).await;
+        let now = alert().created_at;
+        let four = visit("16:00:00");
+        let five = visit("17:00:00");
+
+        assert!(store.book_visit(1, &four, &alert()).await.is_err());
+        store.propose_visit(1, &four, now).await.unwrap();
+        store.propose_visit(1, &five, now).await.unwrap(); // replaces the first
+
+        assert!(store.book_visit(1, &four, &alert()).await.is_err());
+        assert_eq!(store.count("SELECT COUNT(*) FROM site_visits").await, 0);
+        assert_eq!(store.book_visit(1, &five, &alert()).await, Ok(true));
+        assert_eq!(store.lead(1).await.unwrap().unwrap().pending, None);
+    }
+
+    #[tokio::test]
+    async fn an_alert_is_marked_done_once() {
+        let dir = temp_dir();
+        let store = open_in(&dir).await;
+        let now = alert().created_at;
+        store.add_alert(1, &alert()).await.unwrap();
+
+        assert_eq!(store.mark_alert_done(1, now).await, Ok(true));
+        assert_eq!(store.mark_alert_done(1, now).await, Ok(false));
+        assert_eq!(store.mark_alert_done(99, now).await, Ok(false));
+        let lead = store.lead(1).await.unwrap().unwrap();
+        assert_eq!(lead.alerts[0].done_at, Some(now));
     }
 
     #[tokio::test]
@@ -408,7 +686,7 @@ mod tests {
         let store = open_in(&dir).await;
         store.run_sql("DROP TABLE alerts").await;
 
-        let result = store.book_visit(1, &visit("16:30:00"), &alert()).await;
+        let result = book(&store).await;
 
         assert!(result.is_err());
         assert_eq!(store.count("SELECT COUNT(*) FROM site_visits").await, 0);
@@ -424,10 +702,7 @@ mod tests {
         };
         let store = open_in(&dir).await;
         store.save_requirements(1, &wants).await.unwrap();
-        store
-            .book_visit(1, &visit("16:30:00"), &alert())
-            .await
-            .unwrap();
+        book(&store).await.unwrap();
         drop(store);
 
         let lead = open_in(&dir).await.lead(1).await.unwrap().unwrap();
@@ -435,7 +710,38 @@ mod tests {
         assert_eq!(lead.name, "Test Buyer");
         assert_eq!(lead.requirements, wants);
         assert_eq!(lead.visits, [visit("16:30:00")]);
-        assert_eq!(lead.alerts, [alert()]);
+        assert_eq!(lead.alerts.len(), 1);
+        assert_eq!(lead.alerts[0].summary, alert().summary);
+        assert_eq!(lead.alerts[0].done_at, None);
+    }
+
+    #[tokio::test]
+    async fn each_session_gets_its_own_new_lead() {
+        let dir = temp_dir();
+        let store = open_in(&dir).await;
+        let now = alert().created_at;
+
+        let first = store.start_session("hash-1", now).await.unwrap();
+        let second = store.start_session("hash-2", now).await.unwrap();
+
+        assert_eq!((first, second), (2, 3)); // 1 is the terminal chat's lead
+        assert_eq!(store.lead_for_session("hash-1").await, Ok(Some(2)));
+        assert_eq!(store.lead_for_session("hash-2").await, Ok(Some(3)));
+        assert_eq!(store.lead_for_session("unknown").await, Ok(None));
+        let lead = store.lead(2).await.unwrap().unwrap();
+        assert_eq!(lead.name, "Web visitor 2");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_be_saved_leaves_no_lead_behind() {
+        let dir = temp_dir();
+        let store = open_in(&dir).await;
+        let now = alert().created_at;
+        store.start_session("same", now).await.unwrap();
+
+        assert!(store.start_session("same", now).await.is_err());
+
+        assert_eq!(store.count("SELECT COUNT(*) FROM leads").await, 2);
     }
 
     #[tokio::test]
