@@ -500,6 +500,25 @@ fn fake(name: &str, kind: Kind, area: &str, bhk: Option<u8>, price_lakh: u64) ->
     }
 }
 
+/// What a list of properties is limited to. None means everything.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ListFilter {
+    pub kind: Option<Kind>,
+    pub area: Option<String>,
+    pub bhk: Option<u8>,
+}
+
+impl ListFilter {
+    pub fn matches(&self, project: &Project) -> bool {
+        self.kind.is_none_or(|kind| project.kind == kind)
+            && self
+                .area
+                .as_ref()
+                .is_none_or(|area| same(area, &project.area))
+            && self.bhk.is_none_or(|bhk| project.bhk == Some(bhk))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

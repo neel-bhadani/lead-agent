@@ -8,7 +8,8 @@ use crate::cards::{Card, price_text};
 use crate::llm::{Tool, ToolCall, ToolResult};
 use crate::money::parse_budget;
 use crate::projects::{
-    Availability, CustomField, FeatureWish, FieldKind, Kind, Project, Search, Wish, same, similar,
+    Availability, CustomField, FeatureWish, FieldKind, Kind, ListFilter, Project, Search, Wish,
+    same, similar,
 };
 use crate::settings::{Settings, is_forbidden};
 use crate::store::{
@@ -241,7 +242,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             false => {
                 "There is no exact match. The buyer sees closest_options as cards. Say \
                  clearly that they are not an exact match and how they differ, using \
-                 differences. Don't ask again for the area, BHK or budget."
+                 differences. For another area say \"in other areas\", never nearby. Don't ask again for the area, BHK or budget."
             }
         }
         .to_string();
@@ -260,13 +261,27 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         })
     }
 
-    /// Everything that can be bought, some at a time, without any wishes.
+    /// Everything that can be bought, some at a time. The buyer may limit it.
     async fn list_properties(&self, args: &Value) -> Result<Success, String> {
         let more = args["more"].as_bool().unwrap_or(false);
+        let mut filter = ListFilter {
+            kind: optional(&args["type"], parse_kind)?,
+            area: optional(&args["area"], parse_area)?,
+            bhk: optional(&args["bhk"], parse_bhk)?,
+        };
+        let last = self
+            .store
+            .last_list(self.lead_id)
+            .await
+            .map_err(database_error)?;
+        let last_filter: ListFilter = serde_json::from_str(&last.filter).unwrap_or_default();
+        if more && filter == ListFilter::default() {
+            filter = last_filter.clone();
+        }
+
         let mut all = self.store.all_projects().await.map_err(database_error)?;
         all.retain(|project| project.status == Availability::Available);
         all.sort_by_key(|project| (project.price_rupees, project.id));
-
         let types: Vec<&str> = Kind::ALL
             .iter()
             .filter(|kind| all.iter().any(|project| project.kind == **kind))
@@ -275,17 +290,28 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         let mut areas: Vec<&str> = all.iter().map(|project| project.area.as_str()).collect();
         areas.sort_by_key(|area| area.to_lowercase());
         areas.dedup_by(|a, b| same(a, b));
+        let found: Vec<&Project> = all.iter().filter(|p| filter.matches(p)).collect();
 
-        let start = self
-            .store
-            .list_start(self.lead_id, more, LIST_SIZE as u32, all.len() as u32)
+        // Continue only the same list, and only after a page that the buyer really saw.
+        let start = match last.start as usize {
+            _ if !more || filter != last_filter => 0,
+            start if last.seen => start + LIST_SIZE,
+            start => start,
+        };
+        let start = if start < found.len() { start } else { 0 };
+        let saved = serde_json::to_string(&filter).unwrap_or_default();
+        self.store
+            .save_list(self.lead_id, start as u32, &saved)
             .await
-            .map_err(database_error)? as usize;
-        let shown: Vec<&Project> = all.iter().skip(start).take(LIST_SIZE).collect();
-        let left = all.len() - start - shown.len();
+            .map_err(database_error)?;
+
+        let shown = &found[start..found.len().min(start + LIST_SIZE)];
+        let left = found.len() - start - shown.len();
         let next_step = if all.is_empty() {
             "Nothing is available right now. Say so and offer a call from the sales team."
-        } else if more && start == 0 {
+        } else if found.is_empty() {
+            "Nothing available fits this. Say so, and tell the buyer which types and areas we have."
+        } else if more && start == 0 && last.seen {
             "The buyer has seen the whole list, so this is its start again. Say so."
         } else if left > 0 {
             "The buyer sees these as cards. Say how many there are in total and offer to \
@@ -294,11 +320,11 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             "The buyer sees these as cards. There are no more after these."
         };
         Ok(Success {
-            note: format!("{} of {}", shown.len(), all.len()),
+            note: format!("{} of {}", shown.len(), found.len()),
             cards: shown.iter().map(|p| Card::property(p, &[])).collect(),
             output: json!({
                 "properties": shown.iter().map(|p| project_json(p)).collect::<Vec<_>>(),
-                "total_available": all.len(),
+                "total_available": found.len(),
                 "not_shown_yet": left,
                 "areas": areas,
                 "types": types,
@@ -315,7 +341,10 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             Err(error) => self.find_by_part(args).await?.ok_or(error)?,
         };
         if project.status == Availability::Available {
-            return Ok(Success::new("found", project_json(&project)));
+            let mut output = project_json(&project);
+            // Said clearly, so the AI has no reason to guess.
+            output["property_status"] = json!(project.status.name());
+            return Ok(Success::new("found", output));
         }
 
         let wants = self.lead().await.map_err(database_error)?.requirements;
@@ -327,7 +356,13 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             "area": project.area,
             "bhk": project.bhk,
             "property_status": project.status.name(),
-            "similar_available": similar.projects.iter().map(project_json).collect::<Vec<_>>(),
+            "similar_available": similar.projects.iter().map(|other| {
+                let mut json = project_json(other);
+                if !same(&other.area, &project.area) {
+                    json["differences"] = json!([format!("In another area: {}", other.area)]);
+                }
+                json
+            }).collect::<Vec<_>>(),
         });
         if similar.different_bhk {
             output["note"] = json!(
@@ -473,6 +508,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .as_str()
             .and_then(|text| NaiveTime::parse_from_str(text.trim(), "%H:%M").ok())
             .ok_or("time must look like 16:30 (24-hour HH:MM).")?;
+        let (project_kind, project_bhk) = (project.kind, project.bhk);
         let visit = Visit {
             project_id: project.id,
             state: VisitState::Requested,
@@ -497,6 +533,22 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .propose_visit(self.lead_id, &visit, now)
             .await
             .map_err(database_error)?;
+        // A buyer who says only "2 BHK" and then picks a flat wants a flat. What they
+        // said themselves is never changed.
+        let old = &lead.requirements;
+        let wants = Requirements {
+            kind: old.kind.or(Some(project_kind)),
+            bhk: old
+                .bhk
+                .or(project_bhk.filter(|_| old.kind.is_none_or(|kind| kind == project_kind))),
+            ..old.clone()
+        };
+        if wants != *old {
+            self.store
+                .save_requirements(self.lead_id, &wants)
+                .await
+                .map_err(database_error)?;
+        }
 
         Ok(Success::new(
             "waiting for the buyer",
@@ -508,20 +560,95 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         ))
     }
 
-    /// Books the pending visit. It takes no inputs, so the AI can't change the
-    /// details the buyer saw.
+    /// Handles the Confirm button without the AI, so a booking never depends on what the
+    /// AI decides to do. Returns the reply for the buyer, or None if this message is not
+    /// from the button or the AI has to explain a problem.
+    pub async fn confirm(
+        &self,
+        now: NaiveDateTime,
+        text: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let lead = self.lead().await?;
+        let is_confirm = |visit: &&Visit| confirm_text(visit) == text.trim();
+        let pending = lead
+            .recent_proposal(now)
+            .map(|pending| &pending.visit)
+            .filter(is_confirm);
+        let Some(visit) = pending else {
+            // The same button again, for example after a lost connection.
+            let mut saved = lead.visits.iter().filter(|visit| visit.date >= now.date());
+            return Ok(saved.find(is_confirm).and_then(|visit| {
+                let booking = match visit.state {
+                    VisitState::Booked => Booking::Booked,
+                    VisitState::Requested => Booking::Requested,
+                    VisitState::Refused => Booking::Refused,
+                };
+                booking_text(booking, visit)
+            }));
+        };
+
+        let result = self.book_pending(now, text).await;
+        let line = result.as_ref().map(booking_note);
+        println!(
+            "[visit] Lead {}: confirm -> {}",
+            self.lead_id,
+            line.unwrap_or("not possible")
+        );
+        Ok(result.ok().and_then(|booking| booking_text(booking, visit)))
+    }
+
+    /// The same for the AI, when the buyer said yes in their own words. It takes no
+    /// inputs, so the AI can't change the details the buyer saw.
     async fn book_site_visit(
         &self,
         now: NaiveDateTime,
         buyer_text: &str,
     ) -> Result<Success, String> {
         let lead = self.lead().await.map_err(database_error)?;
+        let visit = lead
+            .recent_proposal(now)
+            .map(|pending| visit_json(&pending.visit));
+        let booking = self.book_pending(now, buyer_text).await?;
+        let note = booking_note(&booking);
+        match booking {
+            Booking::Booked => Ok(Success::new(
+                note,
+                json!({
+                    "booked": visit,
+                    "status": "The salesperson has been told about this visit."
+                }),
+            )),
+            Booking::Requested => Ok(Success::new(
+                note,
+                json!({
+                    "requested": visit,
+                    "status": "NOT booked yet. Tell the buyer that the visit is requested and \
+                        that the team will confirm it. Never say that it is booked, or that \
+                        the property is not available."
+                }),
+            )),
+            Booking::Refused => Err(
+                "Not booked: the builder's system did not accept this visit. Tell the buyer \
+                 that it is not booked and that the team has been told and will help."
+                    .to_string(),
+            ),
+            // The checks normally catch this. The database rule is the safety net.
+            Booking::AlreadyBooked => {
+                Err("Not booked again: this visit is already saved.".to_string())
+            }
+            Booking::NotAvailable(status) => Err(not_available(status)),
+        }
+    }
+
+    /// All rules for a booking. An error is a text for the AI, and nothing was saved.
+    async fn book_pending(&self, now: NaiveDateTime, buyer_text: &str) -> Result<Booking, String> {
+        let lead = self.lead().await.map_err(database_error)?;
         let pending = lead.recent_proposal(now).ok_or(
             "Not booked: no visit is waiting for a yes, or it is over 24 hours old. \
              Use propose_site_visit first.",
         )?;
         if pending.visit.project_status != Availability::Available {
-            return Err(not_available(pending.visit.project_status));
+            return Ok(Booking::NotAvailable(pending.visit.project_status));
         }
         if !pending.answered {
             return Err(
@@ -563,41 +690,10 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             Booking::Booked => VISIT_BOOKED,
             Booking::Requested => VISIT_REQUESTED,
             Booking::Refused => VISIT_REFUSED,
-            // The check above normally catches this. The database rule is the safety net.
-            Booking::AlreadyBooked => {
-                return Err("Not booked again: this visit is already saved.".to_string());
-            }
-            Booking::NotAvailable => {
-                // It changed a moment ago, so read the new status.
-                let lead = self.lead().await.map_err(database_error)?;
-                let status = lead.pending.map(|p| p.visit.project_status);
-                return Err(not_available(status.unwrap_or(Availability::Hidden)));
-            }
+            Booking::AlreadyBooked | Booking::NotAvailable(_) => return Ok(booking),
         };
         println!("{}", alert_line(self.lead_id, alert_reason));
-
-        match booking {
-            Booking::Booked => Ok(Success::new(
-                "booked",
-                json!({
-                    "booked": visit_json(visit),
-                    "status": "The salesperson has been told about this visit."
-                }),
-            )),
-            Booking::Requested => Ok(Success::new(
-                "requested",
-                json!({
-                    "requested": visit_json(visit),
-                    "status": "NOT booked yet. Tell the buyer that the visit is requested and \
-                        that the team will confirm it. Never say that it is booked."
-                }),
-            )),
-            _ => Err(
-                "Not booked: the builder's system did not accept this visit. Tell the buyer \
-                 that it is not booked and that the team has been told and will help."
-                    .to_string(),
-            ),
-        }
+        Ok(booking)
     }
 
     async fn alert_human(&self, args: &Value, now: NaiveDateTime) -> Result<Success, String> {
@@ -642,6 +738,50 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             json!({ "status": "The salesperson has been told." }),
         ))
     }
+}
+
+/// What the Confirm button sends. static/chat.js builds the same text.
+pub fn confirm_text(visit: &Visit) -> String {
+    format!("Yes, please book my visit to {}.", visit_text(visit))
+}
+
+/// For the terminal.
+fn booking_note(booking: &Booking) -> &'static str {
+    match booking {
+        Booking::Booked => "booked",
+        Booking::Requested => "requested",
+        Booking::Refused => "refused",
+        Booking::AlreadyBooked => "already booked",
+        Booking::NotAvailable(Availability::Sold) => "sold",
+        Booking::NotAvailable(_) => "not available",
+    }
+}
+
+/// The reply to the Confirm button. None if the AI has to explain it.
+fn booking_text(booking: Booking, visit: &Visit) -> Option<String> {
+    let details = visit_text(visit);
+    Some(match booking {
+        Booking::Booked => {
+            format!("Your site visit is booked: {details}. Our sales team has the details.")
+        }
+        Booking::Requested => format!(
+            "Your site visit is requested: {details}. It is not booked yet. Our sales team \
+             will confirm it with you."
+        ),
+        Booking::Refused => "Sorry, this visit could not be booked. Our sales team has been \
+             told and will help you."
+            .to_string(),
+        Booking::NotAvailable(Availability::Sold) => format!(
+            "Sorry, {} has just been sold, so the visit is not booked. Would you like to \
+             see similar properties?",
+            visit.project_name
+        ),
+        // Never the name of a Hidden one.
+        Booking::NotAvailable(_) => "Sorry, that property is no longer available, so the \
+             visit is not booked. Would you like to see other properties?"
+            .to_string(),
+        Booking::AlreadyBooked => return None,
+    })
 }
 
 /// True if the message is a question or shows doubt, so it can't count as a yes.
@@ -813,16 +953,20 @@ pub fn definitions() -> Vec<Tool> {
         },
         Tool {
             name: "list_properties",
-            description: "Show what is available, without any requirements: up to 5 properties, \
-                the total number, and the areas and types. Use it when the buyer asks for a \
+            description: "Show what is available, without needing any requirements: up to 5 \
+                properties, the total number, and all areas and types we have. Limit it only \
+                by what the buyer says in this message, such as type Villa for show all villas. Use it when the buyer asks for a \
                 list or what you have, also with spelling mistakes, or after a search that \
                 found nothing.",
             parameters: Some(json!({
                 "type": "object",
                 "properties": {
+                    "type": kind,
+                    "area": area,
+                    "bhk": bhk,
                     "more": {
                         "type": "boolean",
-                        "description": "true only if the buyer wants to see more after a list"
+                        "description": "true only if the buyer wants to see more of the same list"
                     }
                 }
             })),
@@ -1274,5 +1418,25 @@ mod tests {
             created_at: "2026-12-22T14:30:00".parse().unwrap(),
         };
         assert_eq!(alert_line(5, &alert.reason), "[ALERT] Lead 5 | upset");
+    }
+
+    #[test]
+    fn the_page_sends_the_same_confirm_text() {
+        let page = include_str!("../static/chat.js");
+        let text =
+            "Yes, please book my visit to ${card.project_name} on ${card.date} at ${card.time}.";
+        assert!(page.contains(text));
+        let visit = Visit {
+            project_name: "Demo Lake View".to_string(),
+            project_id: 3,
+            state: VisitState::Requested,
+            project_status: Availability::Available,
+            date: "2026-12-24".parse().unwrap(),
+            time: "11:00:00".parse().unwrap(),
+        };
+        let expected =
+            "Yes, please book my visit to Demo Lake View on Thursday, 24 December 2026 at 11:00.";
+        assert_eq!(confirm_text(&visit), expected);
+        assert!(!is_unclear(expected));
     }
 }

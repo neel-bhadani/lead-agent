@@ -88,7 +88,7 @@ pub const VISITS: &str = "Site visits";
 pub const ALERTS: &str = "Alerts";
 pub const GROUPS: [&str; 5] = [PATHS, PROPERTIES, LEADS, VISITS, ALERTS];
 
-pub const SLOTS: [Slot; 30] = [
+pub const SLOTS: [Slot; 31] = [
     slot(PATHS, "properties_path", "Properties", true, "units"),
     slot(PATHS, "leads_path", "Leads", true, "contacts"),
     slot(PATHS, "visits_path", "Site visits", true, "bookings"),
@@ -107,6 +107,13 @@ pub const SLOTS: [Slot; 30] = [
         "open",
     ),
     slot(PROPERTIES, "sold_word", "Word for Sold", true, "closed"),
+    slot(
+        PROPERTIES,
+        "hidden_word",
+        "Word for Hidden",
+        false,
+        "blocked",
+    ),
     slot(PROPERTIES, "bhk", "BHK", false, "flat_type"),
     slot(PROPERTIES, "size", "Size in sq ft", false, "carpet_sqft"),
     slot(
@@ -180,6 +187,9 @@ pub enum CrmError {
     Rejected(u16),
     Unreadable,
     TooManyPages,
+    /// The answer about one property can't be read, or has a status word that we don't
+    /// know. Then we can't say if it is available.
+    UnclearProperty,
     /// Something of ours is missing, such as the property's id.
     CantBuild,
 }
@@ -211,6 +221,10 @@ impl std::fmt::Display for CrmError {
                 f,
                 "The CRM sends its properties in several pages. That is not supported yet."
             ),
+            Self::UnclearProperty => write!(
+                f,
+                "The CRM's answer about this property is not clear. Check the field mapping."
+            ),
             Self::CantBuild => write!(f, "The property or lead is not in the CRM."),
         }
     }
@@ -228,6 +242,15 @@ impl CrmError {
                 | Self::Busy(_)
                 | Self::Broken(_)
                 | Self::Redirect
+        )
+    }
+
+    /// If there was no useful connection. Everything else means that the CRM answered,
+    /// but not in a way that we expect.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(
+            self,
+            Self::Down | Self::NoAnswer | Self::Busy(_) | Self::Broken(_)
         )
     }
 
@@ -387,26 +410,49 @@ impl Crm {
         read_list(&answer, mapping, fields)
     }
 
-    /// One property as it is right now. None if the CRM no longer has it.
+    /// One property as it is right now. None if the CRM no longer has it. If its status
+    /// is not clear, that is an error and never a guess.
     pub async fn property(
         &self,
         connection: &Connection,
         fields: &[CustomField],
         crm_id: &str,
     ) -> Result<Option<Project>, CrmError> {
-        let mut path = path_of(&connection.mapping, "properties_path")?;
+        let mapping = &connection.mapping;
+        let list_path = path_of(mapping, "properties_path")?;
+        let mut path = list_path.clone();
         path.push(id_text(crm_id).ok_or(CrmError::CantBuild)?);
-        let answer = match self.call(connection, Method::GET, &path, None, None).await {
-            Err(CrmError::NotFound) => return Ok(None),
-            answer => answer?,
+        let read = |item: &Value| {
+            let (found, project) =
+                read_property(item, mapping, fields).map_err(|_| CrmError::UnclearProperty)?;
+            // A wrong path could give us another property.
+            if found != crm_id || read_status(item, mapping).is_none() {
+                return Err(CrmError::UnclearProperty);
+            }
+            Ok(Some(project))
         };
-        let (found, project) = read_property(inner(&answer), &connection.mapping, fields)
-            .map_err(|_| CrmError::Unreadable)?;
-        // A wrong path could give us another property.
-        if found != crm_id {
-            return Err(CrmError::Unreadable);
+
+        let unclear = |error| match error {
+            CrmError::Unreadable => CrmError::UnclearProperty,
+            other => other,
+        };
+        match self.call(connection, Method::GET, &path, None, None).await {
+            Ok(answer) => read(inner(&answer)),
+            // A 404 can also mean that this CRM has no page for one property. Only its
+            // list can prove that the property is gone.
+            Err(CrmError::NotFound) => {
+                let list = self
+                    .call(connection, Method::GET, &list_path, None, None)
+                    .await
+                    .map_err(unclear)?;
+                let items = list_items(&list).map_err(unclear)?;
+                let is_it = |item: &&Value| {
+                    mapping.read(item, "id").and_then(id_json).as_deref() == Some(crm_id)
+                };
+                items.iter().find(is_it).map_or(Ok(None), read)
+            }
+            Err(error) => Err(unclear(error)),
         }
-        Ok(Some(project))
     }
 
     /// Sends a change. For a lead it returns the CRM's id.
@@ -564,11 +610,8 @@ fn inner(answer: &Value) -> &Value {
     answer.get("data").unwrap_or(answer)
 }
 
-fn read_list(
-    answer: &Value,
-    mapping: &Mapping,
-    fields: &[CustomField],
-) -> Result<Listing, CrmError> {
+/// All items of a list. A list with several pages is an error.
+fn list_items(answer: &Value) -> Result<&Vec<Value>, CrmError> {
     let items = [
         Some(answer),
         answer.get("data"),
@@ -588,7 +631,28 @@ fn read_list(
     if more("next") || more("has_more") || more("next_page_url") {
         return Err(CrmError::TooManyPages);
     }
+    Ok(items)
+}
 
+/// None if the word for the status is missing or not one that the builder entered.
+fn read_status(item: &Value, mapping: &Mapping) -> Option<Availability> {
+    let word = mapping.text(item, "status")?;
+    [
+        ("available_word", Availability::Available),
+        ("sold_word", Availability::Sold),
+        ("hidden_word", Availability::Hidden),
+    ]
+    .into_iter()
+    .find(|(key, _)| mapping.get(key).is_some_and(|known| same(known, &word)))
+    .map(|(_, status)| status)
+}
+
+fn read_list(
+    answer: &Value,
+    mapping: &Mapping,
+    fields: &[CustomField],
+) -> Result<Listing, CrmError> {
+    let items = list_items(answer)?;
     let mut listing = Listing {
         properties: vec![],
         skipped: vec![],
@@ -643,20 +707,8 @@ fn read_property(
         .read(item, "price")
         .and_then(|price| rupees(price, mapping.rupees))
         .ok_or("the price can't be read")?;
-    let status = match mapping.text(item, "status") {
-        Some(word)
-            if mapping
-                .get("available_word")
-                .is_some_and(|w| same(w, &word)) =>
-        {
-            Availability::Available
-        }
-        Some(word) if mapping.get("sold_word").is_some_and(|w| same(w, &word)) => {
-            Availability::Sold
-        }
-        // An unknown word must never offer a property that is not for sale.
-        _ => Availability::Hidden,
-    };
+    // An unknown word must never offer a property that is not for sale.
+    let status = read_status(item, mapping).unwrap_or(Availability::Hidden);
     // "2 BHK" and 2 are both fine.
     let bhk = mapping
         .text(item, "bhk")

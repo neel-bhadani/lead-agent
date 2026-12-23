@@ -350,6 +350,7 @@ struct ContactRow {
     mobile: Option<String>,
     wants: Option<String>,
     wants_locality: Option<String>,
+    wants_flat_type: Option<i64>,
     max_cost: Option<i64>,
     remarks: Option<String>,
 }
@@ -442,6 +443,10 @@ pub mod testing {
     pub const DOWN: u8 = 1;
     /// Changes are saved, but then the answer is a 500.
     pub const LOSES_ANSWERS: u8 = 2;
+    /// Reading one property gives an answer without a known status.
+    pub const ODD_ANSWERS: u8 = 3;
+    /// Every address is unknown, as after a change of the CRM.
+    pub const ALL_UNKNOWN: u8 = 4;
 
     /// A running fake CRM on this computer.
     pub struct Running {
@@ -459,6 +464,14 @@ pub mod testing {
         let mode = trouble.load(Ordering::SeqCst);
         if mode == DOWN {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if mode == ODD_ANSWERS && reading {
+            let unit = json!({ "unit_id": 501, "title": "Fake Lotus Heights", "stage": "???",
+                "category": "Flat", "locality": "Baner", "cost": 8845000 });
+            return Json(json!({ "data": unit })).into_response();
+        }
+        if mode == ALL_UNKNOWN {
+            return StatusCode::NOT_FOUND.into_response();
         }
         let answer = next.run(request).await;
         if mode == LOSES_ANSWERS && !reading {

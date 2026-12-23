@@ -21,9 +21,9 @@
 <h2>Leads</h2>
 {% if contacts.is_empty() %}<p class="hint">No leads yet.</p>{% else %}
 <div class="scroll"><table>
-  <thead><tr><th>contact_id</th><th>full_name</th><th>mobile</th><th>wants</th><th>wants_locality</th><th>max_cost</th><th>remarks</th></tr></thead>
+  <thead><tr><th>contact_id</th><th>full_name</th><th>mobile</th><th>wants</th><th>wants_flat_type</th><th>wants_locality</th><th>max_cost</th><th>remarks</th></tr></thead>
   <tbody>{% for contact in contacts %}
-    <tr><td>{{ contact.contact_id }}</td><td>{{ contact.full_name }}</td><td>{{ contact.mobile.as_deref().unwrap_or("–") }}</td><td>{{ contact.wants.as_deref().unwrap_or("–") }}</td><td>{{ contact.wants_locality.as_deref().unwrap_or("–") }}</td><td>{% if let Some(cost) = contact.max_cost %}{{ cost }}{% else %}–{% endif %}</td><td>{{ contact.remarks.as_deref().unwrap_or("–") }}</td></tr>{% endfor %}
+    <tr><td>{{ contact.contact_id }}</td><td>{{ contact.full_name }}</td><td>{{ contact.mobile.as_deref().unwrap_or("–") }}</td><td>{{ contact.wants.as_deref().unwrap_or("–") }}</td><td>{% if let Some(bhk) = contact.wants_flat_type %}{{ bhk }} BHK{% else %}–{% endif %}</td><td>{{ contact.wants_locality.as_deref().unwrap_or("–") }}</td><td>{% if let Some(cost) = contact.max_cost %}{{ cost }}{% else %}–{% endif %}</td><td>{{ contact.remarks.as_deref().unwrap_or("–") }}</td></tr>{% endfor %}
   </tbody>
 </table></div>{% endif %}
 <h2>Visits</h2>

@@ -1365,7 +1365,9 @@ mod tests {
         let answer = site.submit(page, &cookie, form).await;
         assert_eq!(answer.status, StatusCode::SEE_OTHER);
         let shown = site.get(page, &cookie).await.body;
-        assert!(shown.contains("Connected to your CRM") && shown.contains("Today, 14:30"));
+        assert!(
+            shown.contains("Active now: Connected to your CRM") && shown.contains("Today, 14:30")
+        );
         assert!(!shown.contains(KEY));
 
         let list = site.get("/dashboard/properties", &cookie).await.body;
@@ -1392,6 +1394,21 @@ mod tests {
             assert_eq!(answer.status, StatusCode::FORBIDDEN);
         }
 
+        // Every page says which mode is on.
+        for path in [
+            "",
+            "/leads",
+            "/visits",
+            "/alerts",
+            "/properties",
+            "/settings",
+        ] {
+            let shown = site.get(&format!("/dashboard{path}"), &cookie).await.body;
+            assert!(shown.contains("Mode: </span>Connected</span>"), "{path}");
+        }
+        let shown = site.get(&format!("{page}?saved=true"), &cookie).await.body;
+        assert!(shown.contains("Saved. Connected mode is now active"));
+
         // Back to Built-in: our own properties are as they were.
         let form = encode(&[
             ("csrf", csrf.as_str()),
@@ -1401,6 +1418,9 @@ mod tests {
         let answer = site.submit(page, &cookie, form).await;
         assert_eq!(answer.status, StatusCode::SEE_OTHER);
         assert_eq!(site.store.all_projects().await, Ok(own));
+        let shown = site.get(&format!("{page}?saved=true"), &cookie).await.body;
+        assert!(shown.contains("Saved. Built-in mode is now active"));
+        assert!(shown.contains("Mode: </span>Built-in</span>"));
     }
 
     #[tokio::test]

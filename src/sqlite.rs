@@ -15,9 +15,9 @@ use crate::projects::{
 };
 use crate::settings::Settings;
 use crate::store::{
-    Alert, Answer, Booking, ChatMessage, Contact, FAKE_LEAD_ID, Lead, LeadStore, NewAlert,
-    NewMessage, PendingVisit, PropertyStore, Requirements, Sender, SessionStore, SettingsStore,
-    StoreError, Visit, VisitState,
+    Alert, Answer, Booking, ChatMessage, Contact, FAKE_LEAD_ID, LastList, Lead, LeadStore,
+    NewAlert, NewMessage, PendingVisit, PropertyStore, Requirements, Sender, SessionStore,
+    SettingsStore, StoreError, Visit, VisitState,
 };
 
 impl From<sqlx::Error> for StoreError {
@@ -691,40 +691,35 @@ impl LeadStore for SqliteStore {
         Ok(count)
     }
 
-    async fn list_start(
-        &self,
-        lead_id: u32,
-        more: bool,
-        page: u32,
-        total: u32,
-    ) -> Result<u32, StoreError> {
-        let mut tx = self.begin().await?;
+    async fn last_list(&self, lead_id: u32) -> Result<LastList, StoreError> {
         // A list only counts as seen if a reply was saved for it.
-        let (last, seen): (u32, bool) = sqlx::query_as(
-            "SELECT list_start,
+        let (start, filter, seen) = sqlx::query_as(
+            "SELECT list_start, list_filter,
                  EXISTS (SELECT 1 FROM messages WHERE reply_to = leads.list_message)
              FROM leads WHERE id = ?",
         )
         .bind(lead_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&self.pool)
         .await?;
-        let start = match (more, seen) {
-            (false, _) => 0,
-            (true, true) => last + page,
-            (true, false) => last,
-        };
-        let start = if start < total { start } else { 0 };
+        Ok(LastList {
+            start,
+            filter,
+            seen,
+        })
+    }
+
+    async fn save_list(&self, lead_id: u32, start: u32, filter: &str) -> Result<(), StoreError> {
         sqlx::query(
-            "UPDATE leads SET list_start = ?2, list_message =
+            "UPDATE leads SET list_start = ?2, list_filter = ?3, list_message =
                  (SELECT MAX(id) FROM messages WHERE lead_id = ?1 AND sender = 'buyer')
              WHERE id = ?1",
         )
         .bind(lead_id)
         .bind(start)
-        .execute(&mut *tx)
+        .bind(filter)
+        .execute(&self.pool)
         .await?;
-        tx.commit().await?;
-        Ok(start)
+        Ok(())
     }
 
     async fn custom_fields(&self) -> Result<Vec<CustomField>, StoreError> {

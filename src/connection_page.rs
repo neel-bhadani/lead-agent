@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use askama::Template;
-use axum::extract::{Form, State};
+use axum::extract::{Form, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
@@ -54,7 +54,7 @@ impl ConnectionForm {
             title,
             hint: match title {
                 crm::PATHS => "The part after the CRM address, such as v1/projects.",
-                crm::PROPERTIES => "Any other word for the status makes a property Hidden.",
+                crm::PROPERTIES => "Buyers never see a property with any other status word.",
                 _ => "",
             },
             inputs: SLOTS
@@ -213,6 +213,7 @@ struct ConnectionPage {
     /// Changes for a CRM address that is not in use any more.
     other_queue: usize,
     errors: Vec<String>,
+    just_saved: bool,
     /// The result of the "Test connection" button.
     test: Option<Result<String, String>>,
 }
@@ -256,17 +257,28 @@ impl ConnectionPage {
                 .collect(),
             other_queue: other.len(),
             errors: vec![],
+            just_saved: false,
             test: None,
         }
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct SavedQuery {
+    #[serde(default)]
+    saved: bool,
+}
+
 pub async fn show<M: WebModel, S: WebStore>(
     State(app): State<Arc<App<M, S>>>,
     cookies: CookieJar,
+    Query(query): Query<SavedQuery>,
 ) -> Response {
     match prepare(&app, &cookies, None).await {
-        Ok(template) => page(StatusCode::OK, template),
+        Ok(mut template) => {
+            template.just_saved = query.saved;
+            page(StatusCode::OK, template)
+        }
         Err(response) => *response,
     }
 }
@@ -344,7 +356,10 @@ pub async fn save<M: WebModel, S: WebStore>(
         store.save_connection(&connection).await?;
         store.sync_now().await
     };
-    after(saved.await)
+    match saved.await {
+        Ok(()) => Redirect::to("/dashboard/connection?saved=true").into_response(),
+        Err(error) => problem(&error),
+    }
 }
 
 #[derive(serde::Deserialize)]

@@ -2,6 +2,9 @@
 {% block title %}Connection{% endblock %}
 {% block content %}
 <h1>Connection</h1>
+{% if just_saved %}
+<p class="saved" role="status">Saved. {% if connected %}Connected mode is now active: properties come from your CRM, and new changes are sent to it.{% else %}Built-in mode is now active: everything is kept in this dashboard, and nothing is sent to a CRM.{% endif %}</p>
+{% endif %}
 {% if !errors.is_empty() %}
 <div class="errors" role="alert"><strong>Not saved. Please check:</strong>
   <ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>
@@ -16,7 +19,7 @@
 
 <div class="edit status-box">
   <fieldset>
-    <legend>{% if connected %}Connected to your CRM{% else %}Built-in mode{% endif %}</legend>
+    <legend>Active now: {% if connected %}Connected to your CRM{% else %}Built-in mode{% endif %}</legend>
     <div class="fields">
       {% if connected %}
       <p class="wide">Last sync: <strong>{% if let Some(time) = last_sync %}{{ time }}{% else %}not yet{% endif %}</strong>{% if sync_ok %}{% if !sync_note.is_empty() %}<br>{{ sync_note }}{% endif %}{% endif %}</p>

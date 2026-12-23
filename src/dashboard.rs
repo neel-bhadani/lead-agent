@@ -96,6 +96,8 @@ pub struct Layout {
     pub active: &'static str,
     pub csrf: String,
     pub open_alerts: usize,
+    /// The mode that is in use now.
+    pub connected: bool,
 }
 
 #[derive(Template)]
@@ -498,6 +500,10 @@ pub async fn start<M: WebModel, S: WebStore>(
         Ok(leads) => leads,
         Err(error) => return Err(Box::new(problem(&error))),
     };
+    let connected = match app.chat.store.connection().await {
+        Ok(connection) => connection.connected,
+        Err(error) => return Err(Box::new(problem(&error))),
+    };
     let open_alerts = leads
         .iter()
         .flat_map(|lead| &lead.alerts)
@@ -510,6 +516,7 @@ pub async fn start<M: WebModel, S: WebStore>(
             active,
             csrf,
             open_alerts,
+            connected,
         },
         settings,
         leads,

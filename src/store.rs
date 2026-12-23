@@ -135,8 +135,19 @@ pub enum Booking {
     Refused,
     /// The same visit was saved before.
     AlreadyBooked,
-    /// The property has just become Sold or Hidden. Nothing was saved.
-    NotAvailable,
+    /// The property is Sold, or Hidden or missing, and that is certain. Nothing was saved.
+    NotAvailable(Availability),
+}
+
+/// Where the last property list was, for "show more".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LastList {
+    /// The first property of the page, from 0.
+    pub start: u32,
+    /// What the list was limited to, as tools.rs wrote it.
+    pub filter: String,
+    /// False if the reply with the list failed, so the buyer never saw it.
+    pub seen: bool,
 }
 
 /// A new message for the salesperson.
@@ -222,15 +233,15 @@ pub trait LeadStore: Send + Sync {
         lead_id: u32,
         found: bool,
     ) -> impl Future<Output = Result<u32, StoreError>> + Send;
-    /// Where the next page of the property list starts, from 0. `more` continues after
-    /// the page the buyer saw last, or starts again after the end.
-    fn list_start(
+    /// The property list this buyer asked for last.
+    fn last_list(&self, lead_id: u32) -> impl Future<Output = Result<LastList, StoreError>> + Send;
+    /// Remembers the list for the buyer message that is being answered.
+    fn save_list(
         &self,
         lead_id: u32,
-        more: bool,
-        page: u32,
-        total: u32,
-    ) -> impl Future<Output = Result<u32, StoreError>> + Send;
+        start: u32,
+        filter: &str,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     /// The builder's own fields, in the order they were added, also those switched off.
     fn custom_fields(&self) -> impl Future<Output = Result<Vec<CustomField>, StoreError>> + Send;

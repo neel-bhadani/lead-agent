@@ -5,6 +5,8 @@ mod connection_page;
 mod connector;
 mod crm;
 mod dashboard;
+#[cfg(test)]
+mod end_to_end;
 mod fake_crm;
 mod form;
 mod llm;

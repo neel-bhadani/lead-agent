@@ -111,6 +111,9 @@ The agent and tools must not know which mode is used. All data goes through inte
 - The buyer confirms once, as the last step: details, then name and phone, then the visit card, then the yes.
 - propose_site_visit checks the project, date (from tomorrow), the builder's visit days, hours and holidays, and that a name and phone are saved. It saves one pending visit per lead. A new proposal replaces the old one. Nothing is booked.
 - book_site_visit has no inputs. It books the pending visit only if it is under 24 hours old, a reply was sent after it, the buyer wrote again after that reply, and a name and phone are saved. Settings are checked again.
+- The Confirm button never depends on the AI: Agent::handle calls Toolbox::confirm first. If the message is exactly confirm_text of the pending visit, Rust books it with the same rules and writes the reply itself. static/chat.js must send the same text. A second click gives the same reply and books nothing new.
+- A yes in the buyer's own words still goes through the AI and book_site_visit. Both use book_pending.
+- When a visit is proposed, a missing type or BHK in the buyer's requirements is filled in from the chosen property.
 - is_unclear in src/tools.rs refuses a booking when the buyer's message is a question or shows doubt. It only knows English, Hindi and Hindi in English letters. For everything else the AI decides if a message means yes, so the card shows exactly what will be booked.
 - A lead can have one upcoming visit per project. Changes to a booked visit go to a salesperson.
 
@@ -154,9 +157,10 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Prices and budgets are exact rupees (price_rupees, budget_rupees), never rounded. The AI sees them as text from price_text, such as "₹88.45 lakh". Our own form uses lakh, with decimals.
 - src/money.rs reads budgets such as 90L, 8845000, 90,00,000 or 1.2 cr. The AI sends the buyer's own words and never converts them. A small number alone ("90") is unclear, so the AI asks "Is that 90 lakh?" and never asks for a whole number.
 - If nothing matches, search_projects returns up to 3 closest_options with their differences (Search::closest in src/projects.rs). Another type, a price more than 15% over the budget or another BHK is only used if there is nothing better. The cards show the differences too.
-- Never call an area nearby unless locations or faqs say so.
+- Say "in other areas". Never call an area nearby unless locations or faqs say so.
+- get_project always returns property_status, so the AI never has to guess if a property is gone.
 - After two buyer messages in a row without a match (leads.failed_searches), the tool result asks the AI to offer a call.
-- list_properties needs no details. It returns 5 Available properties at a time, cheapest first, the total, and the areas and types. leads.list_start and list_message remember what the buyer saw, and a list whose reply failed is shown again.
+- list_properties needs no details, but can be limited by type, area and BHK. It returns 5 Available properties at a time, cheapest first, the total, and the areas and types. leads.list_start, list_filter and list_message remember what the buyer saw, and a list whose reply failed is shown again.
 - get_project also finds a property by part of its name; propose_site_visit needs the full name.
 - A Hidden one gives the AI the same error as a name that doesn't exist. Never put its name in the prompt, a tool result or an error. visit_json removes it from the buyer's own visits.
 - Lead::pending_visit leaves out a visit whose property is no longer available. recent_proposal includes it, only to explain the refusal.
@@ -175,9 +179,13 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Changes to leads, visits and alerts are saved with a crm_queue row in the same transaction, and sent in order per lead. Only changes made in Connected mode are sent.
 - Every row has one request_id, sent as Idempotency-Key. The exact request is frozen while the CRM may already have it (CrmError::may_have_saved). A CRM must support this header, or a lost answer can create a duplicate.
 - Temporary problems wait 30 seconds, then 1, 2, 4 minutes and so on, up to an hour, and never give up. Other problems become "failed" until somebody presses "Try all again now".
-- book_visit asks the CRM for the property first. If the CRM is down, the visit is saved as requested with a visit_requested alert. When the CRM accepts it, it becomes booked and the alert opens again as visit_booked. A 409, or a property that was sold meanwhile, makes it refused.
+- book_visit asks the CRM for the property first. PropertyCheck keeps the results apart: Available, Sold, Hidden, Missing, Unreachable and Unexpected. Only Sold, Hidden and Missing mean that it is gone. The log shows the result with the lead number and property id.
+- A 404 for one property only counts as Missing if the CRM's list works and doesn't have it. A status word that is not in the mapping (Available, Sold or the optional Hidden word) is Unexpected when booking.
+- If the CRM is Unreachable or its answer is Unexpected, the visit is saved as requested with a visit_requested alert. When the CRM accepts it, it becomes booked and the alert opens again as visit_booked. A 409, or a property that was sold meanwhile, makes it refused.
 - [crm] log lines have only the lead number, the kind of change and one of our own error texts. Never log or show the CRM's answer: it may repeat a buyer's details.
 - The fake CRM is src/fake_crm.rs, templates/fake_crm.html and static/fake-crm.css. It listens on 127.0.0.1:4000 and refuses unknown field names. Tests start it on a free port with fake_crm::testing::Running.
+- src/end_to_end.rs has tests with both apps, the worker and a visitor over real HTTP. Only the AI is scripted.
+- Every dashboard page shows the mode (Layout::connected).
 
 ## Database
 - SQLite with sqlx. DATABASE_URL is in .env; the default is sqlite://lead-agent.db.

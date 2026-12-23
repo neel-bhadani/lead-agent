@@ -10,11 +10,12 @@
 .layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); min-height: 100vh; }
 .menu { padding: 20px 14px; border-right: 1px solid var(--line); background: var(--surface); }
 .menu-inner { position: sticky; top: 20px; display: grid; gap: 20px; }
-.builder { display: flex; align-items: center; gap: 10px; font: 600 1.1rem/1.2 Georgia, "Times New Roman", serif; }
+.builder { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font: 600 1.1rem/1.2 Georgia, "Times New Roman", serif; }
 .menu nav { display: grid; gap: 4px; }
 .menu nav a { display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 8px 12px; border-radius: 8px; color: var(--text); text-decoration: none; }
 .menu nav a:hover { background: var(--page); }
 .menu nav a[aria-current] { background: var(--tint); color: var(--main); font-weight: 600; }
+.builder .badge { font-family: system-ui, sans-serif; }
 .count { min-width: 24px; padding: 0 7px; border-radius: 12px; background: var(--main); color: #fff; font-size: .82rem; font-weight: 600; text-align: center; }
 .menu form button { width: 100%; }
 

@@ -13,7 +13,7 @@
   <div class="layout">
     <header class="menu">
       <div class="menu-inner">
-        <div class="builder"><span class="monogram" aria-hidden="true">{{ layout.initial }}</span>{{ layout.brand }}</div>
+        <div class="builder"><span class="monogram" aria-hidden="true">{{ layout.initial }}</span>{{ layout.brand }} <span class="badge{% if layout.connected %} booked{% endif %}"><span class="visually-hidden">Mode: </span>{% if layout.connected %}Connected{% else %}Built-in{% endif %}</span></div>
         <nav aria-label="Dashboard">
           <a href="/dashboard"{% if layout.active == "overview" %} aria-current="page"{% endif %}>Overview</a>
           <a href="/dashboard/leads"{% if layout.active == "leads" %} aria-current="page"{% endif %}>Leads</a>

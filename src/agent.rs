@@ -53,7 +53,8 @@ Requirements: Whenever the buyer gives or changes the type of property, area, \
 BHK or budget, call save_requirements. You can call several tools at once. \
 If the buyer asks for a list, what you have or all properties, also with spelling \
 mistakes or after a search that found nothing, call list_properties straight away and \
-don't ask for any detail first. When they want to see more of a list, call it with more. \
+don't ask for any detail first. Limit it by type, area or BHK only if this message says \
+so, such as \"show all villas\". When they want to see more of a list, call it with more. \
 Before you call search_projects, you need the area and maximum budget. Flats and \
 villas also need the BHK; plots, shops and offices have none, so never ask for it. \
 A buyer who gives a BHK wants a home, so don't ask for the type. \
@@ -74,11 +75,15 @@ If the buyer names a project, call get_project before you say anything about it,
 it was in the earlier chat, because it may be gone. If its property_status is Sold, say \
 it is sold and offer the ones in similar_available. If its note says that they have a \
 different BHK, tell the buyer so clearly. If there are none, offer to search with other \
-wishes. If there is no project with that name, say only that you can't find it. \
+wishes. If If there is no project with that name, say only that you can't find it. \
+Only say that a property is sold or no longer available if property_status or an error \
+in a tool result says so. A sold or missing property is never something to guess. \
+ that you can't find it. \
 When there is a match, offer a site visit instead of asking about other options. \
 If nothing matches, search_projects returns closest_options. Say honestly that there is \
-no exact match, and how these differ. Never say that they match, and never call an area \
-nearby or close unless locations or faqs say so. Follow the next_step of a tool result.
+no exact match, and how these differ. Never say that they match. For properties in \
+another area say \"in other areas\". Never call an area nearby or close, unless locations \
+or faqs say so. Follow the next_step of a tool result.
 
 Contact details: Never ask for a name or phone at the start. Ask only when the buyer \
 wants a visit or a call, and briefly say the details are used only for the visit and \
@@ -90,7 +95,8 @@ not on holidays. The buyer confirms once, as the very last step, so follow this 
 1. Find out the project, date and time. \
 2. If their name or phone is not saved, ask for it and save it. \
 3. Call propose_site_visit, then ask if you should book the visit. Nothing is booked yet. \
-4. Only when the buyer clearly says yes in a later message, call book_site_visit. \
+4. Only when the buyer clearly says yes in a later message, call book_site_visit straight \
+away, without get_project. It checks the property itself. \
 Don't ask them to confirm before step 3. \
 If the buyer asks a question, is unsure, or wants to think or ask somebody first, don't \
 book. Answer them, and ask about booking again only when it fits. Silence, thanks or \
@@ -243,7 +249,15 @@ impl<M: ChatModel, S: LeadStore + SettingsStore> Agent<M, S> {
         self.history.push(Message::User(text.clone()));
 
         let mut cards = Vec::new();
-        let text = match self.run_loop(&text, &mut cards).await {
+        let result = match self.toolbox.confirm((self.clock)(), &text).await {
+            Ok(Some(reply)) => {
+                self.history.push(Message::AssistantText(reply.clone()));
+                Ok(Some(reply))
+            }
+            Ok(None) => self.run_loop(&text, &mut cards).await,
+            Err(error) => Err(error.into()),
+        };
+        let text = match result {
             Ok(Some(text)) => text,
             Ok(None) => {
                 // Remember what the buyer said, but drop the unfinished tool calls.
@@ -728,6 +742,43 @@ mod tests {
 
         let third = agent.handle("more", None).await.unwrap();
         assert_eq!(card_names(&third), card_names(&first));
+    }
+
+    #[tokio::test]
+    async fn a_list_can_be_limited_and_show_more_keeps_the_limit() {
+        let list = |args| calls("list_properties", args);
+        let mut agent = agent(vec![
+            list(json!({ "type": "Villa" })),
+            says("One villa."),
+            list(json!({ "type": "Flat" })),
+            says("5 of 6 flats."),
+            list(json!({ "more": true })),
+            says("The last flat."),
+            list(json!({ "area": "baner", "bhk": 2 })),
+            says("One."),
+            list(json!({ "type": "Villa", "area": "Wakad" })),
+            says("None."),
+            list(json!({ "type": "Castle" })),
+            says("Sorry."),
+        ])
+        .await;
+
+        let reply = agent.handle("show all villas", None).await.unwrap();
+        assert_eq!(card_names(&reply), ["Demo Orchard Villa"]);
+        let flats = agent.handle("show all flats", None).await.unwrap();
+        assert_eq!(flats.cards.len(), 5);
+        let more = agent.handle("show more", None).await.unwrap();
+        assert_eq!(card_names(&more), ["Demo Sky Towers"]);
+        let reply = agent.handle("2 BHK in Baner?", None).await.unwrap();
+        assert_eq!(card_names(&reply), ["Demo Green Heights"]);
+        let none = agent.handle("Villas in Wakad?", None).await.unwrap();
+        assert!(none.cards.is_empty());
+        let output = output(&agent, 8);
+        assert_eq!(output["total_available"], 0);
+        let next = output["next_step"].as_str().unwrap();
+        assert!(next.contains("Nothing available fits"));
+        agent.say("castles?").await.unwrap();
+        assert!(error(&agent, 10).contains("type must be one of"));
     }
 
     #[tokio::test]

@@ -16,8 +16,8 @@ use crate::projects::{Availability, CustomField, Project, Search};
 use crate::settings::Settings;
 use crate::sqlite::SqliteStore;
 use crate::store::{
-    Answer, Booking, ChatMessage, Contact, Lead, LeadStore, NewAlert, NewMessage, PropertyStore,
-    Requirements, SessionStore, SettingsStore, StoreError, Visit, VisitState,
+    Answer, Booking, ChatMessage, Contact, LastList, Lead, LeadStore, NewAlert, NewMessage,
+    PropertyStore, Requirements, SessionStore, SettingsStore, StoreError, Visit, VisitState,
 };
 
 /// How often the CRM's properties are copied.
@@ -48,6 +48,42 @@ pub trait ConnectionStore: Send + Sync {
     /// Like `sync_now`, but failed changes get another chance too.
     fn try_again(&self) -> impl Future<Output = Result<(), StoreError>> + Send;
     fn queue(&self) -> impl Future<Output = Result<Vec<QueueItem>, StoreError>> + Send;
+}
+
+/// What the CRM says about one property right before a visit is booked. Only Sold, Hidden
+/// and Missing mean that it is gone. With the last two we simply don't know.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PropertyCheck {
+    Available,
+    Sold,
+    Hidden,
+    Missing,
+    Unreachable(CrmError),
+    Unexpected(CrmError),
+}
+
+impl PropertyCheck {
+    fn failed(error: CrmError) -> Self {
+        if error.is_unreachable() {
+            Self::Unreachable(error)
+        } else {
+            Self::Unexpected(error)
+        }
+    }
+}
+
+/// For the terminal. The texts of the errors are our own.
+impl std::fmt::Display for PropertyCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Available => write!(f, "available"),
+            Self::Sold => write!(f, "sold"),
+            Self::Hidden => write!(f, "hidden"),
+            Self::Missing => write!(f, "missing"),
+            Self::Unreachable(error) => write!(f, "CRM not reachable. {error}"),
+            Self::Unexpected(error) => write!(f, "unexpected CRM answer. {error}"),
+        }
+    }
 }
 
 /// Cheap to clone: every clone shares the same database and queue.
@@ -117,25 +153,41 @@ impl Connector {
         Ok(())
     }
 
-    /// Reads one property from the CRM and updates our copy.
+    /// Reads one property from the CRM and updates our copy, if the answer is clear.
     async fn check_property(
         &self,
         connection: &Connection,
+        lead_id: u32,
         project_id: u32,
-    ) -> Result<Result<Availability, CrmError>, StoreError> {
+    ) -> Result<PropertyCheck, StoreError> {
+        let check = self.read_property(connection, project_id).await?;
+        println!("[crm] Lead {lead_id}: property {project_id} -> {check}");
+        Ok(check)
+    }
+
+    async fn read_property(
+        &self,
+        connection: &Connection,
+        project_id: u32,
+    ) -> Result<PropertyCheck, StoreError> {
         let source = connection.source();
         let Some(crm_id) = self.local.project_crm_id(source, project_id).await? else {
-            return Ok(Ok(Availability::Hidden));
+            return Ok(PropertyCheck::Missing);
         };
         let fields = self.local.custom_fields().await?;
         let project = match self.crm.property(connection, &fields, &crm_id).await {
             Ok(project) => project,
-            Err(error) => return Ok(Err(error)),
+            Err(error) => return Ok(PropertyCheck::failed(error)),
         };
         self.local
             .update_copy(source, project_id, project.as_ref())
             .await?;
-        Ok(Ok(project.map_or(Availability::Hidden, |p| p.status)))
+        Ok(match project.map(|project| project.status) {
+            Some(Availability::Available) => PropertyCheck::Available,
+            Some(Availability::Sold) => PropertyCheck::Sold,
+            Some(Availability::Hidden) => PropertyCheck::Hidden,
+            None => PropertyCheck::Missing,
+        })
     }
 
     /// Sends the changes that are due, for one lead or for all, until the queue is empty
@@ -195,12 +247,17 @@ impl Connector {
                 if let Change::Visit { project_id, .. } = job.change
                     && checked != Some(project_id)
                 {
-                    match self.check_property(connection, project_id).await? {
-                        Ok(Availability::Available) => {}
-                        Ok(_) => return Ok(Err(CrmError::Refused)),
-                        // Reading saved nothing in the CRM.
-                        Err(error) if error.may_have_saved() => return Ok(Err(CrmError::Down)),
-                        Err(error) => return Ok(Err(error)),
+                    let check = self.check_property(connection, job.lead_id, project_id);
+                    match check.await? {
+                        PropertyCheck::Available => {}
+                        PropertyCheck::Sold | PropertyCheck::Hidden | PropertyCheck::Missing => {
+                            return Ok(Err(CrmError::Refused));
+                        }
+                        PropertyCheck::Unreachable(error) | PropertyCheck::Unexpected(error) => {
+                            // Reading saved nothing in the CRM.
+                            let unsure = error.may_have_saved();
+                            return Ok(Err(if unsure { CrmError::Down } else { error }));
+                        }
                     }
                 }
                 let request = match build_request(&connection.mapping, &job.change) {
@@ -307,19 +364,21 @@ impl LeadStore for Connector {
         }
 
         // Our copy may be some minutes old, so ask the CRM again.
-        let reachable = match self.check_property(&connection, visit.project_id).await? {
-            Ok(Availability::Available) => true,
-            Ok(_) => return Ok(Booking::NotAvailable),
-            Err(error) => {
-                eprintln!("[crm] Lead {lead_id}: could not check the property. {error}");
-                false
+        let check = self.check_property(&connection, lead_id, visit.project_id);
+        let certain = match check.await? {
+            PropertyCheck::Available => true,
+            PropertyCheck::Sold => return Ok(Booking::NotAvailable(Availability::Sold)),
+            PropertyCheck::Hidden | PropertyCheck::Missing => {
+                return Ok(Booking::NotAvailable(Availability::Hidden));
             }
+            // We don't know, so the team has to confirm the visit.
+            PropertyCheck::Unreachable(_) | PropertyCheck::Unexpected(_) => false,
         };
         let saved = self.local.request_visit(lead_id, visit, alert).await?;
         let Some(visit_id) = saved else {
             return Ok(Booking::AlreadyBooked);
         };
-        if !reachable {
+        if !certain {
             return Ok(Booking::Requested);
         }
         // From here the visit is saved, so a problem means "requested", not "failed".
@@ -371,14 +430,12 @@ impl LeadStore for Connector {
         self.local.save_search_result(lead_id, found).await
     }
 
-    async fn list_start(
-        &self,
-        lead_id: u32,
-        more: bool,
-        page: u32,
-        total: u32,
-    ) -> Result<u32, StoreError> {
-        self.local.list_start(lead_id, more, page, total).await
+    async fn last_list(&self, lead_id: u32) -> Result<LastList, StoreError> {
+        self.local.last_list(lead_id).await
+    }
+
+    async fn save_list(&self, lead_id: u32, start: u32, filter: &str) -> Result<(), StoreError> {
+        self.local.save_list(lead_id, start, filter).await
     }
 
     async fn custom_fields(&self) -> Result<Vec<CustomField>, StoreError> {
