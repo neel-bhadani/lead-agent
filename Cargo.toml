@@ -13,6 +13,7 @@ chrono = { version = "0.4.46", default-features = false, features = ["std", "now
 dotenvy = "0.15.7"
 fastrand = "2.5.0"
 getrandom = "0.4.4"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 reqwest = { version = "0.13.5", features = ["json"] }
 rpassword = "7.5.5"
 serde = { version = "1.0.230", features = ["derive"] }

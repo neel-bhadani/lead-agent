@@ -30,6 +30,9 @@ pub struct Lead {
     /// Use `pending_visit()` to read it, because it may have expired.
     pub pending: Option<PendingVisit>,
     pub alerts: Vec<Alert>,
+    pub origin: Origin,
+    /// A person marked this lead as sold. The AI can neither see nor change it.
+    pub sold: bool,
     pub created_at: Option<NaiveDateTime>,
     pub last_message_at: Option<NaiveDateTime>,
 }
@@ -49,6 +52,19 @@ impl Lead {
             .as_ref()
             .filter(|p| now - p.proposed_at < TimeDelta::hours(PENDING_VISIT_HOURS))
     }
+}
+
+/// Where a lead came from. Only `ad_property` is told to the AI.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Origin {
+    /// The name of the campaign that brought the lead. None means Direct.
+    pub campaign: Option<String>,
+    /// The last campaign they came through. It can be the same one.
+    pub latest_campaign: Option<String>,
+    /// The property of that last campaign, if it is available.
+    pub ad_property: Option<String>,
+    /// Made by the demo-data command.
+    pub demo: bool,
 }
 
 /// How to reach the buyer. None means they have not told us yet.
@@ -100,8 +116,30 @@ pub struct Visit {
     pub state: VisitState,
     /// The status of the property now, not when the visit was made.
     pub project_status: Availability,
+    pub list: PropertyList,
     pub date: NaiveDate,
     pub time: NaiveTime,
+}
+
+impl Visit {
+    /// Sold or Hidden, if the property is in the list that is used now. For another list
+    /// nobody keeps the status up to date.
+    pub fn problem(&self) -> Option<Availability> {
+        let known = self.list == PropertyList::Current;
+        (known && self.project_status != Availability::Available).then_some(self.project_status)
+    }
+}
+
+/// Which list a visit's property is in. A builder has one list for each mode, and only
+/// the one of today's mode is offered to buyers.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum PropertyList {
+    #[default]
+    Current,
+    /// The builder's own list, while Connected mode is on.
+    BuiltIn,
+    /// Copies from a CRM that is not connected now.
+    OtherCrm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

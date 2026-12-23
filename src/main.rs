@@ -1,6 +1,10 @@
 mod address;
 mod admin_page;
 mod agent;
+#[cfg(test)]
+mod campaign_tests;
+mod campaigns;
+mod campaigns_page;
 mod cards;
 mod chat;
 mod connection_page;
@@ -19,6 +23,7 @@ mod money;
 mod projects;
 mod properties_page;
 mod report;
+mod sales_page;
 mod secrets;
 mod settings;
 mod settings_page;
@@ -76,11 +81,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
         None => chat().await,
         Some("report") => report(std::env::args().nth(2)).await,
         Some("create-admin") => create_admin().await,
+        Some("demo-data") => {
+            let mut args = std::env::args().skip(2);
+            demo_data(args.next(), args.next()).await
+        }
         Some("web") => serve_web().await,
         Some("fake-crm") => serve_fake_crm().await,
         Some(_) => Err(
-            "Unknown command. Use: cargo run, or cargo run -- web, create-admin, report or \
-                fake-crm"
+            "Unknown command. Use: cargo run, or cargo run -- web, create-admin, report, \
+                demo-data or fake-crm"
                 .into(),
         ),
     }
@@ -99,6 +108,34 @@ async fn report(slug: Option<String>) -> Result<(), Box<dyn Error>> {
     let leads = database.builder(builder.id).all_leads().await?;
     println!("{}\n", builder.name);
     println!("{}", report::report(&leads));
+    Ok(())
+}
+
+/// Adds fake campaigns with leads, visits and sales to one of the fake builders, or
+/// removes exactly those again.
+async fn demo_data(what: Option<String>, slug: Option<String>) -> Result<(), Box<dyn Error>> {
+    let slug = slug.unwrap_or("demo-homes".to_string());
+    if !sqlite::DEMO_BUILDERS.contains(&slug.as_str()) {
+        let names = sqlite::DEMO_BUILDERS.join(" or ");
+        return Err(format!("Demo data is only for {names}.").into());
+    }
+    let database = open_database().await?;
+    database.seed().await?;
+    let builder = database.builder_by_slug(&slug).await?;
+    let builder = builder.ok_or("There is no builder with this chat link.")?;
+    let store = database.builder(builder.id);
+    let done = match what.as_deref() {
+        Some("add") => match store.add_demo_data(india_now()).await? {
+            true => "Added 3 fake campaigns with leads, visits and sales.",
+            false => "The demo data is already there. Nothing was changed.",
+        },
+        Some("remove") => match store.remove_demo_data().await? {
+            true => "The demo data was removed.",
+            false => "There is no demo data.",
+        },
+        _ => return Err("Use: cargo run -- demo-data add, or demo-data remove".into()),
+    };
+    println!("{}: {done}", builder.name);
     Ok(())
 }
 
@@ -227,7 +264,8 @@ async fn serve_web() -> Result<(), Box<dyn Error>> {
     let has_admin = database.has_admin().await?;
     let builders = database.builders().await?;
 
-    let app = App::new(database, model, access, india_now);
+    let public_url = address::public_url(&setting("PUBLIC_URL", "http://localhost:3000"))?;
+    let app = App::new(database, model, access, india_now, public_url);
     let router = web::router(app.clone());
     let listener = tokio::net::TcpListener::bind(WEB_ADDRESS)
         .await

@@ -55,10 +55,13 @@ th { color: var(--muted); font-size: .85rem; white-space: nowrap; }
 td { border-top: 1px solid var(--line); }
 .nowrap { white-space: nowrap; }
 td a.name { font-weight: 600; }
+td .badge { white-space: normal; }
+.lead-table th, .lead-table td { padding: 12px 10px; }
 
 .badge { display: inline-block; padding: 1px 9px; border: 1px solid var(--line); border-radius: 5px; background: var(--page); font-size: .85rem; font-weight: 600; white-space: nowrap; }
 .badge.attention { border-color: var(--main); background: var(--main); color: #fff; }
 .badge.booked { border-color: var(--main); background: var(--tint); color: var(--main); }
+.badge.sold { border-color: var(--text); background: var(--text); color: #fff; }
 .badge.new { background: var(--surface); color: var(--muted); }
 
 .showing { margin-bottom: 10px; }
@@ -70,6 +73,26 @@ td a.name { font-weight: 600; }
 .alerts li > div { min-width: 0; overflow-wrap: anywhere; }
 .alerts li.open { border-left: 4px solid var(--main); }
 .alerts form { flex: none; }
+
+.notice { max-width: 760px; margin-bottom: 16px; padding: 12px 16px; border: 1px solid var(--control); border-radius: 8px; background: var(--surface); }
+
+/* Campaigns */
+.filters.dates label, .filters.dates input { min-width: 0; width: 100%; }
+.filters.dates { grid-template-columns: 180px 180px auto; justify-content: start; }
+.report td:not(.title), .report th:not(:first-child) { text-align: right; }
+.report .total td { border-top: 2px solid var(--control); font-weight: 600; }
+.campaigns-empty { margin-bottom: 16px; }
+.link-panel { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 24px; max-width: 760px; margin-bottom: 16px; }
+#copied { margin: 8px 0 0; min-height: 1.5em; }
+.copy { display: flex; gap: 8px; margin-top: 12px; }
+.copy input { flex: 1; min-width: 0; }
+.qr { display: grid; justify-items: center; align-content: start; gap: 8px; font-size: .92rem; }
+.qr img { border: 1px solid var(--line); border-radius: 8px; }
+.sale { display: grid; gap: 10px; }
+.sale label { display: grid; gap: 4px; font-size: .92rem; font-weight: 600; }
+.sale input, .sale select { width: 100%; font-weight: 400; }
+.sale button { justify-self: start; }
+.sale-log { margin-top: 12px; }
 
 /* Forms */
 .head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 20px; }
@@ -137,7 +160,7 @@ td a.name { font-weight: 600; }
   .layout { display: block; }
   .menu { padding: 12px 16px 0; border-right: 0; border-bottom: 1px solid var(--line); }
   .menu-inner { position: static; grid-template-columns: 1fr auto; align-items: center; gap: 10px; }
-  .menu nav { grid-column: 1 / -1; grid-row: 2; grid-template-columns: repeat(8, auto); justify-content: space-between; margin: 0 -8px; }
+  .menu nav { grid-column: 1 / -1; grid-row: 2; grid-template-columns: repeat(9, auto); justify-content: space-between; margin: 0 -8px; }
   .menu nav a { gap: 5px; padding: 8px; border-radius: 0; font-size: .95rem; }
   .menu nav a[aria-current] { background: none; box-shadow: inset 0 -3px var(--main); }
   .count { min-width: 20px; padding: 0 5px; }
@@ -146,6 +169,8 @@ td a.name { font-weight: 600; }
   .numbers a, .numbers p { padding: 12px; font-size: .88rem; line-height: 1.35; }
   .numbers strong { font-size: 1.6rem; }
   .filters { grid-template-columns: 1fr 1fr; }
+  .lead-table td { padding: 4px 0; }
+  .lead-table td.title { padding-bottom: 8px; }
   .filter-buttons > * { flex: 1; padding: 9px 6px; text-align: center; }
 
   /* Each table row becomes a card. data-label is the column's name. */
@@ -158,10 +183,16 @@ td a.name { font-weight: 600; }
   td::before { content: attr(data-label); flex: none; color: var(--muted); }
   td.title { display: block; padding-bottom: 8px; font-size: 1.08rem; text-align: left; }
   td.title::before { content: none; }
+  .report td.title { text-align: left; }
+  .report .total { border-color: var(--control); }
+  .report .total td { border: 0; }
 }
 
 @media (max-width: 600px) {
   .menu nav { grid-template-columns: repeat(3, auto); }
+  .link-panel { grid-template-columns: minmax(0, 1fr); }
+  .filters.dates { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); justify-content: stretch; }
+  .filters.dates .filter-buttons { grid-column: 1 / -1; }
   .fields, .pair { grid-template-columns: minmax(0, 1fr); }
   .edit fieldset { padding: 16px; }
   .feature-row, .feature-row.saved-feature { grid-template-columns: minmax(0, 1fr) auto; }

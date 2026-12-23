@@ -1,0 +1,65 @@
+{% extends "layout.html" %}
+{% import "macros.html" as ui %}
+{% block title %}Campaigns{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>Campaigns</h1>
+  <div class="head-links">
+    <a class="button outline" href="/dashboard/campaigns/export.csv?from={{ dates.from|urlencode }}&amp;to={{ dates.to|urlencode }}">Download CSV</a>
+    {% if layout.owner %}<a class="button" href="/dashboard/campaigns/new">Add campaign</a>{% endif %}
+  </div>
+</div>
+<form class="filters dates" method="get" action="/dashboard/campaigns">
+  <label>Leads from <input type="date" name="from" value="{{ dates.from }}"></label>
+  <label>To <input type="date" name="to" value="{{ dates.to }}"></label>
+  <div class="filter-buttons">
+    <button>Show</button>
+    {% if filtered %}<a class="button outline" href="/dashboard/campaigns">Clear</a>{% endif %}
+  </div>
+</form>
+{% if !error.is_empty() %}<p class="errors" role="alert"><strong>{{ error }}</strong></p>{% endif %}
+{% if !any %}
+<div class="empty campaigns-empty"><h3>No campaigns yet</h3><p>{% if layout.owner %}Add one for each ad. It gets its own chat link, so you can see which ad brings buyers.{% else %}An owner can add one for each ad.{% endif %}</p></div>
+{% endif %}
+<table class="report">
+  <thead><tr><th>Campaign</th><th>Chats</th><th>With phone</th><th>Visits</th><th>Sales</th>{% if layout.owner %}<th>Ad spend</th><th>Per lead</th><th>Per visit</th><th>Per sale</th>{% endif %}</tr></thead>
+  <tbody>
+    {% for row in rows %}
+    <tr>
+      <td class="title">
+        {% if let Some(campaign) = row.campaign %}<a class="name" href="/dashboard/campaigns/{{ campaign.id }}">{{ campaign.name }}</a>{% if campaign.demo %} <span class="badge">Demo data</span>{% endif %}
+        <br><small class="muted">{{ campaign.source }}, {{ campaign.state }}. {{ campaign.dates }}</small>
+        {% else %}<strong>Direct</strong><br><small class="muted">Not from a campaign</small>{% endif %}
+      </td>
+      <td data-label="Chats started">{{ row.numbers.chats }}</td>
+      <td data-label="With phone number">{{ row.numbers.phones }}</td>
+      <td data-label="Visits booked">{{ row.numbers.visits }}</td>
+      <td data-label="Sales">{{ row.numbers.sales }}</td>
+      {% if let Some([spend, lead, visit, sale]) = row.money %}
+      <td data-label="Ad spend" class="nowrap">{{ spend }}</td>
+      <td data-label="Cost per lead" class="nowrap">{{ lead }}</td>
+      <td data-label="Cost per visit" class="nowrap">{{ visit }}</td>
+      <td data-label="Cost per sale" class="nowrap">{{ sale }}</td>
+      {% endif %}
+    </tr>
+    {% endfor %}
+    <tr class="total">
+      <td class="title"><strong>Total</strong></td>
+      <td data-label="Chats started">{{ total.chats }}</td>
+      <td data-label="With phone number">{{ total.phones }}</td>
+      <td data-label="Visits booked">{{ total.visits }}</td>
+      <td data-label="Sales">{{ total.sales }}</td>
+      {% if layout.owner %}
+      <td data-label="Ad spend" class="nowrap">{{ total_spend }}</td>
+      <td data-label="Cost per lead">-</td>
+      <td data-label="Cost per visit">-</td>
+      <td data-label="Cost per sale">-</td>
+      {% endif %}
+    </tr>
+  </tbody>
+</table>
+<div class="hint usage">
+  <p>A lead counts for the first campaign that brought them. The dates are when the lead first came, so their later visits and sales count too.</p>
+  {% if layout.owner %}<p>Cost per lead is the ad spend divided by the leads with a phone number. If your dates cover only a part of a campaign, its costs show "-", because the ad spend is for the whole campaign.</p>{% endif %}
+</div>
+{% endblock %}

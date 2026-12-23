@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use askama::Template;
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -21,10 +22,14 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::agent::AgentReply;
+use crate::campaigns::Campaign;
+use crate::cards::Card;
 use crate::chat::{ChatError, ChatService, MAX_MESSAGE_CHARS, RecentTimes, lock};
 use crate::connector::{Connector, CrmAccess};
 use crate::dashboard;
+use crate::form::FormData;
 use crate::llm::ChatModel;
+use crate::projects::Availability;
 use crate::settings::Settings;
 use crate::sqlite::{Builder, Database};
 use crate::store::{Contact, LeadStore, NewAlert, Sender, SessionStore, SettingsStore, StoreError};
@@ -32,7 +37,10 @@ use crate::tools::{one_line, parse_phone};
 use crate::usage::Counted;
 use crate::users::LoginLimits;
 use crate::users_page;
-use crate::{admin_page, connection_page, login_page, properties_page, settings_page, token};
+use crate::{
+    admin_page, campaigns_page, connection_page, login_page, properties_page, sales_page,
+    settings_page, token,
+};
 
 /// The `__Host-` start makes browsers insist on HTTPS and this exact website. The
 /// builder's id follows, so each builder's chat has its own cookie.
@@ -53,7 +61,7 @@ pub const CONTACT_FORM: &str = "contact_form";
 /// Only our own files may run or load. Even if some unsafe text got into a page,
 /// the browser would refuse to run it as a script.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
-style-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; \
+style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; \
 frame-ancestors 'none'";
 
 /// A short name for what every page function below needs.
@@ -72,6 +80,8 @@ pub struct App<M> {
     pub database: Database,
     pub clock: fn() -> NaiveDateTime,
     pub logins: LoginLimits,
+    /// The address that buyers use, such as https://example.com, for campaign links.
+    pub public_url: String,
     model: M,
     access: CrmAccess,
     sites: Mutex<HashMap<u32, Arc<BuilderSite<M>>>>,
@@ -83,11 +93,13 @@ impl<M: WebModel> App<M> {
         model: M,
         access: CrmAccess,
         clock: fn() -> NaiveDateTime,
+        public_url: String,
     ) -> Arc<Self> {
         Arc::new(Self {
             database,
             clock,
             logins: LoginLimits::default(),
+            public_url,
             model,
             access,
             sites: Mutex::default(),
@@ -187,7 +199,29 @@ pub fn router<M: WebModel>(app: Arc<App<M>>) -> Router {
             "/dashboard/alerts/{id}/done",
             post(dashboard::alert_done::<M>),
         )
-        // Only for owners
+        .route("/dashboard/leads/{id}/sale", post(sales_page::mark::<M>))
+        .route(
+            "/dashboard/leads/{id}/sale/undo",
+            post(sales_page::undo::<M>),
+        )
+        // Staff can look at these, and only owners can change them
+        .route(
+            "/dashboard/campaigns",
+            get(campaigns_page::list::<M>).post(campaigns_page::create::<M>),
+        )
+        .route("/dashboard/campaigns/new", get(campaigns_page::new::<M>))
+        .route(
+            "/dashboard/campaigns/export.csv",
+            get(campaigns_page::csv::<M>),
+        )
+        .route(
+            "/dashboard/campaigns/{id}",
+            get(campaigns_page::show::<M>).post(campaigns_page::update::<M>),
+        )
+        .route(
+            "/dashboard/campaigns/{id}/qr.svg",
+            get(campaigns_page::qr::<M>),
+        )
         .route(
             "/dashboard/properties",
             get(properties_page::list::<M>).post(properties_page::create::<M>),
@@ -364,6 +398,12 @@ struct ChatPage {
     initial: char,
     agent_name: String,
     welcome: String,
+    /// The code of a running campaign, or "". A wrong code looks the same as none.
+    ad: String,
+    /// The card of the campaign's property as JSON, or "".
+    ad_card: String,
+    /// The buyer has an older chat and comes from a new ad, so the card goes below it.
+    ad_is_new: bool,
 }
 
 /// Instead of the chat when the builder's monthly limit is reached.
@@ -371,6 +411,8 @@ struct ChatPage {
 #[template(path = "contact.html")]
 struct ContactPage {
     slug: String,
+    /// The code of a running campaign, or "".
+    ad: String,
     brand: String,
     initial: char,
     sent: bool,
@@ -381,9 +423,10 @@ struct ContactPage {
 }
 
 impl ContactPage {
-    fn new(slug: String, settings: Settings) -> Self {
+    fn new(slug: String, ad: String, settings: Settings) -> Self {
         Self {
             slug,
+            ad,
             initial: settings.initial(),
             brand: settings.builder_name,
             sent: false,
@@ -395,18 +438,52 @@ impl ContactPage {
     }
 }
 
-#[derive(Deserialize, Default)]
-struct Sent {
-    #[serde(default)]
-    sent: bool,
+/// The campaign of a link like /c/demo-homes?ad=code. For a wrong, stopped or other
+/// builder's code this is None, so nothing tells the buyer about it.
+async fn campaign_of(
+    store: &Connector,
+    code: &str,
+    now: NaiveDateTime,
+) -> Result<Option<Campaign>, StoreError> {
+    store.local().running_campaign(code, now.date()).await
+}
+
+/// The card of the campaign's property, if it is Available in the list of today's mode.
+async fn ad_card(store: &Connector, campaign: &Campaign) -> Result<Option<Card>, StoreError> {
+    let Some(id) = campaign.project_id else {
+        return Ok(None);
+    };
+    let projects = store.all_projects().await?;
+    let project = projects
+        .iter()
+        .find(|project| project.id == id && project.status == Availability::Available);
+    Ok(project.map(|project| Card::property(project, &[])))
+}
+
+/// Saves which ad the buyer came from. It is only called when they send something, so
+/// link previews and bots that just open the page count for nothing. A problem here never
+/// stops the chat.
+async fn remember_ad(store: &Connector, lead_id: u32, code: &str, now: NaiveDateTime) {
+    let saved = async {
+        if let Some(campaign) = campaign_of(store, code, now).await? {
+            store.local().came_from(lead_id, campaign.id, now).await?;
+        }
+        Ok::<_, StoreError>(())
+    };
+    if let Err(error) = saved.await {
+        eprintln!("Lead {lead_id}: the campaign was not saved. {error}");
+    }
 }
 
 async fn chat_page<M: WebModel>(
     State(app): State<Arc<App<M>>>,
     Path(slug): Path<String>,
     cookies: CookieJar,
-    Query(query): Query<Sent>,
+    // Facebook and others add their own values to a link, so nothing here can be wrong.
+    Query(query): Query<Vec<(String, String)>>,
 ) -> Response {
+    let query = FormData(query);
+    let sent = query.get("sent") == "true";
     let made = async {
         let Some((builder, site)) = find_builder(&app, &slug).await? else {
             return Ok(no_such_chat());
@@ -417,18 +494,37 @@ async fn chat_page<M: WebModel>(
             return Ok(switched_off(&builder.slug, settings));
         }
         let now = (app.clock)();
-        let open = match current_lead(store, builder.id, &cookies).await? {
+        let campaign = campaign_of(store, &query.get("ad"), now).await?;
+        let ad = campaign
+            .as_ref()
+            .map(|c| c.code.clone())
+            .unwrap_or_default();
+        let lead_id = current_lead(store, builder.id, &cookies).await?;
+        let open = match lead_id {
             Some(lead_id) => store.may_chat(lead_id, now, false).await?,
             None => store.local().usage(now).await?.has_room(),
         };
-        if query.sent || !open {
+        if sent || !open {
             let template = ContactPage {
-                sent: query.sent,
-                ..ContactPage::new(builder.slug, settings)
+                sent,
+                ..ContactPage::new(builder.slug, ad, settings)
             };
             return Ok(dashboard::page(StatusCode::OK, template));
         }
+        let card = match &campaign {
+            Some(campaign) => ad_card(store, campaign).await?,
+            None => None,
+        };
+        let latest = match lead_id {
+            Some(lead_id) => store.local().latest_campaign(lead_id).await?,
+            None => None,
+        };
         let template = ChatPage {
+            ad_card: card
+                .and_then(|card| serde_json::to_string(&card).ok())
+                .unwrap_or_default(),
+            ad_is_new: campaign.is_some_and(|c| Some(c.id) != latest),
+            ad,
             slug: builder.slug,
             initial: settings.initial(),
             brand: settings.builder_name,
@@ -534,22 +630,34 @@ async fn new_lead<M: WebModel>(
     Ok((lead_id, session_cookie(name, token)))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SessionStart {
+    ad: String,
+}
+
 /// Called by the page just before a message is sent. A new browser gets a new
 /// lead and a cookie; a known browser keeps its own.
 async fn start_session<M: WebModel>(
     State(app): State<Arc<App<M>>>,
     Path(slug): Path<String>,
     cookies: CookieJar,
+    body: Bytes,
 ) -> Result<Response, WebError> {
+    // Unreadable means the same as no campaign.
+    let start: SessionStart = serde_json::from_slice(&body).unwrap_or_default();
+    let now = (app.clock)();
     let (builder, site) = open_chat(&app, &slug).await?;
     let store = &site.chat.store;
     if let Some(lead_id) = current_lead(store, builder.id, &cookies).await? {
-        return match store.may_chat(lead_id, (app.clock)(), true).await? {
-            true => Ok(StatusCode::NO_CONTENT.into_response()),
-            false => Err(WebError::LimitReached),
-        };
+        if !store.may_chat(lead_id, now, true).await? {
+            return Err(WebError::LimitReached);
+        }
+        remember_ad(store, lead_id, &start.ad, now).await;
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    let (_, cookie) = new_lead(&app, &builder, &site, true).await?;
+    let (lead_id, cookie) = new_lead(&app, &builder, &site, true).await?;
+    remember_ad(store, lead_id, &start.ad, now).await;
     Ok((StatusCode::NO_CONTENT, cookies.add(cookie)).into_response())
 }
 
@@ -635,6 +743,8 @@ struct ContactForm {
     phone: String,
     #[serde(default)]
     message: String,
+    #[serde(default)]
+    ad: String,
 }
 
 /// The form that new buyers see at the monthly limit. No AI is used here.
@@ -682,12 +792,14 @@ async fn save_contact<M: WebModel>(
                 .to_string(),
             false => error,
         };
+        let campaign = campaign_of(store, &form.ad, (app.clock)()).await?;
+        let ad = campaign.map(|c| c.code).unwrap_or_default();
         let template = ContactPage {
             error,
             name: form.name,
             phone: form.phone,
             message: form.message,
-            ..ContactPage::new(builder.slug, store.settings().await?)
+            ..ContactPage::new(builder.slug, ad, store.settings().await?)
         };
         return Ok(dashboard::page(StatusCode::UNPROCESSABLE_ENTITY, template));
     };
@@ -703,6 +815,7 @@ async fn save_contact<M: WebModel>(
         name: Some(name),
         phone: Some(phone),
     };
+    remember_ad(store, lead_id, &form.ad, (app.clock)()).await;
     store.save_contact(lead_id, &contact).await?;
     // Sending the form twice is not another job for the team.
     let summary = match message.is_empty() {
@@ -853,7 +966,13 @@ pub mod testing {
         let store = open_in(&dir).await;
         add_person(&store, Role::Owner, OWNER).await;
         let ai = FakeAi::new();
-        let app = App::new(store.database(), ai.clone(), access(), fixed_time);
+        let app = App::new(
+            store.database(),
+            ai.clone(),
+            access(),
+            fixed_time,
+            "https://chat.example.com".to_string(),
+        );
         Site {
             router: router(app),
             store,

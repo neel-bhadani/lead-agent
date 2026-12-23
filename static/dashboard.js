@@ -29,3 +29,17 @@ document.addEventListener("click", (event) => {
 document.querySelector("[data-fill-fake]")?.addEventListener("click", () => {
   for (const input of document.querySelectorAll("[data-fake]")) input.value = input.dataset.fake;
 });
+
+// The Copy button next to a link. If the browser doesn't allow it, the link is selected,
+// so it can be copied by hand.
+document.querySelector("[data-copy]")?.addEventListener("click", async (event) => {
+  const input = document.getElementById(event.target.dataset.copy);
+  const note = document.getElementById("copied");
+  input.select();
+  try {
+    await navigator.clipboard.writeText(input.value);
+    note.textContent = "Copied";
+  } catch {
+    note.textContent = "Please copy the selected link";
+  }
+});

@@ -17,6 +17,7 @@
     <p>Leave your details, and our sales team will contact you about our properties and site visits.</p>
     {% if !error.is_empty() %}<p class="error" role="alert">{{ error }}</p>{% endif %}
     <form method="post" action="/c/{{ slug }}/contact">
+      {% if !ad.is_empty() %}<input type="hidden" name="ad" value="{{ ad }}">{% endif %}
       <label for="name">Your name</label>
       <input id="name" name="name" maxlength="80" autocomplete="name" required value="{{ name }}">
       <label for="phone">Phone</label>

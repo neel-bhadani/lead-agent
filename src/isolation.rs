@@ -34,7 +34,10 @@ const STAFF: &str = "staff@example.com";
 const ADMIN: &str = "admin@example.com";
 
 /// Texts that only Demo Villas has. None may ever appear at Demo Homes.
-const SECRETS: [&str; 9] = [
+const SECRETS: [&str; 12] = [
+    "villacode234",
+    "7,77,123",
+    "7.77123",
     "Villa Secret",
     "+919800000077",
     "Demo Villas",
@@ -53,6 +56,7 @@ struct Ids {
     project: i64,
     field: i64,
     user: i64,
+    campaign: i64,
 }
 
 struct Two {
@@ -122,6 +126,16 @@ impl Two {
                  (builder_id, source, kind, lead_id, item_id, request_id, state, last_error)
              VALUES (2, 'https://villa-crm.example.com/api', 'lead', 2, 2, 'villa-request',
                  'failed', 'Villa Secret error')",
+            "INSERT INTO campaigns
+                 (builder_id, code, name, source, starts_on, project_id, spend_rupees)
+             SELECT 2, 'villacode234', 'Villa Secret campaign', 'Facebook', '2026-12-01', id,
+                 777123 FROM projects WHERE name = 'Demo Hillside Villa'",
+            "INSERT INTO lead_campaigns (builder_id, lead_id, first_id, latest_id, latest_at)
+             VALUES (2, 2, 1, 1, '2026-12-22T14:00:00')",
+            "INSERT INTO sales
+                 (builder_id, lead_id, project_id, sold_on, price_rupees, created_by, created_at)
+             SELECT 2, 2, p.id, '2026-12-22', 77712300, u.id, '2026-12-22T14:00:00'
+             FROM projects p, users u WHERE p.name = 'Demo Hillside Villa' AND u.builder_id = 2",
         ] {
             villas.run_sql(sql).await;
         }
@@ -138,6 +152,7 @@ impl Two {
             user: villas
                 .count("SELECT id FROM users WHERE builder_id = 2")
                 .await,
+            campaign: villas.count("SELECT id FROM campaigns").await,
         };
         Self { site, villas, ids }
     }
@@ -164,6 +179,8 @@ impl Two {
             ids.field
         } else if route.contains("/properties/") {
             ids.project
+        } else if route.contains("/campaigns/") {
+            ids.campaign
         } else if route.contains("/users/") {
             ids.user
         } else {
@@ -261,7 +278,16 @@ const BUYER: [&str; 5] = [
 ];
 const ACCOUNT: [&str; 3] = ["/login", "/logout", "/password"];
 /// The method, the route, and the lowest role that may use it.
-const DASHBOARD: [(&str, &str, Role); 26] = [
+const DASHBOARD: [(&str, &str, Role); 35] = [
+    ("POST", "/dashboard/leads/{id}/sale", Role::Staff),
+    ("POST", "/dashboard/leads/{id}/sale/undo", Role::Staff),
+    ("GET", "/dashboard/campaigns", Role::Staff),
+    ("POST", "/dashboard/campaigns", Role::Owner),
+    ("GET", "/dashboard/campaigns/new", Role::Owner),
+    ("GET", "/dashboard/campaigns/export.csv", Role::Staff),
+    ("GET", "/dashboard/campaigns/{id}", Role::Staff),
+    ("POST", "/dashboard/campaigns/{id}", Role::Owner),
+    ("GET", "/dashboard/campaigns/{id}/qr.svg", Role::Staff),
     ("GET", "/dashboard", Role::Staff),
     ("GET", "/dashboard/brand.css", Role::Staff),
     ("GET", "/dashboard/leads", Role::Staff),
@@ -309,6 +335,7 @@ async fn form_for(two: &Two, route: &str, csrf: &str) -> String {
         _ => {}
     }
     let field = format!("field_{}", two.ids.field);
+    let project = two.ids.project.to_string();
     encode(&[
         ("csrf", csrf),
         ("name", "Changed by Homes"),
@@ -324,6 +351,20 @@ async fn form_for(two: &Two, route: &str, csrf: &str) -> String {
         ("slug", "new-builder"),
         ("leads", "1"),
         ("ai_calls", "1"),
+        // For campaigns and sales, with a property of the other builder.
+        ("source", "Google"),
+        ("starts_on", "2026-12-01"),
+        ("sold_on", "2026-12-22"),
+        (
+            "project",
+            if route.contains("/sale") {
+                &project
+            } else {
+                ""
+            },
+        ),
+        ("sale", "1"),
+        ("spend", "5"),
         // Nobody reads these. A builder never comes from a form.
         ("builder_id", "2"),
         ("builder", "2"),
@@ -605,6 +646,19 @@ async fn the_database_refuses_rows_that_join_two_builders() {
         "INSERT INTO crm_leads (builder_id, source, lead_id, crm_id) VALUES (1, 'x', 2, '1')"
             .to_string(),
         "INSERT INTO leads (name) VALUES ('no builder')".to_string(),
+        "UPDATE lead_campaigns SET builder_id = 1".to_string(),
+        "INSERT INTO lead_campaigns (builder_id, lead_id, first_id, latest_id, latest_at)
+         VALUES (1, 1, 1, 1, '2026-12-22T14:00:00')"
+            .to_string(),
+        format!(
+            "INSERT INTO campaigns (builder_id, code, name, source, starts_on, project_id)
+             VALUES (1, 'x', 'x', 'Google', '2026-12-01', {villa})"
+        ),
+        format!(
+            "INSERT INTO sales (builder_id, lead_id, project_id, sold_on, created_at)
+             VALUES (1, 1, {villa}, '2026-12-22', '2026-12-22T14:00:00')"
+        ),
+        "UPDATE sales SET undone_by = (SELECT id FROM users WHERE builder_id = 1)".to_string(),
         "INSERT INTO users (builder_id, role, name, email, password_hash)
          VALUES (2, 'admin', 'x', 'x@example.com', 'x')"
             .to_string(),
@@ -624,6 +678,8 @@ fn every_query_for_a_builder_names_the_builder_id() {
     let mut count = 0;
     for source in [
         include_str!("sqlite.rs"),
+        include_str!("sqlite/campaigns.rs"),
+        include_str!("sqlite/demo.rs"),
         include_str!("sqlite/crm.rs"),
         include_str!("sqlite/users.rs"),
     ] {

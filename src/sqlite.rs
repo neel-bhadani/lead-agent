@@ -5,10 +5,14 @@ use std::collections::HashMap;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
 use sqlx::{FromRow, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
+mod campaigns;
 mod crm;
+mod demo;
 mod platform;
 mod users;
 
+pub use campaigns::{NewSale, Sale};
+pub use demo::DEMO_BUILDERS;
 pub use platform::{Builder, Database, NewUser, Usage, User};
 pub use users::PasswordReset;
 
@@ -19,8 +23,8 @@ use crate::projects::{
 use crate::settings::Settings;
 use crate::store::{
     Alert, Answer, Booking, ChatMessage, Contact, FAKE_LEAD_ID, LastList, Lead, LeadStore,
-    NewAlert, NewMessage, PendingVisit, PropertyStore, Requirements, Sender, SessionStore,
-    SettingsStore, StoreError, Visit, VisitState,
+    NewAlert, NewMessage, Origin, PendingVisit, PropertyList, PropertyStore, Requirements, Sender,
+    SessionStore, SettingsStore, StoreError, Visit, VisitState,
 };
 
 /// A chat counts as open until nobody wrote for this long.
@@ -50,6 +54,11 @@ struct LeadRow {
     budget_rupees: Option<i64>,
     created_at: Option<NaiveDateTime>,
     last_message_at: Option<NaiveDateTime>,
+    campaign: Option<String>,
+    latest_campaign: Option<String>,
+    ad_property: Option<String>,
+    demo: bool,
+    sold: bool,
 }
 
 #[derive(FromRow)]
@@ -82,6 +91,7 @@ struct VisitRow {
     name: String,
     status: String,
     state: String,
+    list: String,
     visit_date: NaiveDate,
     visit_time: NaiveTime,
 }
@@ -474,10 +484,20 @@ impl SqliteStore {
     /// Loads one lead, or all of them if `lead_id` is None, oldest first.
     async fn load_leads(&self, lead_id: Option<u32>) -> Result<Vec<Lead>, StoreError> {
         let rows: Vec<LeadRow> = sqlx::query_as(
-            "SELECT id, name, contact_name, phone, area, property_type, bhk,
-                 budget_rupees, created_at,
-                 (SELECT MAX(sent_at) FROM messages WHERE lead_id = leads.id) AS last_message_at
-             FROM leads WHERE builder_id = ?2 AND (?1 IS NULL OR id = ?1) ORDER BY id",
+            "SELECT l.id, l.name, l.contact_name, l.phone, l.area, l.property_type, l.bhk,
+                 l.budget_rupees, l.created_at, l.demo,
+                 (SELECT MAX(sent_at) FROM messages WHERE lead_id = l.id) AS last_message_at,
+                 EXISTS (SELECT 1 FROM sales s
+                     WHERE s.lead_id = l.id AND s.undone_at IS NULL) AS sold,
+                 first.name AS campaign, latest.name AS latest_campaign,
+                 (SELECT p.name FROM projects p
+                     WHERE p.id = latest.project_id AND p.status = 'Available'
+                     AND p.source = (SELECT source FROM crm_connection WHERE builder_id = ?2)
+                 ) AS ad_property
+             FROM leads l LEFT JOIN lead_campaigns a ON a.lead_id = l.id
+             LEFT JOIN campaigns first ON first.id = a.first_id
+             LEFT JOIN campaigns latest ON latest.id = a.latest_id
+             WHERE l.builder_id = ?2 AND (?1 IS NULL OR l.id = ?1) ORDER BY l.id",
         )
         .bind(lead_id)
         .bind(self.builder_id)
@@ -485,7 +505,10 @@ impl SqliteStore {
         .await?;
 
         let visits: Vec<VisitRow> = sqlx::query_as(
-            "SELECT v.lead_id, v.project_id, p.name, p.status, v.state, v.visit_date, v.visit_time
+            "SELECT v.lead_id, v.project_id, p.name, p.status, v.state, v.visit_date, v.visit_time,
+                 CASE p.source
+                     WHEN (SELECT source FROM crm_connection WHERE builder_id = ?2) THEN 'current'
+                     WHEN '' THEN 'built-in' ELSE 'crm' END AS list
              FROM site_visits v JOIN projects p ON p.id = v.project_id
              WHERE v.builder_id = ?2 AND (?1 IS NULL OR v.lead_id = ?1)
              ORDER BY v.visit_date, v.visit_time",
@@ -554,6 +577,13 @@ impl SqliteStore {
                 visits: vec![],
                 pending: None,
                 alerts: vec![],
+                origin: Origin {
+                    campaign: row.campaign,
+                    latest_campaign: row.latest_campaign,
+                    ad_property: row.ad_property,
+                    demo: row.demo,
+                },
+                sold: row.sold,
                 created_at: row.created_at,
                 last_message_at: row.last_message_at,
             })
@@ -574,6 +604,11 @@ impl SqliteStore {
                     project_name: row.name,
                     project_status: to_status(&row.status)?,
                     state: to_state(&row.state)?,
+                    list: match row.list.as_str() {
+                        "current" => PropertyList::Current,
+                        "built-in" => PropertyList::BuiltIn,
+                        _ => PropertyList::OtherCrm,
+                    },
                     date: row.visit_date,
                     time: row.visit_time,
                 });
@@ -596,6 +631,7 @@ impl SqliteStore {
                     visit: Visit {
                         project_id: row.project_id,
                         state: VisitState::Requested,
+                        list: PropertyList::Current,
                         project_name: row.name,
                         project_status: to_status(&row.status)?,
                         date: row.visit_date,
@@ -1143,6 +1179,7 @@ mod tests {
             project_status: Availability::Available,
             date: "2026-12-23".parse().unwrap(),
             time: time.parse().unwrap(),
+            list: PropertyList::Current,
         }
     }
 

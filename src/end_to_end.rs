@@ -61,7 +61,7 @@ impl World {
         let crm = Running::start(&dir, 0).await;
         let ai = ScriptedAi::default();
         let database = open_in(&dir).await.database();
-        let app = App::new(database, ai.clone(), access(), fixed_time);
+        let app = App::new(database, ai.clone(), access(), fixed_time, String::new());
         let store = app.site(1).chat.store.clone();
         if connected {
             let fields = store.custom_fields().await.unwrap();

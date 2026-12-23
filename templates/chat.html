@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/chat.css">
   <script src="/chat.js" defer></script>
 </head>
-<body class="chat" data-link="/c/{{ slug }}">
+<body class="chat" data-link="/c/{{ slug }}"{% if !ad.is_empty() %} data-ad="{{ ad }}"{% endif %}{% if !ad_card.is_empty() %} data-ad-card="{{ ad_card }}"{% if ad_is_new %} data-ad-is-new{% endif %}{% endif %}>
   <header class="chat-header">
     <span class="monogram" aria-hidden="true">{{ initial }}</span>
     <div>

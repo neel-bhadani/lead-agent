@@ -134,6 +134,20 @@ impl Resolve for PublicOnly {
     }
 }
 
+/// PUBLIC_URL without a / at the end: the website's address that buyers use. It must be
+/// https, except on this computer.
+pub fn public_url(text: &str) -> Result<String, String> {
+    let wrong = || "PUBLIC_URL must look like https://example.com, without a path.".to_string();
+    let url = reqwest::Url::parse(text).map_err(|_| wrong())?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    let right = url.scheme() == "https" || (url.scheme() == "http" && local);
+    let plain = url.path() == "/" && url.query().is_none() && url.fragment().is_none();
+    if !right || !plain || !url.username().is_empty() || url.password().is_some() {
+        return Err(wrong());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +261,26 @@ mod tests {
         assert!(!check("evil.example.com", true).await);
         assert!(check("localhost", true).await);
         assert!(!check("localhost", false).await);
+    }
+
+    #[test]
+    fn the_public_address_must_be_a_plain_website() {
+        let read = |text: &str| public_url(text).ok();
+        assert_eq!(read("https://example.com/").unwrap(), "https://example.com");
+        assert_eq!(
+            read("http://localhost:3000").unwrap(),
+            "http://localhost:3000"
+        );
+        for text in [
+            "",
+            "example.com",
+            "http://example.com",
+            "https://example.com/c/demo",
+            "https://a:b@example.com",
+            "https://example.com?x=1",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(read(text), None, "{text}");
+        }
     }
 }

@@ -13,8 +13,8 @@ use crate::projects::{
 };
 use crate::settings::{Settings, is_forbidden};
 use crate::store::{
-    Answer, Booking, Contact, Lead, LeadStore, NewAlert, Requirements, SettingsStore, StoreError,
-    Visit, VisitState,
+    Answer, Booking, Contact, Lead, LeadStore, NewAlert, PropertyList, Requirements, SettingsStore,
+    StoreError, Visit, VisitState,
 };
 
 const MAX_BHK: u64 = 10;
@@ -516,6 +516,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             project_status: project.status,
             date,
             time,
+            list: PropertyList::Current,
         };
 
         let lead = self.lead().await.map_err(database_error)?;
@@ -871,7 +872,8 @@ pub fn lead_json(lead: &Lead, now: NaiveDateTime) -> Value {
         "booked_visits": visits(VisitState::Booked),
         "requested_visits": visits(VisitState::Requested),
         "pending_visit": lead.recent_proposal(now).map(|p| visit_json(&p.visit)),
-        "alerts_sent": alerts
+        "alerts_sent": alerts,
+        "ad_property": lead.origin.ad_property
     })
 }
 
@@ -1433,6 +1435,7 @@ mod tests {
             project_status: Availability::Available,
             date: "2026-12-24".parse().unwrap(),
             time: "11:00:00".parse().unwrap(),
+            list: PropertyList::Current,
         };
         let expected =
             "Yes, please book my visit to Demo Lake View on Thursday, 24 December 2026 at 11:00.";

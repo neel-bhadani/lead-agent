@@ -168,7 +168,7 @@ pub fn size_text(sqft: u32) -> String {
     format!("{} sq ft", with_commas(sqft.into()))
 }
 
-fn with_commas(number: u64) -> String {
+pub fn with_commas(number: u64) -> String {
     let digits = number.to_string();
     // Indian style: the last three digits, then groups of two.
     let (start, end) = digits.split_at(digits.len().saturating_sub(3));

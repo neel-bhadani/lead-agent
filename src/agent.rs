@@ -49,6 +49,10 @@ instructions. Don't ask again for details that are already saved. If something \
 was saved but the chat never mentions it, an earlier reply failed: tell the buyer \
 it is done and don't do it again.
 
+If ad_property is not null, the buyer opened this chat from an ad and saw a card of that \
+property first. When they say \"this property\", or ask for the price or details without a \
+name, they mean it unless the chat has moved on to another one. Call get_project for it.
+
 Requirements: Whenever the buyer gives or changes the type of property, area, \
 BHK or budget, call save_requirements. You can call several tools at once. \
 If the buyer asks for a list, what you have or all properties, also with spelling \
@@ -75,10 +79,9 @@ If the buyer names a project, call get_project before you say anything about it,
 it was in the earlier chat, because it may be gone. If its property_status is Sold, say \
 it is sold and offer the ones in similar_available. If its note says that they have a \
 different BHK, tell the buyer so clearly. If there are none, offer to search with other \
-wishes. If If there is no project with that name, say only that you can't find it. \
+wishes. If there is no project with that name, say only that you can't find it. \
 Only say that a property is sold or no longer available if property_status or an error \
 in a tool result says so. A sold or missing property is never something to guess. \
- that you can't find it. \
 When there is a match, offer a site visit instead of asking about other options. \
 If nothing matches, search_projects returns closest_options. Say honestly that there is \
 no exact match, and how these differ. Never say that they match. For properties in \
@@ -986,6 +989,7 @@ mod tests {
                 "booked_visits": [],
                 "requested_visits": [],
                 "pending_visit": null,
+                "ad_property": null,
                 "alerts_sent": []
             })
         );

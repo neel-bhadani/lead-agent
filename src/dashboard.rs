@@ -16,9 +16,12 @@ use crate::cards::{Card, price_text};
 use crate::connector::{ConnectionStore, Connector};
 use crate::login_page::{please_log_in, visitor, wrong_csrf};
 use crate::projects::Availability;
+use crate::sales_page::SalePanel;
 use crate::settings::Settings;
 use crate::sqlite::{Usage, User};
-use crate::store::{Lead, LeadStore, Sender, SettingsStore, StoreError, VisitState};
+use crate::store::{
+    Lead, LeadStore, PropertyList, Sender, SettingsStore, StoreError, Visit, VisitState,
+};
 use crate::token;
 use crate::tools::{VISIT_BOOKED, VISIT_REFUSED, VISIT_REQUESTED, visit_text};
 use crate::users::Role;
@@ -53,6 +56,7 @@ struct OverviewPage {
     new_today: usize,
     upcoming_visits: usize,
     visits_to_check: usize,
+    other_list_visits: usize,
     /// Changes that are not in the CRM yet.
     waiting: usize,
     failed: usize,
@@ -66,7 +70,7 @@ struct OverviewPage {
 struct LeadsPage {
     layout: Layout,
     filters: Filters,
-    statuses: [Status; 4],
+    statuses: [Status; 5],
     areas: Vec<String>,
     bhks: Vec<String>,
     total: usize,
@@ -75,9 +79,12 @@ struct LeadsPage {
 
 #[derive(Template)]
 #[template(path = "lead.html")]
-struct LeadPage {
+pub struct LeadPage {
     layout: Layout,
     lead: LeadRow,
+    pub sale: SalePanel,
+    /// Set if the buyer came back through another campaign.
+    latest_campaign: Option<String>,
     first_seen: String,
     /// Every question of the builder, with the answer if there is one.
     answers: Vec<(String, Option<String>)>,
@@ -93,6 +100,8 @@ struct VisitsPage {
     layout: Layout,
     visits_to_check: usize,
     upcoming: Vec<VisitRow>,
+    /// Also upcoming, but for a property in the list of the other mode.
+    other_list: Vec<VisitRow>,
     past: Vec<VisitRow>,
 }
 
@@ -121,14 +130,16 @@ struct OwnersOnlyPage {
 #[derive(Clone, Copy, PartialEq)]
 enum Status {
     NeedsAttention,
+    Sold,
     VisitBooked,
     Interested,
     New,
 }
 
 impl Status {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::NeedsAttention,
+        Self::Sold,
         Self::VisitBooked,
         Self::Interested,
         Self::New,
@@ -143,6 +154,8 @@ impl Status {
             .any(|a| a.done_at.is_none() && a.reason != VISIT_BOOKED)
         {
             Self::NeedsAttention
+        } else if lead.sold {
+            Self::Sold
         } else if lead
             .visits
             .iter()
@@ -164,6 +177,7 @@ impl Status {
     fn key(&self) -> &'static str {
         match self {
             Self::NeedsAttention => "attention",
+            Self::Sold => "sold",
             Self::VisitBooked => "booked",
             Self::Interested => "interested",
             Self::New => "new",
@@ -173,6 +187,7 @@ impl Status {
     fn label(&self) -> &'static str {
         match self {
             Self::NeedsAttention => "Needs attention",
+            Self::Sold => "Sold",
             Self::VisitBooked => "Visit booked",
             Self::Interested => "Interested",
             Self::New => "New",
@@ -190,6 +205,9 @@ struct LeadRow {
     budget: String,
     status: Status,
     last_message: String,
+    /// The campaign that brought the lead, or "Direct".
+    campaign: String,
+    demo: bool,
 }
 
 impl LeadRow {
@@ -206,6 +224,8 @@ impl LeadRow {
             budget: or_dash(wants.budget.map(price_text)),
             status: Status::of(lead, now),
             last_message: or_dash(lead.last_message_at.map(|at| when(at, now))),
+            campaign: lead.origin.campaign.clone().unwrap_or("Direct".to_string()),
+            demo: lead.origin.demo,
         }
     }
 }
@@ -219,8 +239,11 @@ struct VisitRow {
     date: String,
     time: String,
     past: bool,
-    /// Set if the visit is still to come but the property is Sold or Hidden.
+    /// Set if the visit is still to come but the property is Sold or Hidden now.
     problem: Option<&'static str>,
+    /// Set if the property is not in the list of today's mode. Then nobody here knows if
+    /// it is still for sale.
+    other_list: Option<&'static str>,
     /// Set if the visit is not booked in the builder's CRM.
     not_booked: Option<&'static str>,
     refused: bool,
@@ -240,10 +263,11 @@ fn visit_rows(lead: &Lead, now: NaiveDateTime) -> Vec<VisitRow> {
                 date: visit.date.format("%a, %-d %b %Y").to_string(),
                 time: visit.time.format("%H:%M").to_string(),
                 past: starts_at < now,
-                problem: (starts_at >= now
-                    && visit.state != VisitState::Refused
-                    && visit.project_status != Availability::Available)
-                    .then_some(visit.project_status.name()),
+                problem: visit
+                    .problem()
+                    .filter(|_| starts_at >= now && visit.state != VisitState::Refused)
+                    .map(|status| status.name()),
+                other_list: other_list(visit),
                 refused: visit.state == VisitState::Refused,
                 not_booked: match visit.state {
                     VisitState::Booked => None,
@@ -253,6 +277,29 @@ fn visit_rows(lead: &Lead, now: NaiveDateTime) -> Vec<VisitRow> {
             }
         })
         .collect()
+}
+
+fn other_list(visit: &Visit) -> Option<&'static str> {
+    match (visit.list, visit.project_status) {
+        (PropertyList::Current, _) => None,
+        // The builder's own list only changes by hand, so what it says is still true.
+        (PropertyList::BuiltIn, Availability::Available) => Some("Built-in property"),
+        (PropertyList::BuiltIn, Availability::Sold) => Some("Built-in property, marked Sold there"),
+        (PropertyList::BuiltIn, Availability::Hidden) => {
+            Some("Built-in property, marked Hidden there")
+        }
+        // Copied some time ago, so its status may be wrong.
+        (PropertyList::OtherCrm, _) => Some("From a CRM that is not connected now"),
+    }
+}
+
+/// How many upcoming visits are for a property in the list of the other mode.
+fn other_list_visits(leads: &[Lead], now: NaiveDateTime) -> usize {
+    leads
+        .iter()
+        .flat_map(|lead| visit_rows(lead, now))
+        .filter(|visit| !visit.past && !visit.refused && visit.other_list.is_some())
+        .count()
 }
 
 /// How many upcoming visits are for a property that is no longer available.
@@ -490,6 +537,9 @@ async fn load<M: WebModel>(
         Ok(loaded) => loaded,
         Err(error) => return Err(Box::new(problem(&error))),
     };
+    // By the day they came. Demo leads are made later than the dates they have.
+    let mut leads = leads;
+    leads.sort_by_key(|lead| (lead.created_at, lead.id));
     let open_alerts = leads
         .iter()
         .flat_map(|lead| &lead.alerts)
@@ -562,6 +612,7 @@ pub async fn overview<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: Cook
         warnings: usage.warnings(),
         usage,
         visits_to_check: visits_to_check(&leads, now),
+        other_list_visits: other_list_visits(&leads, now),
         new_today: leads.iter().filter(created_today).count(),
         upcoming_visits: leads
             .iter()
@@ -620,6 +671,18 @@ pub async fn lead<M: WebModel>(
     cookies: CookieJar,
     Path(id): Path<u32>,
 ) -> Response {
+    match prepare_lead(&app, &cookies, id).await {
+        Ok(template) => page(StatusCode::OK, template),
+        Err(response) => *response,
+    }
+}
+
+/// The page of one lead. The Err is what to show if this builder has no such lead.
+pub async fn prepare_lead<M: WebModel>(
+    app: &App<M>,
+    cookies: &CookieJar,
+    id: u32,
+) -> Result<LeadPage, Box<Response>> {
     let Start {
         layout,
         settings,
@@ -627,19 +690,23 @@ pub async fn lead<M: WebModel>(
         now,
         store,
         ..
-    } = match start(&app, &cookies, Role::Staff, "leads").await {
-        Ok(start) => start,
-        Err(response) => return *response,
-    };
+    } = start(app, cookies, Role::Staff, "leads").await?;
     let Some(lead) = leads.iter().find(|lead| lead.id == id) else {
-        return page(StatusCode::NOT_FOUND, MissingPage { layout });
+        let missing = page(StatusCode::NOT_FOUND, MissingPage { layout });
+        return Err(Box::new(missing));
     };
-    let messages = match store.recent_messages(id, u32::MAX).await {
-        Ok(messages) => messages,
-        Err(error) => return problem(&error),
-    };
-    let template = LeadPage {
+    let failed = |error| Box::new(problem(&error));
+    let messages = store.recent_messages(id, u32::MAX).await.map_err(failed)?;
+    let projects = store.all_projects().await.map_err(failed)?;
+    let sales = store.local().sales_of(id).await.map_err(failed)?;
+    Ok(LeadPage {
         layout,
+        sale: SalePanel::new(lead, &projects, sales, now.date()),
+        latest_campaign: lead
+            .origin
+            .latest_campaign
+            .clone()
+            .filter(|_| lead.origin.latest_campaign != lead.origin.campaign),
         lead: LeadRow::new(lead, now),
         first_seen: lead
             .created_at
@@ -657,8 +724,7 @@ pub async fn lead<M: WebModel>(
                 cards: saved.message.cards.iter().map(Card::to_string).collect(),
             })
             .collect(),
-    };
-    page(StatusCode::OK, template)
+    })
 }
 
 /// Open alerts first, and the newest first within each group.
@@ -680,10 +746,14 @@ pub async fn visits<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: Cookie
         .partition(|visit| visit.past);
     upcoming.sort_by_key(|visit| visit.starts_at);
     past.sort_by_key(|visit| Reverse(visit.starts_at));
+    let (other_list, upcoming) = upcoming
+        .into_iter()
+        .partition(|visit| visit.other_list.is_some());
     let template = VisitsPage {
         layout,
         visits_to_check: visits_to_check(&leads, now),
         upcoming,
+        other_list,
         past,
     };
     page(StatusCode::OK, template)
@@ -753,7 +823,7 @@ pub async fn check_form<M: WebModel>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Alert, Contact, Requirements, Visit};
+    use crate::store::{Alert, Contact, Origin, Requirements, Visit};
 
     fn now() -> NaiveDateTime {
         "2026-12-22T14:30:00".parse().unwrap()
@@ -779,6 +849,8 @@ mod tests {
             alerts: vec![],
             created_at: Some(now()),
             last_message_at: None,
+            origin: Origin::default(),
+            sold: false,
         }
     }
 
@@ -804,6 +876,7 @@ mod tests {
             project_id: 1,
             state: VisitState::Booked,
             project_status: Availability::Available,
+            list: PropertyList::Current,
             project_name: "Demo Lake View".to_string(),
             date,
             time,
@@ -816,6 +889,10 @@ mod tests {
         assert_eq!(status(&lead), "attention");
         lead.alerts[1] = alert(2, "upset", true);
         assert_eq!(status(&lead), "booked");
+
+        lead.sold = true;
+        assert_eq!(status(&lead), "sold");
+        lead.sold = false;
 
         lead.visits.clear();
         lead.requirements = Requirements::default();

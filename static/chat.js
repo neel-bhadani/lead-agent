@@ -175,7 +175,7 @@ async function deliver(box, id, text) {
   box.querySelector(".failed")?.remove();
   setBusy(true);
   try {
-    await call("POST", "/session"); // gives a new browser its cookie
+    await call("POST", "/session", { ad: document.body.dataset.ad || "" }); // gives a new browser its cookie
     const { reply, pending } = await call("POST", "/messages", { id, text });
     setBusy(false);
     addMessage({ from: "ai", ...reply });
@@ -187,8 +187,21 @@ async function deliver(box, id, text) {
   }
 }
 
+// The property of the ad that the buyer opened, before anything else.
+function showAdCard() {
+  const { adCard } = document.body.dataset;
+  if (!adCard) return null;
+  const box = element("div", "message ai");
+  const list = element("div", "cards");
+  list.append(propertyCard(JSON.parse(adCard)));
+  box.append(list);
+  messages.insertBefore(box, quick);
+  return box;
+}
+
 // Show the earlier chat if this browser has one.
 async function loadHistory() {
+  const adCard = showAdCard();
   try {
     const data = await call("GET", "/messages");
     for (const message of data.messages) {
@@ -197,6 +210,8 @@ async function loadHistory() {
         showFailed(box, message.id, message.text, "No reply yet.");
       }
     }
+    // Somebody who comes back from a new ad sees its card below the old chat.
+    if (adCard && data.messages.length && "adIsNew" in document.body.dataset) messages.append(adCard);
     updateVisitCards(data.pending);
     quick.hidden = data.messages.length > 0;
     scrollDown();

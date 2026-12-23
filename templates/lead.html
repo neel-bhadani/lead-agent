@@ -3,7 +3,7 @@
 {% block title %}{{ lead.name }}{% endblock %}
 {% block content %}
 <a class="back" href="/dashboard/leads">Back to leads</a>
-<div class="lead-head"><h1>{{ lead.name }}</h1><span class="badge {{ lead.status.key() }}">{{ lead.status.label() }}</span></div>
+<div class="lead-head"><h1>{{ lead.name }}</h1><span class="badge {{ lead.status.key() }}">{{ lead.status.label() }}</span>{% if lead.demo %}<span class="badge">Demo data</span>{% endif %}</div>
 <div class="lead-grid">
   <div>
     <section class="panel">
@@ -12,6 +12,8 @@
         <dt>Phone</dt><dd>{% call ui::phone(lead.phone) %}{% endcall %}</dd>
         <dt>First seen</dt><dd>{{ first_seen }}</dd>
         <dt>Last message</dt><dd>{{ lead.last_message }}</dd>
+        <dt>Campaign</dt><dd>{{ lead.campaign }}</dd>
+        {% if let Some(name) = latest_campaign %}<dt>Came back from</dt><dd>{{ name }}</dd>{% endif %}
       </dl>
     </section>
     <section class="panel">
@@ -37,7 +39,42 @@
       {% if let Some(visit) = pending %}<p><strong>Not booked, waiting for the buyer:</strong> {{ visit }}</p>{% endif %}
       {% if visits.is_empty() %}<p class="muted">No booked visits yet.</p>{% else %}
       <ul class="plain">
-        {% for visit in visits %}<li><strong>{{ visit.project_name }}</strong><br>{{ visit.date }} at {{ visit.time }}{% if visit.past %} <span class="muted">(past)</span>{% endif %}{% if let Some(problem) = visit.problem %}<br><span class="badge attention">{{ problem }}</span> Please contact the buyer about this visit.{% endif %}{% if let Some(note) = visit.not_booked %}<br><span class="badge attention">{{ note }}</span> Please contact the buyer.{% endif %}</li>
+        {% for visit in visits %}<li><strong>{{ visit.project_name }}</strong><br>{{ visit.date }} at {{ visit.time }}{% if visit.past %} <span class="muted">(past)</span>{% endif %}{% if let Some(problem) = visit.problem %}<br><span class="badge attention">{{ problem }}</span> Please contact the buyer about this visit.{% endif %}{% if let Some(list) = visit.other_list %}<br><span class="badge">{{ list }}</span>{% endif %}{% if let Some(note) = visit.not_booked %}<br><span class="badge attention">{{ note }}</span> Please contact the buyer.{% endif %}</li>
+        {% endfor %}
+      </ul>
+      {% endif %}
+    </section>
+    <section class="panel">
+      <h2>Sale</h2>
+      {% call ui::messages(sale.errors, false) %}{% endcall %}
+      {% if let Some(sold) = sale.current %}
+      <p><strong>Sold: {{ sold.text }}</strong></p>
+      <p class="muted">{{ sold.marked }}</p>
+      <form method="post" action="/dashboard/leads/{{ lead.id }}/sale/undo" data-keep-scroll>
+        <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+        <input type="hidden" name="sale" value="{{ sold.id }}">
+        <button class="link">Undo this sale</button>
+      </form>
+      {% else if sale.projects.is_empty() %}<p class="muted">Add a property first, then you can mark a sale here.</p>
+      {% else %}
+      <form class="sale" method="post" action="/dashboard/leads/{{ lead.id }}/sale" data-keep-scroll>
+        <input type="hidden" name="csrf" value="{{ layout.csrf }}">
+        <label>Property
+          <select name="project" required>
+            <option value="">Choose</option>
+            {% for (id, name) in sale.projects %}<option value="{{ id }}"{% if sale.form.project == id.to_string() %} selected{% endif %}>{{ name }}</option>
+            {% endfor %}
+          </select></label>
+        <label>Date of the sale <input name="sold_on" type="date" max="{{ sale.today }}" required value="{{ sale.form.sold_on }}"></label>
+        <label>Sale price in lakh rupees <span class="hint">Optional</span> <input name="price_lakh" type="number" min="1" max="10000" step="any" value="{{ sale.form.price_lakh }}"></label>
+        <button>Mark as sold</button>
+      </form>
+      {% endif %}
+      <p class="hint sale-log">{% if layout.connected %}The sale is saved only here. Please also update the property in your CRM, because this app doesn't change it there.{% else %}This doesn't change the property, because a project can have more homes for sale. If it is gone, {% if layout.owner %}<a href="/dashboard/properties">set it to Sold on Properties</a>{% else %}ask an owner to set it to Sold on Properties{% endif %}.{% endif %}</p>
+      {% if !sale.undone.is_empty() %}
+      <h3>Undone</h3>
+      <ul class="plain">
+        {% for old in sale.undone %}<li>{{ old.text }}<br><small class="muted">{{ old.marked }}. {{ old.undone }}</small></li>
         {% endfor %}
       </ul>
       {% endif %}

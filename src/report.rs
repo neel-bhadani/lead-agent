@@ -1,7 +1,6 @@
 //! The text for `cargo run -- report`.
 
 use crate::cards::price_text;
-use crate::projects::Availability;
 use crate::store::{Lead, VisitState};
 use crate::tools::{one_line, visit_text};
 
@@ -36,9 +35,9 @@ fn lead_text(lead: &Lead) -> String {
         format!("  Visits: {}", lead.visits.len()),
     ];
     for visit in &lead.visits {
-        let warning = match visit.project_status {
-            Availability::Available => String::new(),
-            status => format!(" (property is now {})", status.name()),
+        let warning = match visit.problem() {
+            None => String::new(),
+            Some(status) => format!(" (property is now {})", status.name()),
         };
         let warning = match visit.state {
             VisitState::Booked => warning,
@@ -62,7 +61,8 @@ fn lead_text(lead: &Lead) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Alert, Contact, Requirements, Visit};
+    use crate::projects::Availability;
+    use crate::store::{Alert, Contact, Origin, PropertyList, Requirements, Visit};
 
     #[test]
     fn shows_leads_visits_and_alerts() {
@@ -77,6 +77,8 @@ mod tests {
             answers: vec![],
             created_at: None,
             last_message_at: None,
+            origin: Origin::default(),
+            sold: false,
             requirements: Requirements {
                 kind: None,
                 area: Some("Baner".to_string()),
@@ -90,6 +92,7 @@ mod tests {
                 project_status: Availability::Sold,
                 date: "2026-12-23".parse().unwrap(),
                 time: "16:30:00".parse().unwrap(),
+                list: PropertyList::Current,
             }],
             alerts: vec![Alert {
                 id: 1,

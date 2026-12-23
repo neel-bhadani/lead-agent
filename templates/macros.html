@@ -1,16 +1,17 @@
 {% macro phone(value) %}{% if let Some(number) = value %}<a class="nowrap" href="tel:{{ number }}">{{ number }}</a>{% else %}<span class="muted">Not given</span>{% endif %}{% endmacro %}
 
 {% macro lead_table(leads) %}
-<table>
-  <thead><tr><th>Name</th><th>Phone</th><th>Area</th><th>BHK</th><th>Budget</th><th>Status</th><th>Last message</th></tr></thead>
+<table class="lead-table">
+  <thead><tr><th>Name</th><th>Phone</th><th>Area</th><th>BHK</th><th>Budget</th><th>Campaign</th><th>Status</th><th>Last message</th></tr></thead>
   <tbody>
     {% for lead in leads %}
     <tr>
-      <td class="title"><a class="name" href="/dashboard/leads/{{ lead.id }}">{{ lead.name }}</a></td>
+      <td class="title"><a class="name" href="/dashboard/leads/{{ lead.id }}">{{ lead.name }}</a>{% if lead.demo %} <span class="badge">Demo data</span>{% endif %}</td>
       <td data-label="Phone">{% call phone(lead.phone) %}{% endcall %}</td>
       <td data-label="Area">{{ lead.area }}</td>
       <td data-label="BHK">{{ lead.bhk }}</td>
       <td data-label="Budget" class="nowrap">{{ lead.budget }}</td>
+      <td data-label="Campaign">{{ lead.campaign }}</td>
       <td data-label="Status"><span class="badge {{ lead.status.key() }}">{{ lead.status.label() }}</span></td>
       <td data-label="Last message">{{ lead.last_message }}</td>
     </tr>
@@ -27,7 +28,7 @@
     <tr>
       <td class="title"><a class="name" href="/dashboard/leads/{{ visit.lead_id }}">{{ visit.name }}</a></td>
       <td data-label="Phone">{% call phone(visit.phone) %}{% endcall %}</td>
-      <td data-label="Project">{{ visit.project_name }}{% if let Some(problem) = visit.problem %} <span class="badge attention">{{ problem }}</span>{% endif %}{% if let Some(note) = visit.not_booked %} <span class="badge attention">{{ note }}</span>{% endif %}</td>
+      <td data-label="Project">{{ visit.project_name }}{% if let Some(problem) = visit.problem %} <span class="badge attention">{{ problem }}</span>{% endif %}{% if let Some(list) = visit.other_list %} <span class="badge">{{ list }}</span>{% endif %}{% if let Some(note) = visit.not_booked %} <span class="badge attention">{{ note }}</span>{% endif %}</td>
       <td data-label="Date" class="nowrap">{{ visit.date }}</td>
       <td data-label="Time">{{ visit.time }}</td>
     </tr>
@@ -86,6 +87,10 @@
   <p>Please contact the buyer.{% if link %} <a href="/dashboard/visits">See the visits</a>{% endif %}</p>
 </div>
 {% endif %}
+{% endmacro %}
+
+{% macro other_list_text(connected) %}
+{% if connected %}You are in Connected mode, so your property list now comes from your CRM. These visits were booked for your Built-in properties or for another CRM.{% else %}You are in Built-in mode. These visits were booked for properties from a CRM that is not connected now.{% endif %} The assistant doesn't offer those properties now, and this app doesn't know if they are still for sale. Please check each visit with your team.
 {% endmacro %}
 
 {% macro starting_password(new) %}

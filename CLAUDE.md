@@ -21,7 +21,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Tests never call real APIs. Run cargo test after every step.
 - I know PHP/Laravel and I'm new to Rust. Explain simply, and list what you did not test.
 
-## Steps (1-9 are done)
+## Steps (1-10 are done)
 
 ### Step 6: web chat and dashboard (done)
 - axum server, started with: cargo run -- web. Keep terminal chat and report working.
@@ -57,7 +57,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Test that no builder can reach another builder's data.
 - Roles: Platform admin, Builder owner and Sales staff. The admin sees numbers, never chats.
 
-### Step 10: ad leads
+### Step 10: ad leads (done)
 - A Campaigns page creates a separate chat link for each ad.
 - Save the campaign on every lead. Show leads, visits and sales per campaign.
 - Visits means site visits booked. Sales means properties actually sold.
@@ -95,16 +95,37 @@ The agent and tools must not know which mode is used. All data goes through inte
 - The builder comes from the /c/name link for buyers and from the logged-in user for the dashboard. Never from a form, a query, the AI or a message.
 - App::site(builder_id) in src/web.rs keeps one BuilderSite per builder: its own Connector, ChatService, limits and queue worker. So a slow CRM or a busy builder only holds up itself.
 - Builder 1 is Demo Homes, which got all data from before step 9. Demo Villas is the second fake builder. A builder's name in the settings falls back to builders.name.
+- src/campaign_tests.rs has the tests for campaigns, sales and the report.
 - src/isolation.rs has the tests between two builders. A new route, tool or table must be added there, or a test fails.
 
 ## Users and login
 - src/users.rs has the roles, password rules and login limits. src/login_page.rs has /login, /logout, /password and the cookie __Host-login (8 hours; the database has only its hash). Passwords use Argon2.
-- Every dashboard page starts with start(app, cookies, Role, ..) and every form with check_form(app, cookies, Role, csrf). Role is the lowest role that may use it: Staff for leads, visits, alerts and looking at properties, Owner for everything else and every change to a property.
+- Every dashboard page starts with start(app, cookies, Role, ..) and every form with check_form(app, cookies, Role, csrf). Role is the lowest role that may use it: Staff for leads, visits, alerts, sales and looking at properties and campaigns, Owner for everything else and every change to a property.
 - An admin has no builder, so no dashboard page opens for them. src/admin_page.rs shows only numbers and the list of owners.
 - A new person gets a starting password, shown once. A starting or reset password must be changed at the next login, before anything opens. Nothing is emailed. An owner resets it on Users, the admin resets it for owners.
 - Every reset is saved in password_resets in the same transaction, with the date and who did it (admin or owner). Owners see the list on Users. Never change or remove these rows.
 - A changed or reset password and a switched-off person end all logins of that person. A builder always keeps one active owner.
 - 5 wrong tries per account and 30 tries per address in 15 minutes. X-Forwarded-For is only believed if the request comes from this computer (a proxy).
+
+## Campaigns
+- src/campaigns.rs has the types, the report's sums, the CSV file and the QR code. src/campaigns_page.rs has the pages, src/sqlite/campaigns.rs the SQL.
+- The link is /c/name?ad=code. The code is random and never changes, because it may be printed. PUBLIC_URL in .env is the address in the link; never take it from the request.
+- A campaign runs if it is active and today is within its dates. For any other code the page must be exactly the normal chat page.
+- The page shows the card of the campaign's property first (data-ad-card), only while it is Available in today's list. The AI gets the property's name as ad_property and nothing else about the campaign.
+- The page sends the code with POST /session, so with a message. Opening a link saves nothing: no lead, no campaign, no usage.
+- lead_campaigns has the first and the latest campaign of a lead. The first one is only set if the lead had no message and no phone number before. Without it the lead is Direct, also if they come back from an ad later. The report counts the first one.
+- The report counts leads by the day they first came, with all their visits and sales. Chats are leads with a buyer message, visits are booked ones, sales are those not undone. Cost per lead is the ad spend divided by leads with a phone number. Costs are "-" for a count of zero, and if the dates cover only a part of the campaign.
+- Only owners get money into a page or the CSV file (spend and costs). Staff see the rest, but can't add or change campaigns.
+- CSV cells that a spreadsheet could read as a formula get a ' in front (csv_cell). Every new column must go through it.
+
+## Sales
+- src/sales_page.rs has the form on the lead page, for staff and owners. Sales are not in LeadStore and there is no tool, so the AI can't mark or see one. Keep it that way.
+- A lead has one sale at a time. An undone sale stays in the table with who marked and undid it. Never delete one.
+- A sale changes no property and sends nothing to a CRM. The page says what to update by hand.
+
+## Demo data
+- src/sqlite/demo.rs adds 3 fake campaigns with leads, visits and sales, only for Demo Homes and Demo Villas. Rows have demo = 1 in campaigns and leads, and pages show "Demo data". It writes no crm_queue rows, and the leads don't count for the monthly limit.
+- Removing it deletes only those rows. A real lead that used a demo link stays and becomes Direct.
 
 ## Limits
 - Each builder has their own limits, set by the platform admin: builders.monthly_leads for new chats and monthly_ai_calls for requests to the AI. The defaults are 200 and 5,000 (DEFAULT_MONTHLY_LEADS in src/sqlite/platform.rs).
@@ -157,7 +178,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - New visitors are limited to 30 per minute for each builder.
 - These limits per minute and the login limits are kept in memory, so a restart clears them.
 - CSRF: every POST from another website is refused, and every form behind the login has a csrf field checked by check_form.
-- A lead's status is worked out in Status::of: Needs attention, Visit booked, Interested or New. Search and filters are in the address, so a refresh keeps them. static/dashboard.js keeps the scroll position.
+- A lead's status is worked out in Status::of: Needs attention, Sold, Visit booked, Interested or New. Search and filters are in the address, so a refresh keeps them. static/dashboard.js keeps the scroll position.
 - templates/ has Askama pages (like Blade). {{ value }} is escaped. Never use the safe filter. In static/*.js always use textContent, never innerHTML.
 - The security headers block inline scripts and styles and other websites, so keep CSS and JavaScript in static/ files. No frontend framework.
 - The server listens on 127.0.0.1:3000 only.
@@ -190,6 +211,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - A Hidden one gives the AI the same error as a name that doesn't exist. Never put its name in the prompt, a tool result or an error. visit_json removes it from the buyer's own visits.
 - Lead::pending_visit leaves out a visit whose property is no longer available. recent_proposal includes it, only to explain the refusal.
 - Upcoming visits for Sold or Hidden properties show a warning on Overview, Visits and the lead page. It is worked out on each page load, not saved.
+- Visit::list says which list a visit's property is in. Only for PropertyList::Current is Sold or Hidden a problem (Visit::problem). Visits for properties of the other mode are shown apart, because this app doesn't know if those are still for sale. Never call them sold or hidden, except "marked Sold there" for the builder's own list.
 - A field with active = false is used nowhere: not by the AI, search, cards or the property form. Its values stay in project_fields, also when the property is saved.
 - Properties and fields can't be deleted, only hidden or switched off.
 - src/form.rs reads forms with repeated inputs.
@@ -224,5 +246,6 @@ The agent and tools must not know which mode is used. All data goes through inte
 - cargo run: terminal chat of Demo Homes
 - cargo run -- web: web chats and dashboard
 - cargo run -- create-admin: adds a platform admin, or gives one a new password, without showing it
+- cargo run -- demo-data add: fake campaigns, leads, visits and sales for Demo Homes. "demo-data remove" removes them. Add demo-villas at the end for the other builder
 - cargo run -- fake-crm: the fake CRM for testing, needs FAKE_CRM_API_KEY
 - cargo run -- report demo-villas: (without a name: Demo Homes) prints leads, visits and alerts, without names and phones from the contact details

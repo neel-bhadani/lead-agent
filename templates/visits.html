@@ -10,6 +10,11 @@
 {% else %}
 {% call ui::visit_table(upcoming) %}{% endcall %}
 {% endif %}
+{% if !other_list.is_empty() %}
+<h2>Upcoming, for properties that are not in your current list</h2>
+<p class="hint">{% call ui::other_list_text(layout.connected) %}{% endcall %}</p>
+{% call ui::visit_table(other_list) %}{% endcall %}
+{% endif %}
 {% if !past.is_empty() %}
 <h2>Past</h2>
 {% call ui::visit_table(past) %}{% endcall %}
