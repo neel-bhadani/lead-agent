@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use askama::Template;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Form, Path, Query, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -371,6 +371,7 @@ pub fn router<M: WebModel>(app: Arc<App<M>>) -> Router {
             "/admin/builders/{id}/owners/{user}/password",
             post(admin_page::new_password::<M>),
         )
+        .fallback(no_such_page)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .layer(middleware::from_fn(refuse_other_websites))
         .layer(middleware::from_fn(add_security_headers))
@@ -392,6 +393,19 @@ fn file(kind: &'static str, content: impl IntoResponse) -> impl IntoResponse {
 /// The builder's main colour as a stylesheet.
 pub fn colour_file(settings: &Settings) -> Response {
     file(CSS, settings.css()).into_response()
+}
+
+/// For an address that this app doesn't have.
+#[derive(Template)]
+#[template(path = "no_page.html")]
+struct NoPage;
+
+/// The same answer for everybody, so it says nothing about builders or leads.
+async fn no_such_page(uri: Uri) -> Response {
+    if uri.path().starts_with("/api/") {
+        return api::error(StatusCode::NOT_FOUND, "This address does not exist.");
+    }
+    dashboard::page(StatusCode::NOT_FOUND, NoPage)
 }
 
 /// A page with only a title and a text.

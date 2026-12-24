@@ -41,6 +41,6 @@ page = replaceOnce(page, '</head>', [
   '</head>',
 ].join('\n    '))
 page = replaceOnce(page, '<div id="root"></div>', `<div id="root">${html}</div>`)
-// Without JavaScript the page dots are links that still work.
+// Without JavaScript the text of the first floor and both links still work.
 page = replaceOnce(page, '<noscript><p>Please turn on JavaScript to use this page.</p></noscript>', '')
 writeFileSync('dist/landing.html', page)

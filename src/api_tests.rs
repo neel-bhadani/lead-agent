@@ -337,6 +337,38 @@ async fn the_main_page_comes_with_its_text_and_only_at_its_own_address() {
 }
 
 #[tokio::test]
+async fn an_unknown_address_gets_a_page_and_the_api_keeps_json() {
+    let site = site_with_react().await;
+    let cookie = log_in(&site, OWNER, PASSWORD).await.cookie();
+    let first = site.get("/nothing-here", "").await;
+    assert!(first.body.contains("This page does not exist"));
+    assert!(first.body.contains("href=\"/\""));
+    assert!(first.headers.contains_key("content-security-policy"));
+    // Exactly the same page everywhere and for everybody: it gives nothing away.
+    for path in [
+        "/nothing-here",
+        "/login/",
+        "/c/demo-homes/nothing",
+        "/c/no-such-builder/nothing",
+        "/dashboard/nothing",
+        "/dashboard/leads/1/nothing",
+        "/dashboard/leads/999999/nothing",
+        "/admin/nothing",
+    ] {
+        for cookie in ["", &cookie] {
+            let page = site.get(path, cookie).await;
+            assert_eq!(page.status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(page.body, first.body, "{path}");
+        }
+    }
+    for path in ["/api/nothing", "/api/dashboard/nothing"] {
+        let answer = site.get(path, "").await;
+        assert_eq!(answer.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(answer.body, r#"{"error":"This address does not exist."}"#);
+    }
+}
+
+#[tokio::test]
 async fn only_the_built_files_are_served() {
     let site = site_with_react().await;
     let file = site.get("/assets/app-1.js", "").await;

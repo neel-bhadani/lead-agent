@@ -217,6 +217,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - frontend/src/main.tsx chooses the page from the address. For a private page without a login, Rust sends the same files with a 401, and the login is shown at that address. After the login the same address opens again (placeAfterLogin in frontend/src/addresses.ts). There is never a return address in a link.
 - src/api.rs is the JSON API: /api/session, /api/login, /api/logout and /api/password. The login is only in the HttpOnly cookie. Never put it or a token in localStorage or in an answer.
 - Every request that changes something needs the header X-CSRF-Token, checked by visitor_with_csrf. The page gets the token from /api/session. Errors are {"error": "...", "field": "..."}.
+- An address without a route gets no_such_page in src/web.rs: templates/no_page.html with status 404, the same for everybody, so it gives nothing away. Under /api/ it is JSON.
 - A new API route must be in the lists in src/isolation.rs. src/api_tests.rs has the tests for the login, src/dashboard_api_tests.rs those for the dashboard.
 - src/dashboard_api.rs is the dashboard's API, under /api/dashboard. A GET answers {"frame", "page"}: the frame has the menu's data and the CSRF token. Lists come 25 rows at a time with ?page=.
 - The old pages and the API share the same functions: who (login and role), load (what this person may see), the prepare_ functions, mark_done, try_mark and try_undo. Change a rule only there. Rows with Serialize go to the browser, so never add a field that this person may not see, such as ad spend for staff.
@@ -225,16 +226,20 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Table shows cards when its own space is under 780px, not by the width of the screen.
 - React tests are in frontend/src/tests (vitest, with made-up answers from server.ts). They never use the network.
 - Components are in frontend/src/ui. To see them all: npm --prefix frontend run dev, then /components.html. That page is not in the build.
-- The main page at / is a book of 5 pages: frontend/src/pages/Landing.tsx has the text, frontend/src/book the page change (useBook.ts, under 200ms; buttons, arrow keys and swipe), the pictures and the styles. The open page is in the address (/#how-it-works), so never change an id. The browser's page never scrolls; a page that is too long scrolls inside itself.
+- The main page at / is a building with 5 floors and a lift. frontend/src/pages/Landing.tsx is the page and frontend/src/landing has the rest: floors.ts (all text), Building.tsx, Floor.tsx and landing.css. design/main-page-building.html is the reference for the look; it is never served.
+- Floor 1 is at the bottom and open first. A click, Go up, Go down or the arrow keys change it. If the page can scroll, the arrow keys only work while the focus is in it.
+- From 641px the text is left and the building right, always side by side. Below that: heading, building, text of the open floor, buttons, note. The card holds the text of all floors unseen, so it is always as high as the longest one and nothing jumps.
+- Building.tsx measures a floor and shows 2 to 4 whole windows. The place of the lift is a class (at-1 to at-5), because inline styles are blocked.
+- The main page has its own sky, frontend/public/assets/landing-sky.svg, over the colour --dusk. Its heading and top line are the only text that may lie on a sky. The lift moves in .7s, the only slow movement in the app.
 - "npm run build" also runs prerender.mjs. It writes dist/landing.html, the main page with all its text in the HTML, and Rust sends that file only at /. So Landing.tsx must also render without a browser: use window and matchMedia only in effects or with a server value.
 - The landing page may only say what the app really does. No invented customers, reviews, numbers or awards.
 
 ## Design: Aurora Evening
 - This is the only theme, for every page, at any hour. No light mode, no theme switch, no other colours.
-- frontend/src/theme/tokens.css has all colours, sizes and spaces. No other file may have a colour code, except evening-sky.svg.
+- frontend/src/theme/tokens.css has all colours, sizes and spaces. No other file may have a colour code, except the two sky pictures.
 - React and the pages made by Rust share the same CSS files: tokens.css, base.css and ui.css. src/web.rs joins them with static/style.css into /style.css, and frontend/src/dashboard/dashboard.css with static/dashboard.css into /dashboard.css. So change a component only in frontend/src/ui, then build both.
-- frontend/public/assets has evening-sky.svg (one fixed layer behind every page, it never moves) and icons.svg (used as a CSS mask, class "icon name"). They are real files at /assets, never data: URLs. Without a React build, the Rust pages have only the night colour and a system font.
-- Text always sits on glass, never on the sky. Use the class glass. Glass inside glass becomes a plain inner area without blur by itself. Dialogs, menus and bars use "glass dense", which nothing shows through.
+- frontend/public/assets has evening-sky.svg (one fixed layer behind every page except the main page, it never moves) and icons.svg (used as a CSS mask, class "icon name"). They are real files at /assets, never data: URLs. Without a React build, the Rust pages have only the night colour and a system font.
+- Text always sits on glass, never on the sky (only the main page is different). Use the class glass. Glass inside glass becomes a plain inner area without blur by itself. Dialogs, menus and bars use "glass dense", which nothing shows through.
 - With less transparency, more contrast or no blur support, glass is one solid colour.
 - Font: Red Hat Display. It has no rupee sign, so Anek Latin is loaded only for U+20B9. Nothing is smaller than 14px, and nothing is in capitals only. Load nothing from other websites.
 - Spaces are 4, 8, 12, 16, 20, 24, 32 or 48px, with 14px between cards. Everything clickable is at least 44px high.

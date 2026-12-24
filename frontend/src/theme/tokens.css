@@ -38,6 +38,21 @@
   --glass-shadow: inset 0 1px 0 rgb(255 255 255 / .2), inset 0 -1px 0 rgb(255 255 255 / .07), 0 14px 36px rgb(0 0 0 / .2);
   --glass-blur: none;
 
+  /* The main page: its evening sky, buttons that lie on it, and the building */
+  --dusk: linear-gradient(#1c0c3a, #3a1d6b 38%, #8b3a78 74%, #e96a80);
+  --on-sky: rgb(44 21 78 / .8);
+  --on-sky-hover: rgb(80 45 120 / .9);
+  --wall: #1a0a34;
+  --facade: #3b1c5e;
+  --shaft: #25103f;
+  --shaft-text: #c9a9cf;
+  --shop: #5a2a6e;
+  --lamp: #ffd79a;
+  --blind: #fff0d8;
+  --indoors: #7a3a5e;
+  --window-off: #2f1650;
+  --window-shine: #4d2a72;
+
   --font: 'Red Hat Display', 'Anek Latin', system-ui, 'Segoe UI', Roboto, 'Noto Sans', sans-serif;
   --title: 2.375rem;
   --section: 1.5rem;
