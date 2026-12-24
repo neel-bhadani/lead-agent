@@ -1,24 +1,22 @@
-import { lazy, StrictMode, Suspense } from 'react'
-import { createRoot } from 'react-dom/client'
+import { StrictMode, type ComponentType } from 'react'
+import { createRoot, hydrateRoot } from 'react-dom/client'
 import { isDashboard } from './addresses'
 import './theme/tokens.css'
 import './theme/base.css'
 
 /** Rust decides who may open an address. It also sends these files for a private page when
  *  nobody is logged in. The dashboard then shows the login, and so does every other address. */
-const pages: Record<string, ReturnType<typeof lazy>> = {
-  '/': lazy(() => import('./pages/Landing')),
-  '/password': lazy(() => import('./pages/Password')),
+const pages: Record<string, () => Promise<{ default: ComponentType }>> = {
+  '/': () => import('./pages/Landing'),
+  '/password': () => import('./pages/Password'),
 }
-const Page = pages[location.pathname]
-  ?? (isDashboard(location.pathname)
-    ? lazy(() => import('./dashboard/Dashboard'))
-    : lazy(() => import('./pages/Login')))
+const load = pages[location.pathname]
+  ?? (isDashboard(location.pathname) ? () => import('./dashboard/Dashboard') : () => import('./pages/Login'))
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <Suspense>
-      <Page />
-    </Suspense>
-  </StrictMode>,
-)
+load().then(({ default: Page }) => {
+  const root = document.getElementById('root')!
+  const page = <StrictMode><Page /></StrictMode>
+  // The build has already written the main page into its HTML (see prerender.mjs).
+  if (root.firstElementChild) hydrateRoot(root, page)
+  else createRoot(root).render(page)
+})

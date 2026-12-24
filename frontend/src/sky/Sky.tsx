@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
+import { useLessMotion } from '../motion'
 import { createDrawing, STILL_TIME, type Colours } from './drawing'
 import './sky.css'
 
-const REDUCED_MOTION = '(prefers-reduced-motion: reduce)'
 const TWINKLE_EVERY_MS = 120
 /** After a break, go on where it stopped instead of jumping. */
 const LONGEST_STEP_MS = 60
@@ -21,22 +21,16 @@ function coloursOf(element: Element): Colours {
 }
 
 /** Fills its parent. It only moves while somebody can see it, and never if the visitor
- *  asked for less motion. `still` is for pages that need no movement at all. */
-export function Sky({ still = false }: { still?: boolean }) {
+ *  asked for less motion. `still` is for pages that need no movement at all. `asleep`
+ *  stops it for a while, and it keeps its button. */
+export function Sky({ still = false, asleep = false }: { still?: boolean; asleep?: boolean }) {
   const box = useRef<HTMLDivElement>(null)
   const back = useRef<HTMLCanvasElement>(null)
   const front = useRef<HTMLCanvasElement>(null)
   const [paused, setPaused] = useState(false)
-  const [reduced, setReduced] = useState(() => matchMedia(REDUCED_MOTION).matches)
+  const reduced = useLessMotion()
   const clock = useRef(STILL_TIME)
-  const moves = !still && !paused && !reduced
-
-  useEffect(() => {
-    const query = matchMedia(REDUCED_MOTION)
-    const update = () => setReduced(query.matches)
-    query.addEventListener('change', update)
-    return () => query.removeEventListener('change', update)
-  }, [])
+  const moves = !still && !asleep && !paused && !reduced
 
   useEffect(() => {
     const drawing = createDrawing(back.current!, front.current!, coloursOf(box.current!))

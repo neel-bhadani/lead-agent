@@ -1,122 +1,163 @@
-import { Badge, ButtonLink } from '../ui'
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import { CampaignReport, ConfirmVisit, LateChat, MatchAndVisit } from '../book/pictures'
+import { useBook } from '../book/useBook'
 import '../ui/ui.css'
+import '../book/book.css'
 import { Sky } from '../sky/Sky'
-import './landing.css'
+import { Button, ButtonLink } from '../ui'
 
 const DEMO = '/c/demo-homes'
+const TryTheDemo = ({ look = 'main' }: { look?: 'main' | 'plain' }) => <ButtonLink look={look} href={DEMO}>Try the demo</ButtonLink>
 
-const DOES = [
+/** `id` is the page's own link: /#how-it-works. Don't change one, somebody may have saved it. */
+const PAGES: { id: string; title: string; text: ReactNode; picture?: ReactNode }[] = [
   {
-    title: 'Replies to every enquiry',
-    text: 'Buyers open your chat link and ask in their own words, day or night. The assistant learns their area, budget and type of property, and shows the projects that fit.',
+    id: 'cover',
+    title: 'Reply to every property enquiry, day or night',
+    text: (
+      <>
+        <p>An AI assistant that talks to your buyers, shows your projects and books site visits.</p>
+        <div className="book-buttons"><TryTheDemo /><ButtonLink href="/login">Log in</ButtonLink></div>
+      </>
+    ),
   },
   {
-    title: 'Books site visits',
-    text: 'The buyer picks a day and time within your visiting hours. The visit is saved, and your sales team gets an alert with the details.',
+    id: 'the-problem',
+    title: 'A slow reply can lose a buyer',
+    text: <p>Enquiries arrive in the evening, on Sundays and during site visits. Your team can't answer every one straight away. Your assistant can.</p>,
+    picture: <LateChat />,
   },
   {
-    title: 'Works with your CRM',
-    text: 'Connect a CRM that has a REST API. Properties come from there, and leads and visits go back. Without a CRM, use the dashboard that is included.',
+    id: 'how-it-works',
+    title: 'From first message to site visit',
+    text: (
+      <ol>
+        <li>A buyer asks: "2 BHK in Baner under 90 lakh?"</li>
+        <li>The assistant shows matching homes from your own list.</li>
+        <li>The buyer picks a day, and your sales team gets the details.</li>
+      </ol>
+    ),
+    picture: <MatchAndVisit />,
   },
   {
-    title: 'Tracks your ads',
-    text: 'Give each ad its own chat link. See how many leads, site visits and sales came from it. Type in what you spent to see the cost of each lead.',
+    id: 'for-your-team',
+    title: 'Everything in one place',
+    text: (
+      <>
+        <ul>
+          <li>All your projects: flats, villas, shops, offices and plots</li>
+          <li>Works with your CRM, or use ours</li>
+          <li>See which ad brought each lead, visit and sale</li>
+        </ul>
+        <p className="small-print">CRM setup depends on your CRM's API.</p>
+      </>
+    ),
+    picture: <CampaignReport />,
+  },
+  {
+    id: 'in-control',
+    title: 'You stay in control',
+    text: (
+      <>
+        <ul>
+          <li>It shares only the prices and details you have saved</li>
+          <li>It books a visit only after the buyer confirms</li>
+          <li>Your team takes over whenever a buyer wants a person</li>
+        </ul>
+        <div className="book-buttons"><TryTheDemo /></div>
+      </>
+    ),
+    picture: <ConfirmVisit />,
   },
 ]
+const IDS = PAGES.map(({ id }) => id)
+const LAST = PAGES.length - 1
 
-const NEVER = [
-  {
-    title: 'Make up a price or a feature',
-    text: 'It answers from the details you saved. If something is missing, it says so and offers to ask your sales team.',
-  },
-  {
-    title: 'Promise a visit that is not saved',
-    text: 'A buyer reads "booked" only after the visit is really saved.',
-  },
-  {
-    title: 'Pretend to be a person',
-    text: 'Every chat page says that it is an AI assistant.',
-  },
-  {
-    title: 'Share your buyers',
-    text: 'Your leads, chats and projects are kept apart from those of other builders.',
-  },
-]
+export default function Landing() {
+  const book = useRef<HTMLDivElement>(null)
+  const { page, go, turn, ready } = useBook(IDS, book)
+  const drawn = useDrawnSkies(page, turn !== undefined)
+  useRoomForBars(book)
 
-function Buttons() {
+  const open = (event: MouseEvent, index: number) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey) return
+    event.preventDefault()
+    go(index)
+  }
+
   return (
-    <div className="landing-buttons">
-      <ButtonLink look="main" href={DEMO}>Try the demo</ButtonLink>
-      <ButtonLink href="/login">Log in</ButtonLink>
+    <div ref={book} className="book" data-ready={ready || undefined} data-turn={turn && (turn.forward ? 'forward' : 'back')}>
+      <header className="book-top glass">
+        <span className="book-name">Property assistant</span>
+        <TryTheDemo look="plain" />
+        <a className="book-login" href="/login">Log in</a>
+      </header>
+      <main>
+        {PAGES.map(({ id, title, text, picture }, index) => {
+          const Title = index === 0 ? 'h1' : 'h2'
+          const state = index === page ? 'open' : index === turn?.from ? 'leaving' : ''
+          return (
+            <section key={id} id={id} className={`page ${state}`} aria-labelledby={`${id}-title`} inert={ready && index !== page}>
+              <div className="side words">
+                <div className="words-inner">
+                  <Title id={`${id}-title`} tabIndex={-1}>{title}</Title>
+                  {text}
+                </div>
+              </div>
+              <div className={picture ? 'side view' : 'side view cover-view'}>
+                {index === 0 ? <Sky asleep={page !== 0 && !turn} /> : drawn.has(index) && <Sky still />}
+                {picture}
+              </div>
+            </section>
+          )
+        })}
+      </main>
+      <nav className="book-controls glass" aria-label="Pages">
+        <Button aria-disabled={page === 0} onClick={() => go(page - 1)}>Back</Button>
+        <div className="book-place">
+          <ul>
+            {PAGES.map(({ id, title }, index) => (
+              <li key={id}>
+                <a href={`#${id}`} aria-current={index === page ? 'page' : undefined} onClick={(event) => open(event, index)}>
+                  <span className="visually-hidden">Page {index + 1}: {title}</span>
+                </a>
+              </li>
+            ))}
+          </ul>
+          <p role="status">{page + 1} of {PAGES.length}<span className="visually-hidden">: {PAGES[page]!.title}</span></p>
+        </div>
+        <Button aria-disabled={page === LAST} onClick={() => go(page + 1)}>Next</Button>
+      </nav>
     </div>
   )
 }
 
-/** An example of a chat. The project and its price are from the demo data. */
-function ExampleChat() {
-  return (
-    <figure className="example">
-      <div className="example-chat">
-        <p className="says buyer"><span className="visually-hidden">Buyer: </span>Hi, any 2 BHK in Baner under 90 lakh?</p>
-        <p className="says"><span className="visually-hidden">Assistant: </span>Yes, this one fits your budget. Would you like to see it?</p>
-        <div className="example-card">
-          <strong>Demo Green Heights</strong>
-          <span>2 BHK flat in Baner</span>
-          <span>from ₹85 lakh</span>
-        </div>
-        <p className="says buyer"><span className="visually-hidden">Buyer: </span>Saturday 4 pm</p>
-        <div className="example-card">
-          <strong>Site visit, Saturday 4:00 pm</strong>
-          <Badge tone="good">Booked</Badge>
-        </div>
-      </div>
-      <figcaption>A shortened example with a made-up project.</figcaption>
-    </figure>
-  )
+/** Drawing a sky takes a moment, so it never happens during a page-turn: first the open
+ *  page gets its sky, and a little later the pages next to it. */
+function useDrawnSkies(page: number, turning: boolean) {
+  const [drawn, setDrawn] = useState<ReadonlySet<number>>(new Set())
+  useEffect(() => {
+    if (turning) return
+    const add = (...pages: number[]) => setDrawn((old) => (pages.every((p) => old.has(p)) ? old : new Set([...old, ...pages])))
+    add(page)
+    const timer = setTimeout(add, 250, page - 1, page + 1)
+    return () => clearTimeout(timer)
+  }, [page, turning])
+  return drawn
 }
 
-export default function Landing() {
-  return (
-    <>
-      <title>Property assistant for builders</title>
-      <div className="hero">
-        <Sky />
-        <header className="landing-head">
-          <span className="name">Property assistant</span>
-        </header>
-        <main className="hero-text">
-          <div className="hero-words">
-            <h1>Every property enquiry gets a reply, even at midnight</h1>
-            <p>An AI assistant for builders who sell flats, villas, plots, shops and offices. It answers buyers, books site visits and alerts your sales team.</p>
-          </div>
-          <Buttons />
-        </main>
-      </div>
-
-      <section className="does" aria-labelledby="does">
-        <h2 id="does">From the first question to the site visit</h2>
-        <ExampleChat />
-        <ul>
-          {DOES.map(({ title, text }) => <li key={title}><h3>{title}</h3><p>{text}</p></li>)}
-        </ul>
-      </section>
-
-      <section className="never" aria-labelledby="never">
-        <h2 id="never">What it will never do</h2>
-        <ul>
-          {NEVER.map(({ title, text }) => <li key={title}><h3>{title}</h3><p>{text}</p></li>)}
-        </ul>
-      </section>
-
-      <section className="closing" aria-labelledby="closing">
-        <h2 id="closing">Ask it something a buyer would ask</h2>
-        <p>The demo belongs to Demo Homes, a made-up builder. It is only for testing, so please don't type a real name or phone number.</p>
-        <Buttons />
-      </section>
-
-      <footer className="landing-foot">
-        <p>Property assistant helps builders sell. It does not manage construction work.</p>
-      </footer>
-    </>
-  )
+/** The bars lie on top of the pages. With large text they get higher, and the pages must
+ *  keep that much room free. */
+function useRoomForBars(book: { current: HTMLElement | null }) {
+  useEffect(() => {
+    const box = book.current!
+    const measure = () => {
+      for (const [name, bar] of [['--top', '.book-top'], ['--bottom', '.book-controls']] as const) {
+        box.style.setProperty(name, `${box.querySelector<HTMLElement>(bar)!.offsetHeight}px`)
+      }
+    }
+    const sizes = new ResizeObserver(measure)
+    box.querySelectorAll('.glass').forEach((bar) => sizes.observe(bar))
+    return () => sizes.disconnect()
+  }, [book])
 }

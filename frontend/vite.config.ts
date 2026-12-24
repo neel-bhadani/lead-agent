@@ -27,6 +27,8 @@ export default defineConfig({
     // The security headers allow only files, no data: addresses.
     assetsInlineLimit: 0,
     modulePreload: { polyfill: false },
+    // prerender.mjs reads the names of the files from it.
+    manifest: true,
   },
   server: {
     // While developing, Vite shows the React pages and axum does the rest.

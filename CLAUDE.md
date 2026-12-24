@@ -227,7 +227,9 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Aurora green is only for the main button and good status. Never show status by colour alone: Badge has a shape and a word for each tone.
 - Components are in frontend/src/ui. To see them all: npm --prefix frontend run dev, then /components.html. That page is not in the build.
 - The font (Anek Latin) comes from an npm package and is served by us. Load nothing from other websites.
-- frontend/src/sky draws the aurora, stars and city. The aurora canvas is very small and scaled up. It stops when it is not visible, the tab is hidden, the visitor pauses it, or they asked for less motion. The soft shade behind the hero text keeps it readable, so measure the contrast again after changing either.
+- frontend/src/sky draws the aurora, stars and city. The aurora canvas is very small and scaled up. It stops when it is not visible, the tab is hidden, the visitor pauses it, or they asked for less motion.
+- The main page at / is a book of 5 pages: frontend/src/pages/Landing.tsx has the text, frontend/src/book the turning (useBook.ts), the pictures and the styles. The open page is in the address (/#how-it-works), so never change an id. The browser's page never scrolls; a page that is too long scrolls inside itself.
+- "npm run build" also runs prerender.mjs. It writes dist/landing.html, the main page with all its text in the HTML, and Rust sends that file only at /. So Landing.tsx must also render without a browser: use window and matchMedia only in effects or with a server value.
 - The landing page may only say what the app really does. No invented customers, reviews, numbers or awards.
 
 ## Settings

@@ -20,6 +20,9 @@
   --danger: #ff6b5e;
   --text: #eaf6f2;
   --muted: #a9c4c0;
+  /* The main page only: longer text, and the text on its main button */
+  --body: #c4d8d4;
+  --on-aurora: #04241e;
 
   /* Made from the theme */
   --raised: color-mix(in srgb, var(--surface) 88%, var(--text));

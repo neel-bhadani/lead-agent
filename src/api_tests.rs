@@ -322,6 +322,21 @@ async fn react_replaces_some_pages_and_the_others_stay() {
 }
 
 #[tokio::test]
+async fn the_main_page_comes_with_its_text_and_only_at_its_own_address() {
+    let dir = temp_dir();
+    let text = "<h1>All the text</h1>";
+    std::fs::write(dir.path().join("index.html"), "<div id=\"root\"></div>").unwrap();
+    std::fs::write(dir.path().join("landing.html"), text).unwrap();
+    let site = site_with(Frontend::load(dir.path())).await;
+    let page = site.get("/", "").await;
+    assert!(page.status == StatusCode::OK && page.body == text);
+    assert!(page.headers.contains_key("content-security-policy"));
+    for path in ["/login", "/dashboard"] {
+        assert!(!site.get(path, "").await.body.contains(text), "{path}");
+    }
+}
+
+#[tokio::test]
 async fn only_the_built_files_are_served() {
     let site = site_with_react().await;
     let file = site.get("/assets/app-1.js", "").await;

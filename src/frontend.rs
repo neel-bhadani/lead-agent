@@ -29,6 +29,8 @@ struct Asset {
 #[derive(Default)]
 pub struct Frontend {
     index: Option<Bytes>,
+    /// The main page with all its text in the HTML, for search engines.
+    landing: Option<Bytes>,
     assets: HashMap<String, Asset>,
 }
 
@@ -58,6 +60,9 @@ impl Frontend {
         }
         Self {
             index: Some(index.into()),
+            landing: std::fs::read(folder.join("landing.html"))
+                .ok()
+                .map(Bytes::from),
             assets,
         }
     }
@@ -71,6 +76,12 @@ impl Frontend {
     pub fn page(&self, status: StatusCode) -> Option<Response> {
         let index = self.index.clone()?;
         Some((status, Html(index)).into_response())
+    }
+
+    /// The main page. Without its own file, React makes it in the browser.
+    pub fn landing(&self) -> Option<Response> {
+        let page = self.landing.clone().or_else(|| self.index.clone())?;
+        Some(Html(page).into_response())
     }
 }
 

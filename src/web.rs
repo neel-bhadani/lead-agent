@@ -399,7 +399,7 @@ struct NotePage {
 
 /// It doesn't list the builders: who they are is nobody else's business.
 async fn home<M: WebModel>(State(app): State<Arc<App<M>>>) -> Response {
-    if let Some(page) = app.frontend.page(StatusCode::OK) {
+    if let Some(page) = app.frontend.landing() {
         return page;
     }
     let template = NotePage {

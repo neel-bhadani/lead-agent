@@ -6,7 +6,7 @@
     "dev": "vite",
     "check": "tsc --noEmit",
     "test": "vitest run",
-    "build": "tsc --noEmit && vite build"
+    "build": "tsc --noEmit && vite build && node prerender.mjs"
   },
   "dependencies": {
     "@fontsource-variable/anek-latin": "^5.3.1",
