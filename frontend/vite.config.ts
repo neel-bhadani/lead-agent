@@ -2,7 +2,8 @@ import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { brotliCompressSync } from 'node:zlib'
 import react from '@vitejs/plugin-react'
-import { defineConfig, type Plugin } from 'vite'
+import type { Plugin } from 'vite'
+import { defineConfig } from 'vitest/config'
 
 /** Saves a smaller copy (.br) next to each script and stylesheet. axum sends that one. */
 function brotli(): Plugin {
@@ -30,8 +31,15 @@ export default defineConfig({
   server: {
     // While developing, Vite shows the React pages and axum does the rest.
     proxy: {
-      '^/(api|c|dashboard|admin|logout)(/|\\?|$)': 'http://127.0.0.1:3000',
+      '^/(api|c|admin|logout)(/|\\?|$)': 'http://127.0.0.1:3000',
+      // The pages of the dashboard that are not React yet
+      '^/dashboard/(?!leads|visits|alerts)': 'http://127.0.0.1:3000',
       '^/(brand|style|chat|dashboard)\\.(css|js)$': 'http://127.0.0.1:3000',
     },
+  },
+  test: {
+    environment: 'jsdom',
+    setupFiles: 'src/tests/setup.ts',
+    restoreMocks: true,
   },
 })

@@ -17,7 +17,7 @@ const NEW: &str = "my own fake password";
 const JSON: &str = "application/json";
 
 /// Sends JSON like the React pages do. `csrf` is the header, or "" for none.
-async fn send(site: &Site, path: &str, cookie: &str, csrf: &str, body: Value) -> Answer {
+pub async fn send(site: &Site, path: &str, cookie: &str, csrf: &str, body: Value) -> Answer {
     send_with(site, path, cookie, &[("x-csrf-token", csrf)], JSON, body).await
 }
 
@@ -49,11 +49,11 @@ async fn send_with(
     }
 }
 
-fn json_of(answer: &Answer) -> Value {
+pub fn json_of(answer: &Answer) -> Value {
     serde_json::from_str(&answer.body).unwrap_or_else(|_| panic!("not JSON: {}", answer.body))
 }
 
-async fn log_in(site: &Site, email: &str, password: &str) -> Answer {
+pub async fn log_in(site: &Site, email: &str, password: &str) -> Answer {
     let body = json!({ "email": email, "password": password });
     send(site, "/api/login", "", "", body).await
 }
@@ -64,7 +64,7 @@ async fn session(site: &Site, cookie: &str) -> Value {
     json_of(&answer)
 }
 
-async fn csrf(site: &Site, cookie: &str) -> String {
+pub async fn csrf(site: &Site, cookie: &str) -> String {
     session(site, cookie).await["csrf"]
         .as_str()
         .unwrap()
@@ -272,7 +272,7 @@ async fn a_starting_password_must_be_changed_first() {
 // The built files
 
 /// A small fake build, so the tests don't need Node.
-async fn site_with_react() -> Site {
+pub async fn site_with_react() -> Site {
     let dir = temp_dir();
     let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
     std::fs::create_dir(dir.path().join("assets")).unwrap();
@@ -285,7 +285,7 @@ async fn site_with_react() -> Site {
 }
 
 #[tokio::test]
-async fn react_replaces_three_pages_and_the_others_stay() {
+async fn react_replaces_some_pages_and_the_others_stay() {
     let site = site_with_react().await;
     let react = |answer: &Answer| answer.body == "<div id=\"root\"></div>";
     for path in ["/", "/login"] {
@@ -307,12 +307,12 @@ async fn react_replaces_three_pages_and_the_others_stay() {
     assert!(react(&site.get("/password", &cookie).await));
     let login = site.get("/login", &cookie).await;
     assert_eq!(login.headers["location"], "/dashboard");
-    assert!(
-        site.get("/dashboard", &cookie)
-            .await
-            .body
-            .contains("Demo Homes")
-    );
+    // The first pages of the dashboard have their own test in dashboard_api_tests.rs.
+    assert!(react(&site.get("/dashboard", &cookie).await));
+    for path in ["/dashboard/projects", "/dashboard/settings"] {
+        let page = site.get(path, &cookie).await;
+        assert!(page.body.contains("Demo Homes"), "{path}");
+    }
     let chat = site.get("/c/demo-homes", "").await;
     assert!(chat.body.contains("AI assistant"));
     // The old forms still work next to the new pages.

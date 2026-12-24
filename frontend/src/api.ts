@@ -17,12 +17,15 @@ export class ApiError extends Error {
     readonly status: number,
     /** The input that is wrong, or "". */
     readonly field = '',
+    /** `next` is another page that must be opened first, such as /password. `frame` is the
+     *  dashboard's menu for a page that doesn't exist. */
+    readonly more: { next?: string; frame?: unknown } = {},
   ) {
     super(message)
   }
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
+export async function request<T>(path: string, options?: RequestInit): Promise<T> {
   let response: Response
   try {
     response = await fetch(path, options)
@@ -33,11 +36,11 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const body = await response.json().catch(() => ({}))
   if (response.ok) return body
   const message = body.error ?? 'Sorry, this is not working right now. Please try again.'
-  throw new ApiError(message, response.status, body.field)
+  throw new ApiError(message, response.status, body.field, body)
 }
 
-const post = (path: string, body: object, csrf = '') =>
-  request<{ next: string }>(path, {
+export const post = <T = { next: string }>(path: string, body: object, csrf = '') =>
+  request<T>(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
     body: JSON.stringify(body),

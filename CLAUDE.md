@@ -135,7 +135,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - CSV cells that a spreadsheet could read as a formula get a ' in front (csv_cell). Every new column must go through it.
 
 ## Sales
-- src/sales_page.rs has the form on the lead page, for staff and owners. Sales are not in LeadStore and there is no tool, so the AI can't mark or see one. Keep it that way.
+- src/sales_page.rs has the rules for a sale, for staff and owners. Sales are not in LeadStore and there is no tool, so the AI can't mark or see one. Keep it that way.
 - A lead has one sale at a time. An undone sale stays in the table with who marked and undid it. Never delete one.
 - A sale has a project and a unit type. If the units left are known, the page asks first if they go down by one, and saves nothing before the answer. At 0 the unit type becomes Sold out. Undoing the sale gives the unit back.
 - In Connected mode a sale changes no units and sends nothing to a CRM. The page says to update the CRM by hand.
@@ -207,13 +207,22 @@ The agent and tools must not know which mode is used. All data goes through inte
 ## React pages
 - We are moving the frontend to React, TypeScript and Vite in frontend/, in phases. Build only the phase I ask for.
   - Phase 1 (done): basic components, the landing page at /, login and change password.
-  - Phase 2: dashboard in dark colours with no moving background. Phase 3: buyer chat, light, with the builder's own colour. Phase 4: platform admin, then remove the old pages.
+  - Phase 2: dashboard in dark colours with no moving background, in three parts.
+    - 2a (done): the frame, Overview, Leads, one lead with chat and sales, Visits and Alerts.
+    - 2b: projects, unit types, custom fields, CSV import and campaigns. 2c: settings, connection and users.
+  - Phase 3: buyer chat, light, with the builder's own colour. Phase 4: platform admin, then remove the old pages.
 - Every rule stays in Rust. React only shows data and sends requests. Old pages keep working until each one is replaced.
 - src/frontend.rs reads frontend/dist once on start and serves it at the same address. Without a build the old pages are shown, which is also what most Rust tests use. A new build needs a restart.
-- frontend/src/main.tsx chooses the page from the address. For a private page without a login, Rust sends the same files with a 401, so any unknown address shows the login page.
+- frontend/src/main.tsx chooses the page from the address. For a private page without a login, Rust sends the same files with a 401, and the login is shown at that address. After the login the same address opens again (placeAfterLogin in frontend/src/addresses.ts). There is never a return address in a link.
 - src/api.rs is the JSON API: /api/session, /api/login, /api/logout and /api/password. The login is only in the HttpOnly cookie. Never put it or a token in localStorage or in an answer.
 - Every request that changes something needs the header X-CSRF-Token, checked by visitor_with_csrf. The page gets the token from /api/session. Errors are {"error": "...", "field": "..."}.
-- A new API route must be in the lists in src/isolation.rs. src/api_tests.rs has the API's tests.
+- A new API route must be in the lists in src/isolation.rs. src/api_tests.rs has the tests for the login, src/dashboard_api_tests.rs those for the dashboard.
+- src/dashboard_api.rs is the dashboard's API, under /api/dashboard. A GET answers {"frame", "page"}: the frame has the menu's data and the CSRF token. Lists come 25 rows at a time with ?page=.
+- The old pages and the API share the same functions: who (login and role), load (what this person may see), the prepare_ functions, mark_done, try_mark and try_undo. Change a rule only there. Rows with Serialize go to the browser, so never add a field that this person may not see, such as ad spend for staff.
+- The old templates of the 2a pages stay as the pages without a build, and many Rust tests use them. With a build, react_page in src/dashboard.rs shows React.
+- frontend/src/dashboard has the pages. router.tsx keeps filters and page number in the address and the scroll position in sessionStorage. useDraft keeps half-typed text in sessionStorage per builder and person, and logging out removes it. isDashboard in addresses.ts lists the React pages, also for vite.config.ts.
+- Table shows cards when its own space is under 780px, not by the width of the screen.
+- React tests are in frontend/src/tests (vitest, with made-up answers from server.ts). They never use the network.
 - All colours, sizes and fonts are in frontend/src/theme/tokens.css. Use the names, never a colour code in another file.
 - Aurora green is only for the main button and good status. Never show status by colour alone: Badge has a shape and a word for each tone.
 - Components are in frontend/src/ui. To see them all: npm --prefix frontend run dev, then /components.html. That page is not in the build.
@@ -298,6 +307,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - cargo run: terminal chat of Demo Homes
 - npm --prefix frontend ci && npm --prefix frontend run build: builds the React pages. Needed once, and after every change in frontend/
 - cargo run -- web: web chats and dashboard
+- npm --prefix frontend test: the React tests. Run them after every change in frontend/
 - npm --prefix frontend run dev: React pages with instant reload on port 5173, next to cargo run -- web
 - cargo run -- create-admin: adds a platform admin, or gives one a new password, without showing it
 - cargo run -- demo-data add: fake projects, campaigns, leads, visits and sales for Demo Homes. "demo-data remove" removes them. Add demo-villas at the end for the other builder

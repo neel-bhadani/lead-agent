@@ -5,7 +5,7 @@ h1, h2, h3 { line-height: 1.12; font-weight: 650; text-wrap: balance; }
 p { text-wrap: pretty; }
 a { color: inherit; text-decoration-color: var(--violet); text-decoration-thickness: 2px; text-underline-offset: .22em; }
 a:hover { text-decoration-color: currentColor; }
-button, input { font: inherit; color: inherit; }
+button, input, select { font: inherit; color: inherit; }
 :focus-visible { outline: 3px solid var(--text); outline-offset: 3px; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) {

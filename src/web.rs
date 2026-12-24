@@ -39,8 +39,8 @@ use crate::usage::Counted;
 use crate::users::LoginLimits;
 use crate::users_page;
 use crate::{
-    admin_page, api, campaigns_page, connection_page, features_page, import_page, login_page,
-    projects_page, sales_page, settings_page, token, units_page,
+    admin_page, api, campaigns_page, connection_page, dashboard_api, features_page, import_page,
+    login_page, projects_page, sales_page, settings_page, token, units_page,
 };
 
 /// The `__Host-` start makes browsers insist on HTTPS and this exact website. The
@@ -163,6 +163,23 @@ pub fn router<M: WebModel>(app: Arc<App<M>>) -> Router {
         .route("/api/login", post(api::log_in::<M>))
         .route("/api/logout", post(api::log_out::<M>))
         .route("/api/password", post(api::change_password::<M>))
+        .route("/api/dashboard/overview", get(dashboard_api::overview::<M>))
+        .route("/api/dashboard/leads", get(dashboard_api::leads::<M>))
+        .route("/api/dashboard/leads/{id}", get(dashboard_api::lead::<M>))
+        .route(
+            "/api/dashboard/leads/{id}/sale",
+            post(dashboard_api::mark_sold::<M>),
+        )
+        .route(
+            "/api/dashboard/leads/{id}/sale/undo",
+            post(dashboard_api::undo_sale::<M>),
+        )
+        .route("/api/dashboard/visits", get(dashboard_api::visits::<M>))
+        .route("/api/dashboard/alerts", get(dashboard_api::alerts::<M>))
+        .route(
+            "/api/dashboard/alerts/{id}/done",
+            post(dashboard_api::alert_done::<M>),
+        )
         // The old pages
         .route(
             "/brand.css",

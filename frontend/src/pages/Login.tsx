@@ -1,4 +1,5 @@
 import { useRef, useState, type SyntheticEvent } from 'react'
+import { browser, placeAfterLogin } from '../addresses'
 import { asApiError, logIn } from '../api'
 import { Button, Input } from '../ui'
 import { AccountPage, FormError } from './AccountPage'
@@ -16,7 +17,7 @@ export default function Login() {
     setError('')
     try {
       const { next } = await logIn(String(form.get('email')), String(form.get('password')))
-      location.assign(next) // stays busy until the next page opens
+      browser.open(placeAfterLogin(next)) // stays busy until the next page opens
     } catch (problem) {
       setError(asApiError(problem).message)
       setBusy(false)

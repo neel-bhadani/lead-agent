@@ -15,6 +15,9 @@ mod connection_page;
 mod connector;
 mod crm;
 mod dashboard;
+mod dashboard_api;
+#[cfg(test)]
+mod dashboard_api_tests;
 #[cfg(test)]
 mod end_to_end;
 mod fake_crm;

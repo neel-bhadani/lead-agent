@@ -11,6 +11,7 @@ use chrono::TimeDelta;
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 
+use crate::api_tests;
 use crate::chat::lock;
 use crate::chat::testing::fixed_time;
 use crate::connector::testing::access;
@@ -345,6 +346,17 @@ const DASHBOARD: [(&str, &str, Role); 46] = [
     ("POST", "/dashboard/users/{id}/switch", Role::Owner),
     ("POST", "/dashboard/users/{id}/password", Role::Owner),
 ];
+/// The JSON API. Its other tests are in src/dashboard_api_tests.rs.
+const DASHBOARD_API: [(&str, &str); 8] = [
+    ("GET", "/api/dashboard/overview"),
+    ("GET", "/api/dashboard/leads"),
+    ("GET", "/api/dashboard/leads/{id}"),
+    ("POST", "/api/dashboard/leads/{id}/sale"),
+    ("POST", "/api/dashboard/leads/{id}/sale/undo"),
+    ("GET", "/api/dashboard/visits"),
+    ("GET", "/api/dashboard/alerts"),
+    ("POST", "/api/dashboard/alerts/{id}/done"),
+];
 const ADMIN_ROUTES: [(&str, &str); 7] = [
     ("GET", "/admin"),
     ("POST", "/admin"),
@@ -430,6 +442,7 @@ fn the_lists_above_have_every_route() {
         .chain(BUYER)
         .chain(ACCOUNT)
         .chain(DASHBOARD.map(|(_, route, _)| route))
+        .chain(DASHBOARD_API.map(|(_, route)| route))
         .chain(ADMIN_ROUTES.map(|(_, route)| route))
         .collect();
     assert_eq!(routes, listed);
@@ -437,6 +450,7 @@ fn the_lists_above_have_every_route() {
     let forms = source.matches("post(").count();
     let get = |method: &&str| *method == "POST";
     let listed = DASHBOARD.iter().filter(|(m, ..)| get(m)).count()
+        + DASHBOARD_API.iter().filter(|(m, _)| get(m)).count()
         + ADMIN_ROUTES.iter().filter(|(m, _)| get(m)).count();
     // /session, /messages, /contact, /login, /logout and /password have their own tests,
     // and so have the last three in the API (src/api_tests.rs).
@@ -475,6 +489,43 @@ async fn an_owner_cannot_read_or_change_another_builder_with_any_page_or_form() 
         let path = format!("/dashboard/leads?{query}&builder_id=2&builder=demo-villas");
         assert_no_secrets(&two.site.get(&path, &cookie).await.body, &path);
     }
+}
+
+#[tokio::test]
+async fn the_api_never_reads_or_changes_another_builder() {
+    let two = Two::start().await;
+    let before = two.everything_of_villas().await;
+    let project = two.ids.project.to_string();
+    let body = serde_json::json!({
+        "unit": project, "sold_on": "2026-12-22", "sale": 1, "reduce": "no", "builder_id": 2,
+    });
+    for person in [OWNER, STAFF] {
+        let cookie = two.log_in(person).await;
+        let csrf = api_tests::csrf(&two.site, &cookie).await;
+        for (method, route) in DASHBOARD_API {
+            let path = two.address(route);
+            let answer = match method {
+                "GET" => two.site.get(&path, &cookie).await,
+                _ => api_tests::send(&two.site, &path, &cookie, &csrf, body.clone()).await,
+            };
+            let place = format!("{method} {path}");
+            assert_no_secrets(&answer.body, &place);
+            let expected = match route.contains("{id}") {
+                true => StatusCode::NOT_FOUND,
+                false => StatusCode::OK,
+            };
+            assert_eq!(answer.status, expected, "{place}");
+            // Neither the address nor a filter can choose the builder.
+            let asked =
+                format!("{path}?builder_id=2&builder=demo-villas&project={project}&q=Villa");
+            assert_no_secrets(&two.site.get(&asked, &cookie).await.body, &asked);
+            assert_eq!(two.everything_of_villas().await, before, "{place}");
+        }
+    }
+    // The same routes do work for the owner of that data.
+    let cookie = two.log_in(VILLA_OWNER).await;
+    let lead = two.site.get("/api/dashboard/leads/2", &cookie).await;
+    assert!(lead.status == StatusCode::OK && lead.body.contains("Villa Secret message"));
 }
 
 #[tokio::test]

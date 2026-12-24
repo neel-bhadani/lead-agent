@@ -29,7 +29,7 @@ pub struct Builder {
 }
 
 /// What a builder used in the current month.
-#[derive(Debug, Clone, PartialEq, FromRow)]
+#[derive(Debug, Clone, PartialEq, FromRow, serde::Serialize)]
 pub struct Usage {
     /// Chats that new buyers started.
     pub leads: u32,

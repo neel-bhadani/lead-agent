@@ -17,21 +17,22 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::login_page::{
-    self, NewPassword, Refused, Visitor, WRONG_CSRF, address_of, csrf_is_right, first_page_of,
+    self, NewPassword, Refused, Visitor, WRONG_CSRF, address_of, first_page_of,
 };
 use crate::store::StoreError;
+use crate::token;
 use crate::web::{App, WebModel};
 
 const CSRF_HEADER: &str = "x-csrf-token";
 
 /// The Err of every function here is the answer to send.
-type Answer = Result<Response, Response>;
+pub type Answer = Result<Response, Response>;
 
-fn error(status: StatusCode, message: &str) -> Response {
+pub fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn broken(problem: StoreError) -> Response {
+pub fn broken(problem: StoreError) -> Response {
     eprintln!("The API could not answer. {problem}"); // the real problem is only for us
     let message = "Sorry, this is not working right now. Please try again.";
     error(StatusCode::INTERNAL_SERVER_ERROR, message)
@@ -55,6 +56,14 @@ async fn visitor<M: WebModel>(app: &App<M>, cookies: &CookieJar) -> Result<Visit
     found.map_err(broken)?.ok_or_else(please)
 }
 
+/// If the token in the header is the one of this login.
+pub fn has_csrf(headers: &HeaderMap, right: &str) -> bool {
+    let sent = headers.get(CSRF_HEADER);
+    let sent = sent.and_then(|value| value.to_str().ok());
+    // Comparing hashes means the time taken says nothing about the right value.
+    token::hash(sent.unwrap_or_default()) == token::hash(right)
+}
+
 /// For every request that changes something. Like the csrf middleware in Laravel.
 async fn visitor_with_csrf<M: WebModel>(
     app: &App<M>,
@@ -62,9 +71,7 @@ async fn visitor_with_csrf<M: WebModel>(
     headers: &HeaderMap,
 ) -> Result<Visitor, Response> {
     let visitor = visitor(app, cookies).await?;
-    let csrf = headers.get(CSRF_HEADER);
-    let csrf = csrf.and_then(|value| value.to_str().ok());
-    match csrf_is_right(&visitor, csrf.unwrap_or_default()) {
+    match has_csrf(headers, &visitor.csrf) {
         true => Ok(visitor),
         false => Err(error(StatusCode::FORBIDDEN, WRONG_CSRF)),
     }

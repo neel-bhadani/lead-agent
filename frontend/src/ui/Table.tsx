@@ -5,6 +5,8 @@ export type Column<Row> = {
   cell: (row: Row) => ReactNode
   /** Numbers go to the right, so they are easy to compare. */
   number?: boolean
+  /** The name of the row. On a phone it is the heading of the card. */
+  title?: boolean
 }
 
 type TableProps<Row> = {
@@ -14,10 +16,10 @@ type TableProps<Row> = {
   rowKey: (row: Row) => string | number
 }
 
-/** The roles look unnecessary, but the phone layout takes the real ones away. */
+/** The roles look unnecessary, but the layout as cards takes the real ones away. */
 export function Table<Row>({ caption, columns, rows, rowKey }: TableProps<Row>) {
   return (
-    <table className="table" role="table">
+    <div className="table-box"><table className="table" role="table">
       <caption>{caption}</caption>
       <thead role="rowgroup">
         <tr role="row">
@@ -29,12 +31,12 @@ export function Table<Row>({ caption, columns, rows, rowKey }: TableProps<Row>) 
       <tbody role="rowgroup">
         {rows.map((row) => (
           <tr key={rowKey(row)} role="row">
-            {columns.map(({ label, cell, number }) => (
-              <td key={label} role="cell" data-label={label} className={number ? 'number' : undefined}>{cell(row)}</td>
+            {columns.map(({ label, cell, number, title }) => (
+              <td key={label} role="cell" data-label={label} className={title ? 'title' : number ? 'number' : undefined}>{cell(row)}</td>
             ))}
           </tr>
         ))}
       </tbody>
-    </table>
+    </table></div>
   )
 }

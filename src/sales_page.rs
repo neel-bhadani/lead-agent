@@ -9,21 +9,24 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use chrono::NaiveDate;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::cards::price_text;
-use crate::dashboard::{check_form, page, prepare_lead, problem};
+use crate::dashboard::{
+    LeadPage, Login, MissingPage, check_form, load, page, prepare_lead, problem,
+};
 use crate::form;
 use crate::money::parse_lakh;
 use crate::projects::{Availability, Project};
 use crate::sqlite::{NewSale, Sale};
-use crate::store::Lead;
+use crate::store::{Lead, StoreError};
 use crate::users::{Access, Role};
 use crate::web::{App, WebModel};
 
 const ALREADY_SOLD: &str = "This lead is already marked as sold.";
 
 /// What the lead page shows about the sale.
+#[derive(Serialize)]
 pub struct SalePanel {
     pub current: Option<SaleRow>,
     /// Sales that were undone, as a record.
@@ -32,19 +35,24 @@ pub struct SalePanel {
     pub elsewhere: bool,
     pub projects: Vec<SoldIn>,
     /// Asked before one is taken from the units left. Until then nothing is saved.
+    #[serde(skip)]
     pub question: Option<Question>,
+    #[serde(skip)]
     pub form: SaleForm,
     pub today: String,
+    #[serde(skip)]
     pub errors: Vec<String>,
 }
 
 /// A project and its unit types that can be chosen.
+#[derive(Serialize)]
 pub struct SoldIn {
     project_id: u32,
     pub name: String,
     pub units: Vec<UnitChoice>,
 }
 
+#[derive(Serialize)]
 pub struct UnitChoice {
     pub id: u32,
     pub name: String,
@@ -52,12 +60,14 @@ pub struct UnitChoice {
     left: Option<u32>,
 }
 
+#[derive(Serialize)]
 pub struct Question {
     pub name: String,
     pub before: u32,
     pub after: u32,
 }
 
+#[derive(Serialize)]
 pub struct SaleRow {
     pub id: u32,
     pub lead_id: u32,
@@ -232,6 +242,47 @@ impl SaleForm {
     }
 }
 
+/// What came of marking a lead as sold. Only Saved changed something.
+pub enum Marked {
+    Saved,
+    /// First the person must say if one is taken from the units left.
+    Ask(Box<LeadPage>, Question),
+    Refused(Box<LeadPage>, Vec<String>),
+    NoLead(Box<MissingPage>),
+}
+
+/// The rules for a sale, for the old form and the API.
+pub async fn try_mark<M: WebModel>(
+    app: &App<M>,
+    login: Login,
+    id: u32,
+    form: &SaleForm,
+) -> Result<Marked, StoreError> {
+    let (store, user) = (login.store.clone(), login.user.id);
+    let start = load(app, login, "leads").await?;
+    let now = start.now;
+    // The page is only made for a lead that this person can see.
+    let page = match prepare_lead(start, id).await? {
+        Ok(page) => page,
+        Err(layout) => return Ok(Marked::NoLead(Box::new(MissingPage { layout }))),
+    };
+    let sold = || vec![ALREADY_SOLD.to_string()];
+    let sale = match form.check(&page.sale.projects, now.date()) {
+        Err(errors) => return Ok(Marked::Refused(page, errors)),
+        Ok(_) if page.sale.current.is_some() || page.sale.elsewhere => {
+            return Ok(Marked::Refused(page, sold()));
+        }
+        Ok(sale) => sale,
+    };
+    if let Some(question) = form.question(&page.sale.projects) {
+        return Ok(Marked::Ask(page, question));
+    }
+    Ok(match store.local().mark_sold(id, &sale, user, now).await? {
+        true => Marked::Saved,
+        false => Marked::Refused(page, sold()),
+    })
+}
+
 pub async fn mark<M: WebModel>(
     State(app): State<Arc<App<M>>>,
     cookies: CookieJar,
@@ -242,34 +293,21 @@ pub async fn mark<M: WebModel>(
         Ok(login) => login,
         Err(response) => return *response,
     };
-    // The page is only made for a lead of this builder.
-    let mut template = match prepare_lead(&app, &cookies, id).await {
-        Ok(template) => template,
-        Err(response) => return *response,
-    };
-    let now = (app.clock)();
-    let errors = match form.check(&template.sale.projects, now.date()) {
-        Err(errors) => errors,
-        Ok(_) if template.sale.current.is_some() || template.sale.elsewhere => {
-            vec![ALREADY_SOLD.to_string()]
+    match try_mark(&app, login, id, &form).await {
+        Ok(Marked::Saved) => back_to(id),
+        Ok(Marked::Ask(mut template, question)) => {
+            template.sale.question = Some(question);
+            template.sale.form = form;
+            page(StatusCode::OK, *template)
         }
-        Ok(sale) => {
-            if let Some(question) = form.question(&template.sale.projects) {
-                template.sale.question = Some(question);
-                template.sale.form = form;
-                return page(StatusCode::OK, template);
-            }
-            let store = login.store.local();
-            match store.mark_sold(id, &sale, login.user.id, now).await {
-                Ok(true) => return back_to(id),
-                Ok(false) => vec![ALREADY_SOLD.to_string()],
-                Err(error) => return problem(&error),
-            }
+        Ok(Marked::Refused(mut template, errors)) => {
+            template.sale.errors = errors;
+            template.sale.form = form;
+            page(StatusCode::UNPROCESSABLE_ENTITY, *template)
         }
-    };
-    template.sale.errors = errors;
-    template.sale.form = form;
-    page(StatusCode::UNPROCESSABLE_ENTITY, template)
+        Ok(Marked::NoLead(template)) => page(StatusCode::NOT_FOUND, *template),
+        Err(error) => problem(&error),
+    }
 }
 
 #[derive(Deserialize)]
@@ -278,6 +316,27 @@ pub struct UndoForm {
     /// So an old page can't undo a newer sale.
     #[serde(default)]
     sale: u32,
+}
+
+/// Undoes a sale that this person can see. Ok(false) if there is nothing to undo any more.
+/// The inner Err is for a lead that they can't see.
+pub async fn try_undo<M: WebModel>(
+    app: &App<M>,
+    login: Login,
+    id: u32,
+    sale: u32,
+) -> Result<Result<bool, Box<MissingPage>>, StoreError> {
+    let (store, user) = (login.store.clone(), login.user.id);
+    let start = load(app, login, "leads").await?;
+    let now = start.now;
+    let page = match prepare_lead(start, id).await? {
+        Ok(page) => page,
+        Err(layout) => return Ok(Err(Box::new(MissingPage { layout }))),
+    };
+    if page.sale.current.is_none_or(|current| current.id != sale) {
+        return Ok(Ok(false));
+    }
+    Ok(Ok(store.local().undo_sale(id, sale, user, now).await?))
 }
 
 pub async fn undo<M: WebModel>(
@@ -290,22 +349,10 @@ pub async fn undo<M: WebModel>(
         Ok(login) => login,
         Err(response) => return *response,
     };
-    // Only a sale that this person can see on the page.
-    match prepare_lead(&app, &cookies, id).await {
-        Ok(template)
-            if template
-                .sale
-                .current
-                .as_ref()
-                .is_some_and(|s| s.id == form.sale) => {}
-        // Nothing to undo: the page then shows how it is now.
-        Ok(_) => return back_to(id),
-        Err(response) => return *response,
-    }
-    let store = login.store.local();
-    let undone = store.undo_sale(id, form.sale, login.user.id, (app.clock)());
-    match undone.await {
-        Ok(_) => back_to(id),
+    match try_undo(&app, login, id, form.sale).await {
+        // If there was nothing to undo, the page shows how it is now.
+        Ok(Ok(_)) => back_to(id),
+        Ok(Err(template)) => page(StatusCode::NOT_FOUND, *template),
         Err(error) => problem(&error),
     }
 }

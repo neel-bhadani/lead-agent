@@ -10,7 +10,8 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum_extra::extract::cookie::CookieJar;
 use chrono::{Datelike, NaiveDateTime};
-use serde::Deserialize;
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::cards::{Card, price_text};
 use crate::connector::{ConnectionStore, Connector};
@@ -33,10 +34,12 @@ const LATEST_LEADS: usize = 5;
 // The pages. Askama is like Blade: {{ value }} is always made safe for HTML.
 
 /// What layout.html needs on every page.
+#[derive(Serialize)]
 pub struct Layout {
     pub brand: String,
     pub initial: char,
-    /// The menu item to highlight.
+    /// The menu item to highlight. React knows it from the address.
+    #[serde(skip)]
     pub active: &'static str,
     pub csrf: String,
     pub open_alerts: usize,
@@ -51,6 +54,7 @@ pub struct Layout {
 }
 
 /// One project in a filter.
+#[derive(Serialize)]
 pub struct Choice {
     pub id: u32,
     pub name: String,
@@ -59,73 +63,74 @@ pub struct Choice {
 
 #[derive(Template)]
 #[template(path = "overview.html")]
-struct OverviewPage {
-    layout: Layout,
-    projects: Vec<Choice>,
+pub struct OverviewPage {
+    pub layout: Layout,
+    pub projects: Vec<Choice>,
     /// Added to the links, so the next page has the same filter: "?project=3" or "".
-    query: String,
-    new_today: usize,
-    upcoming_visits: usize,
-    visits_to_check: usize,
-    other_list_visits: usize,
+    pub query: String,
+    pub new_today: usize,
+    pub upcoming_visits: usize,
+    pub visits_to_check: usize,
+    pub other_list_visits: usize,
     /// Changes that are not in the CRM yet.
-    waiting: usize,
-    failed: usize,
-    usage: Usage,
-    warnings: Vec<String>,
-    latest: Vec<LeadRow>,
+    pub waiting: usize,
+    pub failed: usize,
+    pub usage: Usage,
+    pub warnings: Vec<String>,
+    pub latest: Vec<LeadRow>,
 }
 
 #[derive(Template)]
 #[template(path = "leads.html")]
-struct LeadsPage {
-    layout: Layout,
-    filters: Filters,
-    projects: Vec<Choice>,
-    statuses: [Status; 5],
-    areas: Vec<String>,
-    bhks: Vec<String>,
-    total: usize,
-    leads: Vec<LeadRow>,
+pub struct LeadsPage {
+    pub layout: Layout,
+    pub filters: Filters,
+    pub projects: Vec<Choice>,
+    pub statuses: [Status; 5],
+    pub areas: Vec<String>,
+    pub bhks: Vec<String>,
+    pub total: usize,
+    pub leads: Vec<LeadRow>,
 }
 
-#[derive(Template)]
+#[derive(Template, Serialize)]
 #[template(path = "lead.html")]
 pub struct LeadPage {
-    layout: Layout,
-    lead: LeadRow,
+    #[serde(skip)]
+    pub layout: Layout,
+    pub lead: LeadRow,
     /// The projects the buyer asked about, visited or bought in.
-    projects: Vec<String>,
+    pub projects: Vec<String>,
     pub sale: SalePanel,
     /// Set if the buyer came back through another campaign.
-    latest_campaign: Option<String>,
-    first_seen: String,
+    pub latest_campaign: Option<String>,
+    pub first_seen: String,
     /// Every question of the builder, with the answer if there is one.
-    answers: Vec<(String, Option<String>)>,
-    pending: Option<String>,
-    visits: Vec<VisitRow>,
-    alerts: Vec<AlertRow>,
-    messages: Vec<MessageRow>,
+    pub answers: Vec<(String, Option<String>)>,
+    pub pending: Option<String>,
+    pub visits: Vec<VisitRow>,
+    pub alerts: Vec<AlertRow>,
+    pub messages: Vec<MessageRow>,
 }
 
 #[derive(Template)]
 #[template(path = "visits.html")]
-struct VisitsPage {
-    layout: Layout,
-    projects: Vec<Choice>,
-    visits_to_check: usize,
-    upcoming: Vec<VisitRow>,
+pub struct VisitsPage {
+    pub layout: Layout,
+    pub projects: Vec<Choice>,
+    pub visits_to_check: usize,
+    pub upcoming: Vec<VisitRow>,
     /// Also upcoming, but for a property in the list of the other mode.
-    other_list: Vec<VisitRow>,
-    past: Vec<VisitRow>,
+    pub other_list: Vec<VisitRow>,
+    pub past: Vec<VisitRow>,
 }
 
 #[derive(Template)]
 #[template(path = "alerts.html")]
-struct AlertsPage {
-    layout: Layout,
-    open: Vec<AlertRow>,
-    done: Vec<AlertRow>,
+pub struct AlertsPage {
+    pub layout: Layout,
+    pub open: Vec<AlertRow>,
+    pub done: Vec<AlertRow>,
 }
 
 #[derive(Template)]
@@ -210,6 +215,17 @@ impl Status {
     }
 }
 
+/// The API sends both: the key for the filter and the label to show.
+impl Serialize for Status {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut status = serializer.serialize_struct("Status", 2)?;
+        status.serialize_field("key", self.key())?;
+        status.serialize_field("label", self.label())?;
+        status.end()
+    }
+}
+
+#[derive(Serialize)]
 pub struct LeadRow {
     pub id: u32,
     pub name: String,
@@ -245,6 +261,7 @@ impl LeadRow {
     }
 }
 
+#[derive(Serialize)]
 pub struct VisitRow {
     pub lead_id: u32,
     pub name: String,
@@ -345,16 +362,17 @@ fn answer_rows(lead: &Lead, questions: &[String]) -> Vec<(String, Option<String>
     current.chain(old).collect()
 }
 
-struct AlertRow {
-    id: u32,
-    lead_id: u32,
-    name: String,
-    phone: Option<String>,
-    reason: String,
-    summary: String,
-    created_at: NaiveDateTime,
-    time: String,
-    done: Option<String>,
+#[derive(Serialize)]
+pub struct AlertRow {
+    pub id: u32,
+    pub lead_id: u32,
+    pub name: String,
+    pub phone: Option<String>,
+    pub reason: String,
+    pub summary: String,
+    pub created_at: NaiveDateTime,
+    pub time: String,
+    pub done: Option<String>,
 }
 
 fn alert_rows(lead: &Lead, now: NaiveDateTime) -> Vec<AlertRow> {
@@ -374,11 +392,12 @@ fn alert_rows(lead: &Lead, now: NaiveDateTime) -> Vec<AlertRow> {
         .collect()
 }
 
-struct MessageRow {
-    from_ai: bool,
-    text: String,
-    time: String,
-    cards: Vec<String>,
+#[derive(Serialize)]
+pub struct MessageRow {
+    pub from_ai: bool,
+    pub text: String,
+    pub time: String,
+    pub cards: Vec<String>,
 }
 
 fn display_name(lead: &Lead) -> String {
@@ -487,39 +506,79 @@ pub struct Login {
     pub store: Connector,
 }
 
-/// The only place that decides which builder a dashboard page belongs to. It uses
-/// nothing but the logged-in user: never the address or a form. If the visitor may not
-/// see a page for `role`, the Err is what to show.
-pub async fn login<M: WebModel>(
+/// Why a dashboard page or API route does not open.
+pub enum Denied {
+    NotLoggedIn,
+    /// A starting password must be changed first.
+    MustChange,
+    /// A platform admin has no builder, so there is nothing to open here.
+    IsAdmin,
+    OwnersOnly(Box<Login>),
+    Problem(StoreError),
+}
+
+/// The only place that decides which builder a dashboard page or API route belongs to. It
+/// uses nothing but the logged-in user: never the address or a form.
+pub async fn who<M: WebModel>(
     app: &App<M>,
     cookies: &CookieJar,
     role: Role,
-) -> Result<Login, Box<Response>> {
+) -> Result<Login, Denied> {
     let visitor = match visitor(&app.database, cookies, (app.clock)()).await {
         Ok(Some(visitor)) => visitor,
-        Ok(None) => return Err(Box::new(please_log_in(app))),
-        Err(error) => return Err(Box::new(problem(&error))),
+        Ok(None) => return Err(Denied::NotLoggedIn),
+        Err(error) => return Err(Denied::Problem(error)),
     };
     if visitor.user.must_change {
-        return Err(Box::new(Redirect::to("/password").into_response()));
+        return Err(Denied::MustChange);
     }
-    // A platform admin has no builder, so there is nothing to open here.
     let Some(builder_id) = visitor.user.builder_id else {
-        return Err(Box::new(Redirect::to("/admin").into_response()));
+        return Err(Denied::IsAdmin);
     };
     let login = Login {
         user: visitor.user,
         csrf: visitor.csrf,
         store: app.site(builder_id).chat.store.clone(),
     };
-    if login.user.role < role {
-        let start = load(app, login, "").await?;
-        let template = OwnersOnlyPage {
-            layout: start.layout,
-        };
-        return Err(Box::new(page(StatusCode::FORBIDDEN, template)));
+    match login.user.role < role {
+        true => Err(Denied::OwnersOnly(Box::new(login))),
+        false => Ok(login),
     }
-    Ok(login)
+}
+
+/// The same for a page. If the visitor may not see it, the Err is what to show.
+pub async fn login<M: WebModel>(
+    app: &App<M>,
+    cookies: &CookieJar,
+    role: Role,
+) -> Result<Login, Box<Response>> {
+    let denied = match who(app, cookies, role).await {
+        Ok(login) => return Ok(login),
+        Err(denied) => denied,
+    };
+    Err(Box::new(match denied {
+        Denied::NotLoggedIn => please_log_in(app),
+        Denied::MustChange => Redirect::to("/password").into_response(),
+        Denied::IsAdmin => Redirect::to("/admin").into_response(),
+        Denied::OwnersOnly(login) => match load(app, *login, "").await {
+            Ok(start) => {
+                let layout = start.layout;
+                page(StatusCode::FORBIDDEN, OwnersOnlyPage { layout })
+            }
+            Err(error) => problem(&error),
+        },
+        Denied::Problem(error) => problem(&error),
+    }))
+}
+
+/// The React page for an address that has one, after the same login check as before. None
+/// if React is not built, and then the old page is shown.
+async fn react_page<M: WebModel>(app: &App<M>, cookies: &CookieJar) -> Option<Response> {
+    let react = app.frontend.page(StatusCode::OK)?;
+    Some(match login(app, cookies, Role::Staff).await {
+        Ok(_) => react,
+        Err(response) => *response,
+    })
 }
 
 /// What every page starts with, once we know who the visitor is.
@@ -567,6 +626,12 @@ impl Start {
         rows.sort_by_key(|visit| Reverse(visit.starts_at));
         rows
     }
+
+    /// Open alerts first, then the newest first.
+    pub fn alert_rows(&self) -> Vec<AlertRow> {
+        let leads = self.leads.iter();
+        sorted_alerts(leads.flat_map(|lead| alert_rows(lead, self.now)).collect())
+    }
 }
 
 /// Takes out every lead that has nothing to do with these projects, and from the others the
@@ -596,36 +661,30 @@ pub async fn start<M: WebModel>(
     role: Role,
     active: &'static str,
 ) -> Result<Start, Box<Response>> {
-    load(app, login(app, cookies, role).await?, active).await
+    let login = login(app, cookies, role).await?;
+    let start = load(app, login, active).await;
+    start.map_err(|error| Box::new(problem(&error)))
 }
 
-async fn load<M: WebModel>(
+/// Everything that this person may see, and nothing else. Pages and API routes take their
+/// data only from here.
+pub async fn load<M: WebModel>(
     app: &App<M>,
     login: Login,
     active: &'static str,
-) -> Result<Start, Box<Response>> {
+) -> Result<Start, StoreError> {
     let Login { user, csrf, store } = login;
-    let loaded = async {
-        let builder = app
-            .database
-            .builder_by_id(store.local().builder_id())
-            .await?;
-        let builder = builder.ok_or(StoreError("a builder is missing".to_string()))?;
-        let settings = store.settings().await?;
-        let leads = store.all_leads().await?;
-        let connected = store.connection().await?.connected;
-        let projects = store.all_projects().await?;
-        let access = store.local().access_of(&user).await?;
-        let campaigns = store.local().campaigns().await?;
-        Ok::<_, StoreError>((
-            builder, settings, leads, connected, projects, access, campaigns,
-        ))
-    };
-    let (builder, settings, mut leads, connected, mut projects, access, campaigns) =
-        match loaded.await {
-            Ok(loaded) => loaded,
-            Err(error) => return Err(Box::new(problem(&error))),
-        };
+    let builder = app
+        .database
+        .builder_by_id(store.local().builder_id())
+        .await?;
+    let builder = builder.ok_or(StoreError("a builder is missing".to_string()))?;
+    let settings = store.settings().await?;
+    let mut leads = store.all_leads().await?;
+    let connected = store.connection().await?.connected;
+    let mut projects = store.all_projects().await?;
+    let access = store.local().access_of(&user).await?;
+    let campaigns = store.local().campaigns().await?;
     // The only place that limits what sales staff see. Every page gets its data from here.
     projects.retain(|project| access.allows(project.id));
     limit(&mut leads, &access);
@@ -692,11 +751,23 @@ pub async fn overview<M: WebModel>(
     cookies: CookieJar,
     Query(query): Query<ProjectFilter>,
 ) -> Response {
-    let mut start = match start(&app, &cookies, Role::Staff, "overview").await {
+    if let Some(page) = react_page(&app, &cookies).await {
+        return page;
+    }
+    let start = match start(&app, &cookies, Role::Staff, "overview").await {
         Ok(start) => start,
         Err(response) => return *response,
     };
-    let project = start.filter(&query.project);
+    match prepare_overview(start, &query.project).await {
+        Ok(template) => page(StatusCode::OK, template),
+        Err(error) => problem(&error),
+    }
+}
+
+// Each prepare_ function makes one page's data, for the old template and for the API.
+
+pub async fn prepare_overview(mut start: Start, project: &str) -> Result<OverviewPage, StoreError> {
+    let project = start.filter(project);
     let Start {
         layout,
         leads,
@@ -706,19 +777,13 @@ pub async fn overview<M: WebModel>(
         ..
     } = start;
     let created_today = |lead: &&Lead| lead.created_at.is_some_and(|at| at.date() == now.date());
-    let queue = match store.queue().await {
-        Ok(queue) => queue,
-        Err(error) => return problem(&error),
-    };
-    let usage = match store.local().usage(now).await {
-        Ok(usage) => usage,
-        Err(error) => return problem(&error),
-    };
+    let queue = store.queue().await?;
+    let usage = store.local().usage(now).await?;
     let queued = |failed| {
         let items = queue.iter().filter(|item| item.current);
         items.filter(|item| item.failed == failed).count()
     };
-    let template = OverviewPage {
+    Ok(OverviewPage {
         layout,
         projects: choices(&projects, project),
         query: project.map_or(String::new(), |id| format!("?project={id}")),
@@ -740,8 +805,7 @@ pub async fn overview<M: WebModel>(
             .take(LATEST_LEADS)
             .map(|lead| LeadRow::new(lead, now))
             .collect(),
-    };
-    page(StatusCode::OK, template)
+    })
 }
 
 pub async fn leads<M: WebModel>(
@@ -749,10 +813,16 @@ pub async fn leads<M: WebModel>(
     cookies: CookieJar,
     Query(filters): Query<Filters>,
 ) -> Response {
-    let mut start = match start(&app, &cookies, Role::Staff, "leads").await {
-        Ok(start) => start,
-        Err(response) => return *response,
-    };
+    if let Some(page) = react_page(&app, &cookies).await {
+        return page;
+    }
+    match start(&app, &cookies, Role::Staff, "leads").await {
+        Ok(start) => page(StatusCode::OK, prepare_leads(start, filters)),
+        Err(response) => *response,
+    }
+}
+
+pub fn prepare_leads(mut start: Start, filters: Filters) -> LeadsPage {
     let total = start.leads.len();
     let project = start.filter(&filters.project);
     let Start {
@@ -770,7 +840,7 @@ pub async fn leads<M: WebModel>(
         .collect();
     let bhks: BTreeSet<u8> = leads.iter().filter_map(|l| l.requirements.bhk).collect();
 
-    let template = LeadsPage {
+    LeadsPage {
         layout,
         projects: choices(&projects, project),
         statuses: Status::ALL,
@@ -785,8 +855,7 @@ pub async fn leads<M: WebModel>(
             .filter(|row| filters.matches(row))
             .collect(),
         filters,
-    };
-    page(StatusCode::OK, template)
+    }
 }
 
 pub async fn lead<M: WebModel>(
@@ -794,18 +863,26 @@ pub async fn lead<M: WebModel>(
     cookies: CookieJar,
     Path(id): Path<u32>,
 ) -> Response {
-    match prepare_lead(&app, &cookies, id).await {
-        Ok(template) => page(StatusCode::OK, template),
-        Err(response) => *response,
+    if let Some(page) = react_page(&app, &cookies).await {
+        return page;
+    }
+    let start = match start(&app, &cookies, Role::Staff, "leads").await {
+        Ok(start) => start,
+        Err(response) => return *response,
+    };
+    match prepare_lead(start, id).await {
+        Ok(Ok(template)) => page(StatusCode::OK, *template),
+        Ok(Err(layout)) => page(StatusCode::NOT_FOUND, MissingPage { layout }),
+        Err(error) => problem(&error),
     }
 }
 
-/// The page of one lead. The Err is what to show if this builder has no such lead.
-pub async fn prepare_lead<M: WebModel>(
-    app: &App<M>,
-    cookies: &CookieJar,
+/// The page of one lead. The inner Err is for a lead that this person can't see or that
+/// doesn't exist. It has what a "Not found" page needs.
+pub async fn prepare_lead(
+    start: Start,
     id: u32,
-) -> Result<LeadPage, Box<Response>> {
+) -> Result<Result<Box<LeadPage>, Layout>, StoreError> {
     let Start {
         layout,
         settings,
@@ -815,16 +892,13 @@ pub async fn prepare_lead<M: WebModel>(
         projects,
         access,
         ..
-    } = start(app, cookies, Role::Staff, "leads").await?;
+    } = start;
     let Some(lead) = leads.iter().find(|lead| lead.id == id) else {
-        let missing = page(StatusCode::NOT_FOUND, MissingPage { layout });
-        return Err(Box::new(missing));
+        return Ok(Err(layout));
     };
-    let failed = |error| Box::new(problem(&error));
-    let messages = store.recent_messages(id, u32::MAX).await.map_err(failed)?;
-    let sales = store.local().sales(Some(id), None);
-    let sales = sales.await.map_err(failed)?;
-    Ok(LeadPage {
+    let messages = store.recent_messages(id, u32::MAX).await?;
+    let sales = store.local().sales(Some(id), None).await?;
+    Ok(Ok(Box::new(LeadPage {
         projects: projects
             .iter()
             .filter(|project| lead.projects.contains(&project.id))
@@ -861,7 +935,7 @@ pub async fn prepare_lead<M: WebModel>(
                 cards: saved.message.cards.iter().map(Card::to_string).collect(),
             })
             .collect(),
-    })
+    })))
 }
 
 /// Open alerts first, and the newest first within each group.
@@ -875,11 +949,17 @@ pub async fn visits<M: WebModel>(
     cookies: CookieJar,
     Query(query): Query<ProjectFilter>,
 ) -> Response {
-    let mut start = match start(&app, &cookies, Role::Staff, "visits").await {
-        Ok(start) => start,
-        Err(response) => return *response,
-    };
-    let project = start.filter(&query.project);
+    if let Some(page) = react_page(&app, &cookies).await {
+        return page;
+    }
+    match start(&app, &cookies, Role::Staff, "visits").await {
+        Ok(start) => page(StatusCode::OK, prepare_visits(start, &query.project)),
+        Err(response) => *response,
+    }
+}
+
+pub fn prepare_visits(mut start: Start, project: &str) -> VisitsPage {
+    let project = start.filter(project);
     let Start {
         layout,
         leads,
@@ -896,32 +976,36 @@ pub async fn visits<M: WebModel>(
     let (other_list, upcoming) = upcoming
         .into_iter()
         .partition(|visit| visit.other_list.is_some());
-    let template = VisitsPage {
+    VisitsPage {
         layout,
         projects: choices(&projects, project),
         visits_to_check: visits_to_check(&leads, now),
         upcoming,
         other_list,
         past,
-    };
-    page(StatusCode::OK, template)
+    }
 }
 
 pub async fn alerts<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: CookieJar) -> Response {
-    let Start {
-        layout, leads, now, ..
-    } = match start(&app, &cookies, Role::Staff, "alerts").await {
-        Ok(start) => start,
-        Err(response) => return *response,
-    };
-    let all = leads
-        .iter()
-        .flat_map(|lead| alert_rows(lead, now))
-        .collect();
-    let (done, open) = sorted_alerts(all)
+    if let Some(page) = react_page(&app, &cookies).await {
+        return page;
+    }
+    match start(&app, &cookies, Role::Staff, "alerts").await {
+        Ok(start) => page(StatusCode::OK, prepare_alerts(start)),
+        Err(response) => *response,
+    }
+}
+
+pub fn prepare_alerts(start: Start) -> AlertsPage {
+    let (done, open) = start
+        .alert_rows()
         .into_iter()
         .partition(|alert| alert.done.is_some());
-    page(StatusCode::OK, AlertsPage { layout, open, done })
+    AlertsPage {
+        layout: start.layout,
+        open,
+        done,
+    }
 }
 
 #[derive(Deserialize)]
@@ -941,23 +1025,26 @@ pub async fn alert_done<M: WebModel>(
         Ok(login) => login,
         Err(response) => return *response,
     };
-    // Sales staff can only close alerts that they can see.
-    let start = match start(&app, &cookies, Role::Staff, "alerts").await {
-        Ok(start) => start,
-        Err(response) => return *response,
-    };
+    match (mark_done(&app, login, id).await, form.lead) {
+        (Err(error), _) => problem(&error),
+        (Ok(true), Some(lead)) => Redirect::to(&format!("/dashboard/leads/{lead}")).into_response(),
+        (Ok(_), _) => Redirect::to("/dashboard/alerts").into_response(),
+    }
+}
+
+/// Marks an alert as done. False if this person can't see such an alert.
+pub async fn mark_done<M: WebModel>(
+    app: &App<M>,
+    login: Login,
+    id: u32,
+) -> Result<bool, StoreError> {
+    let start = load(app, login, "alerts").await?;
     let mut alerts = start.leads.iter().flat_map(|lead| &lead.alerts);
     if !alerts.any(|alert| alert.id == id) {
-        return Redirect::to("/dashboard/alerts").into_response();
+        return Ok(false);
     }
-    if let Err(error) = login.store.mark_alert_done(id, (app.clock)()).await {
-        return problem(&error);
-    }
-    match form.lead {
-        Some(lead) => Redirect::to(&format!("/dashboard/leads/{lead}")),
-        None => Redirect::to("/dashboard/alerts"),
-    }
-    .into_response()
+    start.store.mark_alert_done(id, start.now).await?;
+    Ok(true)
 }
 
 /// Every dashboard form must come from a logged-in browser with this role, and carry
