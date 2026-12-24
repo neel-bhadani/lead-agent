@@ -72,7 +72,7 @@ pub struct UnitLine {
 }
 
 impl UnitLine {
-    fn new(unit: &Unit, wanted: &[u32]) -> Self {
+    pub fn new(unit: &Unit, wanted: &[u32]) -> Self {
         let mut features: Vec<&Feature> = unit
             .features
             .iter()

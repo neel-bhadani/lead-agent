@@ -1,15 +1,26 @@
-//! Everything that talks to the AI model. The rest of the app only uses
-//! `ChatModel` and the plain types below, so another provider can be added later.
+//! Everything that talks to an AI model. The rest of the app only uses `ChatModel` and the
+//! plain types below, and never learns which provider answers. What is different for each
+//! provider is in src/llm/gemini.rs and src/llm/claude.rs.
+
+mod claude;
+mod gemini;
 
 use std::fmt;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+use crate::chat::lock;
+
+/// The longest that all AI calls for one buyer message may take together, with retries.
+pub const TIME_FOR_A_REPLY: Duration = Duration::from_secs(28);
+/// One request. Shorter than the whole time, so there is some left for another try.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// With less time than this, another try makes no sense.
+const SHORTEST_TRY: Duration = Duration::from_secs(3);
 /// How long to wait before each retry. Three entries means up to three retries.
 const RETRY_WAITS: [Duration; 3] = [
     Duration::from_secs(1),
@@ -17,15 +28,26 @@ const RETRY_WAITS: [Duration; 3] = [
     Duration::from_secs(4),
 ];
 const MAX_EXTRA_WAIT_MS: u64 = 500;
+const DEFAULT_CLAUDE_MODEL: &str = "claude-haiku-5-5";
+
+/// Everything the AI gets for one reply.
+pub struct Ask<'a> {
+    /// The same for every buyer and builder, so a provider can keep it in a cache.
+    pub rules: &'a str,
+    /// Today's date, the builder's settings and the buyer's saved data.
+    pub details: &'a str,
+    pub tools: &'a [Tool],
+    pub history: &'a [Message],
+    /// No new try is started after this moment.
+    pub deadline: Instant,
+}
 
 /// What the app needs from any AI model.
 pub trait ChatModel: Send + Sync {
-    fn reply(
-        &self,
-        system: &str,
-        tools: &[Tool],
-        history: &[Message],
-    ) -> impl Future<Output = Result<Reply, LlmError>> + Send;
+    fn reply(&self, ask: &Ask) -> impl Future<Output = Result<Reply, LlmError>> + Send;
+
+    /// For the platform admin.
+    fn status(&self) -> AiStatus;
 }
 
 /// One entry in the chat history.
@@ -70,21 +92,62 @@ pub struct Reply {
     pub raw: Value,
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
+    pub spent: Spent,
+}
+
+/// The tokens of one or more requests to one model.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Spent {
+    pub model: String,
+    pub tokens: Tokens,
+}
+
+/// Each token is counted in only one of these, because they have different prices.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Tokens {
+    /// Input that was not in a cache.
+    pub input: u64,
+    /// Input that was saved in a cache for the next request.
+    pub cache_write: u64,
+    pub cache_read: u64,
+    /// With the model's thinking.
+    pub output: u64,
 }
 
 /// Everything that can go wrong when asking the model for a reply.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LlmError {
     MissingSetting(&'static str),
+    UnknownProvider,
     WrongKey,
+    NoCredit,
     RateLimit,
     Busy,
     ModelNotFound,
     NoInternet,
     Timeout,
-    NoReply(String),
-    Api { status: u16, message: String },
+    /// The model answered, so it may cost something, but there is nothing to use.
+    NoReply {
+        reason: String,
+        spent: Spent,
+    },
+    Api {
+        status: u16,
+        message: String,
+    },
     Other(String),
+}
+
+impl LlmError {
+    /// Any other error, with the provider's own message.
+    fn api(status: u16, body: &str) -> Self {
+        let json: Value = serde_json::from_str(body).unwrap_or_default();
+        let message = json["error"]["message"].as_str().unwrap_or("no details");
+        Self::Api {
+            status,
+            message: message.to_string(),
+        }
+    }
 }
 
 impl fmt::Display for LlmError {
@@ -93,13 +156,21 @@ impl fmt::Display for LlmError {
             Self::MissingSetting(name) => {
                 write!(f, "{name} is missing. Add it to your .env file.")
             }
+            Self::UnknownProvider => {
+                write!(f, "AI_PROVIDER in your .env file must be gemini or claude.")
+            }
             Self::WrongKey => write!(
                 f,
-                "The API key was rejected. Check GEMINI_API_KEY in your .env file."
+                "The AI key was rejected. Check the key of your AI provider in your .env file."
+            ),
+            Self::NoCredit => write!(
+                f,
+                "The AI account has no credit left, or its spend limit is reached. Check the \
+                 billing page of your AI provider."
             ),
             Self::RateLimit => write!(
                 f,
-                "Rate limit reached (429). Wait a minute and try again. If it keeps happening, the daily free limit may be used up."
+                "Rate limit reached (429). Wait a minute and try again. If it keeps happening, the limit of your AI plan may be used up."
             ),
             Self::Busy => write!(
                 f,
@@ -107,7 +178,7 @@ impl fmt::Display for LlmError {
             ),
             Self::ModelNotFound => write!(
                 f,
-                "The AI model was not found (404). Check MODEL and FALLBACK_MODEL in your .env file."
+                "The AI model was not found (404). Check the model names in your .env file."
             ),
             Self::NoInternet => write!(
                 f,
@@ -117,7 +188,7 @@ impl fmt::Display for LlmError {
                 f,
                 "Sorry, the AI took too long to answer. Please try again in a few minutes."
             ),
-            Self::NoReply(reason) => write!(f, "The AI gave no reply (reason: {reason})."),
+            Self::NoReply { reason, .. } => write!(f, "The AI gave no reply (reason: {reason})."),
             Self::Api { status, message } => {
                 write!(f, "The AI service returned an error ({status}): {message}")
             }
@@ -140,45 +211,160 @@ impl From<reqwest::Error> for LlmError {
     }
 }
 
-/// Google Gemini. It has no `Debug` on purpose, so the key can't be printed by accident.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Provider {
+    #[default]
+    Gemini,
+    Claude,
+}
+
+impl Provider {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Gemini => "Google Gemini",
+            Self::Claude => "Anthropic Claude",
+        }
+    }
+
+    /// The names in .env of the key, the model and the fallback model.
+    fn settings(&self) -> [&'static str; 3] {
+        match self {
+            Self::Gemini => ["GEMINI_API_KEY", "MODEL", "FALLBACK_MODEL"],
+            Self::Claude => ["ANTHROPIC_API_KEY", "CLAUDE_MODEL", "CLAUDE_FALLBACK_MODEL"],
+        }
+    }
+}
+
+/// What the platform admin sees about the AI. It never has a key or a message.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AiStatus {
+    pub provider: Provider,
+    pub model: String,
+    pub fallback_model: Option<String>,
+    /// Something that only a person can repair. It goes away with the next good reply.
+    pub problem: Option<LlmError>,
+}
+
+impl AiStatus {
+    pub fn is_gemini(&self) -> bool {
+        self.provider == Provider::Gemini
+    }
+
+    pub fn problem_text(&self) -> Option<String> {
+        let name = self.provider.name();
+        let [key, model, fallback] = self.provider.settings();
+        Some(match self.problem.as_ref()? {
+            LlmError::WrongKey => format!(
+                "{name} refuses the key. Check {key} in the .env file and restart the server."
+            ),
+            LlmError::NoCredit => format!(
+                "The {name} account has no credit left, or its spend limit is reached. Add \
+                 credit or raise the limit on its billing page."
+            ),
+            LlmError::ModelNotFound => format!(
+                "{name} does not know the model. Check {model} and {fallback} in the .env file \
+                 and restart the server."
+            ),
+            _ => return None,
+        })
+    }
+}
+
+/// The AI provider from .env. It has no `Debug` on purpose, so the key can't be printed by
+/// accident.
 #[derive(Clone)]
-pub struct Gemini {
+pub struct AiService {
+    provider: Provider,
     client: reqwest::Client,
+    url: String,
     api_key: HeaderValue,
     model: String,
     fallback_model: Option<String>,
+    retry_waits: [Duration; 3],
+    problem: Arc<Mutex<Option<LlmError>>>,
 }
 
-impl Gemini {
+impl AiService {
     pub fn from_env() -> Result<Self, LlmError> {
-        let key = required("GEMINI_API_KEY", std::env::var("GEMINI_API_KEY").ok())?;
-        let model = required("MODEL", std::env::var("MODEL").ok())?;
+        Self::new(|name| std::env::var(name).ok())
+    }
 
+    /// `setting` looks up a value by its name in .env.
+    fn new(setting: impl Fn(&str) -> Option<String>) -> Result<Self, LlmError> {
+        let provider = match required("AI_PROVIDER", setting("AI_PROVIDER")) {
+            Err(_) => Provider::Gemini,
+            Ok(name) => match name.to_lowercase().as_str() {
+                "gemini" => Provider::Gemini,
+                "claude" => Provider::Claude,
+                _ => return Err(LlmError::UnknownProvider),
+            },
+        };
+        let [key, model, fallback] = provider.settings();
+        let key = required(key, setting(key))?;
+        let model = match (required(model, setting(model)), provider) {
+            (Err(_), Provider::Claude) => DEFAULT_CLAUDE_MODEL.to_string(),
+            (model, _) => model?,
+        };
         // Optional, so a missing or blank value just becomes None.
-        let fallback_model = required("FALLBACK_MODEL", std::env::var("FALLBACK_MODEL").ok()).ok();
+        let fallback_model = required(fallback, setting(fallback)).ok();
 
         let mut api_key = HeaderValue::from_str(&key).map_err(|_| LlmError::WrongKey)?;
         api_key.set_sensitive(true); // hides the value in reqwest's debug output
 
-        let client = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()?;
-
         Ok(Self {
-            client,
+            provider,
+            client: reqwest::Client::builder().build()?,
+            url: match provider {
+                Provider::Gemini => gemini::URL,
+                Provider::Claude => claude::URL,
+            }
+            .to_string(),
             api_key,
             model,
             fallback_model,
+            retry_waits: RETRY_WAITS,
+            problem: Arc::default(),
         })
     }
 
     /// Sends one request to one model, with no retries.
-    async fn send(&self, model: &str, body: &Value) -> Result<Reply, LlmError> {
-        let response = self
-            .client
-            .post(format!("{GEMINI_URL}/{model}:generateContent"))
-            .header("x-goog-api-key", self.api_key.clone())
-            .json(body)
+    async fn send(&self, model: &str, body: &Value, timeout: Duration) -> Result<Reply, LlmError> {
+        let result = self.send_once(model, body, timeout).await;
+        // For the platform admin. A busy model says nothing about the key.
+        match &result {
+            Ok(_) => *lock(&self.problem) = None,
+            Err(error @ (LlmError::WrongKey | LlmError::NoCredit | LlmError::ModelNotFound)) => {
+                *lock(&self.problem) = Some(error.clone());
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    async fn send_once(
+        &self,
+        model: &str,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<Reply, LlmError> {
+        let request = match self.provider {
+            Provider::Gemini => self
+                .client
+                .post(format!("{}/{model}:generateContent", self.url))
+                .header("x-goog-api-key", self.api_key.clone())
+                .json(body),
+            Provider::Claude => {
+                let mut body = body.clone();
+                body["model"] = json!(model);
+                self.client
+                    .post(&self.url)
+                    .header("x-api-key", self.api_key.clone())
+                    .header("anthropic-version", claude::VERSION)
+                    .json(&body)
+            }
+        };
+        let response = request
+            .timeout(timeout)
             .send()
             .await
             .inspect_err(|_| eprintln!("{}", failure_line(model, None)))?;
@@ -189,29 +375,41 @@ impl Gemini {
         }
         let body = response.text().await?;
 
-        parse_response(status, &body)
+        match self.provider {
+            Provider::Gemini => gemini::parse_response(model, status, &body),
+            Provider::Claude => claude::parse_response(model, status, &body),
+        }
     }
 }
 
-impl ChatModel for Gemini {
-    async fn reply(
-        &self,
-        system: &str,
-        tools: &[Tool],
-        history: &[Message],
-    ) -> Result<Reply, LlmError> {
-        let body = request_body(system, tools, history);
+impl ChatModel for AiService {
+    async fn reply(&self, ask: &Ask<'_>) -> Result<Reply, LlmError> {
+        let body = match self.provider {
+            Provider::Gemini => gemini::request_body(ask),
+            Provider::Claude => claude::request_body(ask),
+        };
 
         with_retries(
             &self.model,
             self.fallback_model.as_deref(),
-            |model| {
+            self.retry_waits,
+            || ask.deadline.saturating_duration_since(Instant::now()),
+            |model, timeout| {
                 let body = &body;
-                async move { self.send(&model, body).await }
+                async move { self.send(&model, body, timeout).await }
             },
-            |wait| tokio::time::sleep(add_random_delay(wait)),
+            |wait| tokio::time::sleep(wait),
         )
         .await
+    }
+
+    fn status(&self) -> AiStatus {
+        AiStatus {
+            provider: self.provider,
+            model: self.model.clone(),
+            fallback_model: self.fallback_model.clone(),
+            problem: lock(&self.problem).clone(),
+        }
     }
 }
 
@@ -227,34 +425,47 @@ fn failure_line(model: &str, status: Option<u16>) -> String {
 /// Tries `model`, retrying when it is busy or times out. If it is still busy
 /// at the end, tries `fallback` once. A rate limit (429) goes to `fallback`
 /// straight away, because retrying the same model would only hit the limit again.
+/// A wrong key or no credit is never tried again, because it would fail again.
 ///
-/// `send` and `sleep` are passed in so tests can use fakes: no network, no waiting.
+/// `left` is the time that is left for all of this. No try and no wait goes over it.
+/// `left`, `send` and `sleep` are passed in so tests can use fakes: no network, no waiting.
 async fn with_retries<T, Sending, Sleeping>(
     model: &str,
     fallback: Option<&str>,
-    send: impl Fn(String) -> Sending,
+    waits: [Duration; 3],
+    left: impl Fn() -> Duration,
+    send: impl Fn(String, Duration) -> Sending,
     sleep: impl Fn(Duration) -> Sleeping,
 ) -> Result<T, LlmError>
 where
     Sending: Future<Output = Result<T, LlmError>>,
     Sleeping: Future<Output = ()>,
 {
-    let mut result = send(model.to_string()).await;
+    let timeout = || left().min(REQUEST_TIMEOUT);
+    if left() < SHORTEST_TRY {
+        return Err(LlmError::Timeout);
+    }
+    let mut result = send(model.to_string(), timeout()).await;
 
-    for wait in RETRY_WAITS {
+    for wait in waits {
         if !matches!(result, Err(LlmError::Busy | LlmError::Timeout)) {
+            break;
+        }
+        let wait = add_random_delay(wait);
+        if left() < wait + SHORTEST_TRY {
             break;
         }
         eprintln!("AI is busy, trying again...");
         sleep(wait).await;
-        result = send(model.to_string()).await;
+        result = send(model.to_string(), timeout()).await;
     }
 
     match (result, fallback) {
-        (Err(LlmError::Busy | LlmError::RateLimit), Some(fallback)) => {
+        (Err(LlmError::Busy | LlmError::RateLimit), Some(fallback)) if left() >= SHORTEST_TRY => {
             eprintln!("Trying the backup model...");
             // If everything failed, show the friendly message, not the raw error.
-            send(fallback.to_string()).await.or(Err(LlmError::Busy))
+            let result = send(fallback.to_string(), timeout()).await;
+            result.or(Err(LlmError::Busy))
         }
         (result, _) => result,
     }
@@ -276,282 +487,267 @@ fn required(name: &'static str, value: Option<String>) -> Result<String, LlmErro
     }
 }
 
-fn request_body(system: &str, tools: &[Tool], history: &[Message]) -> Value {
-    let functions: Vec<Value> = tools.iter().map(tool_json).collect();
-    let contents: Vec<Value> = history.iter().map(message_json).collect();
+/// Helpers for the tests of both providers.
+#[cfg(test)]
+mod testing {
+    use super::*;
 
-    json!({
-        "systemInstruction": { "parts": [{ "text": system }] },
-        "tools": [{ "functionDeclarations": functions }],
-        "contents": contents
-    })
-}
-
-fn tool_json(tool: &Tool) -> Value {
-    let mut function = json!({ "name": tool.name, "description": tool.description });
-    if let Some(parameters) = &tool.parameters {
-        function["parameters"] = parameters.clone();
-    }
-    function
-}
-
-fn message_json(message: &Message) -> Value {
-    match message {
-        Message::User(text) => json!({ "role": "user", "parts": [{ "text": text }] }),
-        // Sent back untouched: Gemini rejects tool calls without their thoughtSignature.
-        Message::Assistant(raw) => raw.clone(),
-        Message::AssistantText(text) => json!({ "role": "model", "parts": [{ "text": text }] }),
-        Message::ToolResults(results) => {
-            let parts: Vec<Value> = results.iter().map(tool_result_json).collect();
-            json!({ "role": "user", "parts": parts })
-        }
-    }
-}
-
-fn tool_result_json(result: &ToolResult) -> Value {
-    let mut response = json!({ "name": result.name, "response": result.output });
-    if let Some(id) = &result.id {
-        response["id"] = json!(id);
-    }
-    json!({ "functionResponse": response })
-}
-
-// The parts of Gemini's JSON that we use. Serde ignores all other fields.
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GeminiResponse {
-    #[serde(default)]
-    candidates: Vec<Candidate>,
-    prompt_feedback: Option<PromptFeedback>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Candidate {
-    /// Kept as raw JSON so we can send it back unchanged.
-    content: Option<Value>,
-    finish_reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Content {
-    #[serde(default)]
-    parts: Vec<Part>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Part {
-    #[serde(default)]
-    text: String,
-    /// True when this part is the model's private thinking, not its answer.
-    #[serde(default)]
-    thought: bool,
-    function_call: Option<ToolCall>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PromptFeedback {
-    block_reason: Option<String>,
-}
-
-/// Kept separate from the network call so tests can pass in saved JSON.
-fn parse_response(status: u16, body: &str) -> Result<Reply, LlmError> {
-    if !(200..300).contains(&status) {
-        return Err(parse_error(status, body));
-    }
-
-    let unreadable = |_| LlmError::Other("could not read the AI's reply".to_string());
-    let response: GeminiResponse = serde_json::from_str(body).map_err(unreadable)?;
-
-    let blocked = response.prompt_feedback.and_then(|f| f.block_reason);
-    let Some(candidate) = response.candidates.into_iter().next() else {
-        return Err(LlmError::NoReply(blocked.unwrap_or("unknown".to_string())));
-    };
-
-    let raw = candidate.content.unwrap_or_else(|| json!({}));
-    let content = Content::deserialize(&raw).map_err(unreadable)?;
-
-    let mut text = String::new();
-    let mut tool_calls = Vec::new();
-    for part in content.parts {
-        if !part.thought {
-            text.push_str(&part.text);
-        }
-        tool_calls.extend(part.function_call);
-    }
-
-    if text.trim().is_empty() && tool_calls.is_empty() {
-        let reason = candidate.finish_reason.unwrap_or("unknown".to_string());
-        return Err(LlmError::NoReply(reason));
-    }
-
-    Ok(Reply {
-        raw,
-        text: text.trim().to_string(),
-        tool_calls,
-    })
-}
-
-fn parse_error(status: u16, body: &str) -> LlmError {
-    // The docs say a wrong key is a 401, but the real API sends a 400 with this reason.
-    if status == 401 || body.contains("API_KEY_INVALID") {
-        return LlmError::WrongKey;
-    }
-
-    match status {
-        404 => LlmError::ModelNotFound,
-        429 => LlmError::RateLimit,
-        503 => LlmError::Busy,
-        _ => {
-            let json: Value = serde_json::from_str(body).unwrap_or_default();
-            let message = json["error"]["message"].as_str().unwrap_or("no details");
-            LlmError::Api {
-                status,
-                message: message.to_string(),
-            }
+    pub fn ask<'a>(tools: &'a [Tool], history: &'a [Message]) -> Ask<'a> {
+        Ask {
+            rules: "Be polite",
+            details: "Today is Tuesday",
+            tools,
+            history,
+            deadline: Instant::now() + TIME_FOR_A_REPLY,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::testing::ask;
     use super::*;
-    use std::cell::RefCell;
+    use axum::http::HeaderMap;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
 
-    const SUCCESS: &str = include_str!("../tests/fixtures/gemini/success.json");
-    const FUNCTION_CALL: &str = include_str!("../tests/fixtures/gemini/function_call.json");
-    const BLOCKED: &str = include_str!("../tests/fixtures/gemini/blocked.json");
-    const WRONG_KEY: &str = include_str!("../tests/fixtures/gemini/wrong_key.json");
-    const RATE_LIMIT: &str = include_str!("../tests/fixtures/gemini/rate_limit.json");
-    const BAD_REQUEST: &str = include_str!("../tests/fixtures/gemini/bad_request.json");
-    const SERVER_ERROR: &str = include_str!("../tests/fixtures/gemini/server_error.json");
+    const KEY: &str = "fake-test-key";
 
-    #[test]
-    fn reads_the_reply_and_skips_thinking() {
-        let reply = parse_response(200, SUCCESS).unwrap();
-
-        assert_eq!(
-            reply.text,
-            "Happy to help you find a home! What is your budget?"
-        );
-        assert!(reply.tool_calls.is_empty());
+    fn service(settings: &[(&str, &str)]) -> Result<AiService, LlmError> {
+        AiService::new(|name| {
+            let found = settings.iter().find(|(key, _)| *key == name);
+            found.map(|(_, value)| value.to_string())
+        })
     }
 
     #[test]
-    fn reads_a_tool_call_and_sends_the_response_back_unchanged() {
-        let reply = parse_response(200, FUNCTION_CALL).unwrap();
-        let call = reply.tool_calls[0].clone();
-        assert_eq!(call.name, "search_projects");
-        assert_eq!(call.args["max_price_lakh"], 90);
-
-        let history = [
-            Message::User("2 BHK in Baner under 90 lakh".to_string()),
-            Message::Assistant(reply.raw),
-            Message::ToolResults(vec![ToolResult {
-                id: call.id,
-                name: call.name,
-                output: json!({ "matches": [] }),
-            }]),
+    fn gemini_is_the_default_and_works_with_the_old_settings() {
+        let old = [
+            ("GEMINI_API_KEY", KEY),
+            ("MODEL", "g"),
+            ("FALLBACK_MODEL", " "),
         ];
-        let body = request_body("Be polite", &[], &history);
+        let status = service(&old).unwrap().status();
+        assert_eq!(status.provider, Provider::Gemini);
+        assert_eq!((status.model.as_str(), status.fallback_model), ("g", None));
+    }
 
-        let original: Value = serde_json::from_str(FUNCTION_CALL).unwrap();
-        assert_eq!(body["contents"][1], original["candidates"][0]["content"]);
+    #[test]
+    fn claude_needs_only_its_own_key() {
+        let only = [("AI_PROVIDER", "Claude"), ("ANTHROPIC_API_KEY", KEY)];
+        let status = service(&only).unwrap().status();
+        assert_eq!(status.provider, Provider::Claude);
+        assert_eq!(status.model, "claude-haiku-5-5");
+
+        let all = [
+            ("AI_PROVIDER", "claude"),
+            ("ANTHROPIC_API_KEY", KEY),
+            ("CLAUDE_MODEL", "a"),
+            ("CLAUDE_FALLBACK_MODEL", "b"),
+            ("MODEL", "gemini"),
+        ];
+        let status = service(&all).unwrap().status();
         assert_eq!(
-            body["contents"][1]["parts"][0]["thoughtSignature"],
-            "sample-signature=="
+            (status.model.as_str(), status.fallback_model.as_deref()),
+            ("a", Some("b"))
         );
+    }
+
+    #[test]
+    fn missing_or_wrong_settings_are_reported() {
+        let error = |settings: &[(&str, &str)]| service(settings).err();
+        let missing = |name| Some(LlmError::MissingSetting(name));
+        assert_eq!(error(&[]), missing("GEMINI_API_KEY"));
         assert_eq!(
-            body["contents"][2],
-            json!({ "role": "user", "parts": [{ "functionResponse": {
-                "id": "call-1", "name": "search_projects", "response": { "matches": [] }
-            } }] })
+            error(&[("GEMINI_API_KEY", "  ")]),
+            missing("GEMINI_API_KEY")
         );
+        assert_eq!(error(&[("GEMINI_API_KEY", KEY)]), missing("MODEL"));
+        let no_key = [("AI_PROVIDER", "claude"), ("GEMINI_API_KEY", KEY)];
+        assert_eq!(error(&no_key), missing("ANTHROPIC_API_KEY"));
+        let other = [("AI_PROVIDER", "other")];
+        assert_eq!(error(&other), Some(LlmError::UnknownProvider));
     }
 
-    #[test]
-    fn reports_a_blocked_message() {
-        assert_eq!(
-            parse_response(200, BLOCKED),
-            Err(LlmError::NoReply("SAFETY".to_string()))
-        );
+    // Both providers over HTTP, with saved answers from a server on this computer
+
+    type Seen = Arc<Mutex<Vec<(String, HeaderMap, Value)>>>;
+
+    /// Answers with these saved responses in order, and remembers what it was sent.
+    async fn saved(provider: &str, answers: &[(u16, &'static str)]) -> (AiService, Seen) {
+        let seen = Seen::default();
+        let answers = Arc::new(Mutex::new(VecDeque::from(answers.to_vec())));
+        let router = axum::Router::new().fallback({
+            let seen = seen.clone();
+            move |uri: axum::http::Uri, headers: HeaderMap, body: String| async move {
+                let body = serde_json::from_str(&body).unwrap();
+                lock(&seen).push((uri.to_string(), headers, body));
+                let (status, answer) = lock(&answers).pop_front().expect("too many requests");
+                (axum::http::StatusCode::from_u16(status).unwrap(), answer)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let settings = [
+            ("AI_PROVIDER", provider),
+            ("GEMINI_API_KEY", KEY),
+            ("ANTHROPIC_API_KEY", KEY),
+            ("MODEL", "main"),
+            ("CLAUDE_MODEL", "main"),
+            ("FALLBACK_MODEL", "backup"),
+            ("CLAUDE_FALLBACK_MODEL", "backup"),
+        ];
+        let mut service = service(&settings).unwrap();
+        service.url = format!("http://{address}/ai");
+        service.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        service.retry_waits = [Duration::ZERO; 3];
+        (service, seen)
     }
 
-    #[test]
-    fn reports_a_wrong_key() {
-        assert_eq!(parse_response(400, WRONG_KEY), Err(LlmError::WrongKey));
-        assert_eq!(parse_response(401, "{}"), Err(LlmError::WrongKey));
-    }
-
-    #[test]
-    fn reports_a_rate_limit() {
-        assert_eq!(parse_response(429, RATE_LIMIT), Err(LlmError::RateLimit));
-    }
-
-    #[test]
-    fn reports_an_unknown_model() {
-        assert_eq!(parse_response(404, "{}"), Err(LlmError::ModelNotFound));
-    }
-
-    #[test]
-    fn shows_the_message_for_other_api_errors() {
-        assert_eq!(parse_response(400, BAD_REQUEST), Err(bad_request()));
-    }
-
-    #[test]
-    fn reports_a_busy_model() {
-        assert_eq!(parse_response(503, SERVER_ERROR), Err(LlmError::Busy));
-    }
-
-    #[test]
-    fn unreadable_json_is_an_error_not_a_crash() {
-        assert!(matches!(
-            parse_response(200, "<html>"),
-            Err(LlmError::Other(_))
-        ));
-    }
-
-    #[test]
-    fn missing_or_blank_settings_are_reported() {
-        let missing = Err(LlmError::MissingSetting("GEMINI_API_KEY"));
-
-        assert_eq!(required("GEMINI_API_KEY", None), missing);
-        assert_eq!(required("GEMINI_API_KEY", Some("  ".to_string())), missing);
-    }
-
-    #[test]
-    fn request_has_the_system_instruction_tools_and_message() {
-        let tool = Tool {
-            name: "search_projects",
-            description: "Find projects",
-            parameters: Some(json!({ "type": "object" })),
+    macro_rules! sample {
+        ($name:literal) => {
+            include_str!(concat!("../tests/fixtures/", $name, ".json"))
         };
-        let history = [
-            Message::User("I need a 2 BHK".to_string()),
-            Message::AssistantText("Which area?".to_string()),
-        ];
-        let body = request_body("Be polite", &[tool], &history);
-
-        assert_eq!(
-            body["tools"][0]["functionDeclarations"][0],
-            json!({
-                "name": "search_projects",
-                "description": "Find projects",
-                "parameters": { "type": "object" }
-            })
-        );
-
-        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "Be polite");
-        assert_eq!(body["contents"][0]["role"], "user");
-        assert_eq!(body["contents"][0]["parts"][0]["text"], "I need a 2 BHK");
-        assert_eq!(
-            body["contents"][1],
-            json!({ "role": "model", "parts": [{ "text": "Which area?" }] })
-        );
     }
+
+    struct Samples {
+        provider: &'static str,
+        reply: &'static str,
+        one_tool: &'static str,
+        several_tools: &'static str,
+        busy: (u16, &'static str),
+        rate_limit: (u16, &'static str),
+        wrong_key: (u16, &'static str),
+        no_credit: (u16, &'static str),
+    }
+
+    const SAMPLES: [Samples; 2] = [
+        Samples {
+            provider: "gemini",
+            reply: sample!("gemini/success"),
+            one_tool: sample!("gemini/function_call"),
+            several_tools: sample!("gemini/several_function_calls"),
+            busy: (503, sample!("gemini/server_error")),
+            rate_limit: (429, sample!("gemini/rate_limit")),
+            wrong_key: (400, sample!("gemini/wrong_key")),
+            no_credit: (429, sample!("gemini/no_credit")),
+        },
+        Samples {
+            provider: "claude",
+            reply: sample!("claude/success"),
+            one_tool: sample!("claude/tool_use"),
+            several_tools: sample!("claude/several_tools"),
+            busy: (529, sample!("claude/busy")),
+            rate_limit: (429, sample!("claude/rate_limit")),
+            wrong_key: (401, sample!("claude/wrong_key")),
+            no_credit: (400, sample!("claude/no_credit")),
+        },
+    ];
+
+    fn hi() -> [Message; 1] {
+        [Message::User("Hi".to_string())]
+    }
+
+    #[tokio::test]
+    async fn both_providers_give_the_same_kinds_of_replies() {
+        for samples in SAMPLES {
+            let answers = [
+                (200, samples.reply),
+                (200, samples.one_tool),
+                (200, samples.several_tools),
+            ];
+            let (ai, _) = saved(samples.provider, &answers).await;
+            let mut replies = vec![];
+            for _ in answers {
+                replies.push(ai.reply(&ask(&[], &hi())).await.unwrap());
+            }
+            let text = "Happy to help you find a home! What is your budget?";
+            assert_eq!(replies[0].text, text);
+            let names = |reply: &Reply| -> Vec<String> {
+                reply.tool_calls.iter().map(|c| c.name.clone()).collect()
+            };
+            assert!(names(&replies[0]).is_empty());
+            assert_eq!(names(&replies[1]), ["search_projects"]);
+            assert_eq!(names(&replies[2]), ["save_requirements", "get_lead"]);
+            assert_eq!(replies[2].tool_calls[0].args, json!({ "type": "Shop" }));
+            assert_eq!(replies[0].spent.model, "main");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_provider_gets_its_own_address_and_headers() {
+        for samples in SAMPLES {
+            let (ai, seen) = saved(samples.provider, &[(200, samples.reply)]).await;
+            ai.reply(&ask(&[], &hi())).await.unwrap();
+            let (path, headers, body) = lock(&seen).pop().unwrap();
+            if samples.provider == "claude" {
+                assert_eq!(path, "/ai");
+                assert_eq!(headers["x-api-key"], KEY);
+                assert_eq!(headers["anthropic-version"], "2026-10-21");
+                assert_eq!(body["model"], "main");
+            } else {
+                assert_eq!(path, "/ai/main:generateContent");
+                assert_eq!(headers["x-goog-api-key"], KEY);
+                assert!(body["model"].is_null());
+            }
+            assert_eq!(headers["content-type"], "application/json");
+            assert!(!format!("{path} {body}").contains(KEY));
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_is_tried_again_and_then_the_fallback_is_used() {
+        for samples in SAMPLES {
+            let answers = [samples.busy, (200, samples.reply)];
+            let (ai, _) = saved(samples.provider, &answers).await;
+            assert!(ai.reply(&ask(&[], &hi())).await.is_ok());
+
+            let answers = [samples.rate_limit, (200, samples.reply)];
+            let (ai, seen) = saved(samples.provider, &answers).await;
+            let reply = ai.reply(&ask(&[], &hi())).await.unwrap();
+            assert_eq!(reply.spent.model, "backup"); // its own price
+            assert_eq!(lock(&seen).len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_key_or_no_credit_is_sent_once_and_shown_to_the_admin() {
+        for samples in SAMPLES {
+            for (answer, expected, words) in [
+                (samples.wrong_key, LlmError::WrongKey, "refuses the key"),
+                (samples.no_credit, LlmError::NoCredit, "no credit left"),
+            ] {
+                let (ai, seen) = saved(samples.provider, &[answer, (200, samples.reply)]).await;
+                assert_eq!(ai.status().problem_text(), None);
+
+                let result = ai.reply(&ask(&[], &hi())).await;
+                assert_eq!(result, Err(expected));
+                assert_eq!(lock(&seen).len(), 1);
+                let text = ai.status().problem_text().unwrap();
+                assert!(text.contains(words) && !text.contains(KEY), "{text}");
+
+                // It is gone after the next good reply.
+                ai.reply(&ask(&[], &hi())).await.unwrap();
+                assert_eq!(ai.status().problem_text(), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_after_the_deadline() {
+        let (ai, seen) = saved("claude", &[]).await;
+        let history = hi();
+        let late = Ask {
+            deadline: Instant::now(),
+            ..ask(&[], &history)
+        };
+        assert_eq!(ai.reply(&late).await, Err(LlmError::Timeout));
+        assert!(lock(&seen).is_empty());
+    }
+
+    // Retries, without a network
 
     fn bad_request() -> LlmError {
         LlmError::Api {
@@ -560,38 +756,48 @@ mod tests {
         }
     }
 
-    /// The saved error, typed to fit the String answers `run_fake` uses.
-    fn saved_error(status: u16, body: &str) -> Result<String, LlmError> {
-        parse_response(status, body).map(|reply| reply.text)
-    }
-
     fn hello() -> Result<String, LlmError> {
         Ok("Hello".to_string())
     }
 
-    /// Runs `with_retries` against a list of fake answers.
+    type Fake = (Result<String, LlmError>, Vec<String>, Vec<u64>);
+
+    /// Runs `with_retries` against a list of fake answers, without using any time.
     /// Returns the final result, the models called and the seconds waited.
-    async fn run_fake(
+    async fn run_fake(fallback: Option<&str>, answers: Vec<Result<String, LlmError>>) -> Fake {
+        run_timed(fallback, answers, Duration::ZERO).await.0
+    }
+
+    /// The same if every busy or late answer takes `each`. Also returns the time it all took.
+    async fn run_timed(
         fallback: Option<&str>,
         answers: Vec<Result<String, LlmError>>,
-    ) -> (Result<String, LlmError>, Vec<String>, Vec<u64>) {
+        each: Duration,
+    ) -> (Fake, Duration) {
         let answers = RefCell::new(answers.into_iter());
         let calls = RefCell::new(Vec::new());
         let waits = RefCell::new(Vec::new());
+        let used = Cell::new(Duration::ZERO);
 
         let result = with_retries(
             "main",
             fallback,
-            async |model: String| {
+            RETRY_WAITS,
+            || TIME_FOR_A_REPLY.saturating_sub(used.get()),
+            async |model: String, timeout: Duration| {
                 calls.borrow_mut().push(model);
+                used.set(used.get() + each.min(timeout));
                 answers.borrow_mut().next().expect("too many requests")
             },
-            async |wait: Duration| waits.borrow_mut().push(wait.as_secs()),
+            async |wait: Duration| {
+                used.set(used.get() + wait);
+                waits.borrow_mut().push(wait.as_secs());
+            },
         )
         .await;
 
         assert!(answers.into_inner().next().is_none(), "too few requests");
-        (result, calls.into_inner(), waits.into_inner())
+        ((result, calls.into_inner(), waits.into_inner()), used.get())
     }
 
     #[tokio::test]
@@ -647,19 +853,40 @@ mod tests {
 
     #[tokio::test]
     async fn does_not_retry_other_errors() {
-        for (status, body) in [(400, WRONG_KEY), (400, BAD_REQUEST)] {
-            let answers = vec![saved_error(status, body)];
-            let (result, calls, waits) = run_fake(Some("backup"), answers).await;
+        for error in [LlmError::WrongKey, LlmError::NoCredit, bad_request()] {
+            let (result, calls, waits) = run_fake(Some("backup"), vec![Err(error.clone())]).await;
 
-            assert_eq!(result, saved_error(status, body));
+            assert_eq!(result, Err(error));
             assert_eq!(calls, ["main"]);
             assert!(waits.is_empty());
         }
     }
 
     #[tokio::test]
+    async fn everything_together_takes_less_than_30_seconds() {
+        let limit = Duration::from_secs(30);
+        // The slowest case: no answer at all.
+        let answers = vec![Err(LlmError::Timeout), Err(LlmError::Timeout)];
+        let (fake, used) = run_timed(Some("backup"), answers, Duration::from_secs(60)).await;
+        assert_eq!(fake.0, Err(LlmError::Timeout));
+        assert!(used < limit, "{used:?}");
+
+        // Slow and busy: there are fewer retries, but the fallback still gets its try.
+        let answers = vec![
+            Err(LlmError::Busy),
+            Err(LlmError::Busy),
+            Err(LlmError::Busy),
+            hello(),
+        ];
+        let (fake, used) = run_timed(Some("backup"), answers, Duration::from_secs(6)).await;
+        assert_eq!(fake.0, hello());
+        assert_eq!(fake.1, ["main", "main", "main", "backup"]);
+        assert!(used < limit, "{used:?}");
+    }
+
+    #[tokio::test]
     async fn a_rate_limit_uses_the_fallback_straight_away() {
-        let answers = vec![saved_error(429, RATE_LIMIT), hello()];
+        let answers = vec![Err(LlmError::RateLimit), hello()];
         let (result, calls, waits) = run_fake(Some("backup"), answers).await;
 
         assert_eq!(result, hello());

@@ -10,6 +10,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 use sqlx::{FromRow, SqliteConnection, SqlitePool};
 
 use super::{SqliteStore, unless_duplicate};
+use crate::llm::{Spent, Tokens};
 use crate::settings::Settings;
 use crate::store::{FIRST_BUILDER_ID, StoreError};
 use crate::users::Role;
@@ -403,9 +404,62 @@ impl SqliteStore {
         .await?;
         Ok(())
     }
+
+    /// Adds what one reply used to this month.
+    pub async fn count_ai_tokens(
+        &self,
+        now: NaiveDateTime,
+        spent: &Spent,
+    ) -> Result<(), StoreError> {
+        let tokens = spent.tokens;
+        sqlx::query(
+            "INSERT INTO ai_tokens
+                 (builder_id, month, model, input, cache_write, cache_read, output)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (builder_id, month, model) DO UPDATE SET
+                 input = input + excluded.input,
+                 cache_write = cache_write + excluded.cache_write,
+                 cache_read = cache_read + excluded.cache_read,
+                 output = output + excluded.output",
+        )
+        .bind(self.builder_id)
+        .bind(month(now))
+        .bind(&spent.model)
+        .bind(tokens.input as i64)
+        .bind(tokens.cache_write as i64)
+        .bind(tokens.cache_read as i64)
+        .bind(tokens.output as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// This month's tokens, one entry for each model.
+    pub async fn ai_tokens(&self, now: NaiveDateTime) -> Result<Vec<Spent>, StoreError> {
+        let rows: Vec<(String, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT model, input, cache_write, cache_read, output FROM ai_tokens
+             WHERE builder_id = ? AND month = ? ORDER BY model",
+        )
+        .bind(self.builder_id)
+        .bind(month(now))
+        .fetch_all(&self.pool)
+        .await?;
+        let spent = rows
+            .into_iter()
+            .map(|(model, input, cache_write, cache_read, output)| Spent {
+                model,
+                tokens: Tokens {
+                    input: input as u64,
+                    cache_write: cache_write as u64,
+                    cache_read: cache_read as u64,
+                    output: output as u64,
+                },
+            });
+        Ok(spent.collect())
+    }
 }
 
-fn month(now: NaiveDateTime) -> String {
+pub fn month(now: NaiveDateTime) -> String {
     now.format("%Y-%m").to_string()
 }
 

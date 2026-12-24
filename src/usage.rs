@@ -1,12 +1,12 @@
-//! Counts every AI call for a builder, and keeps one busy builder from using all of the
-//! AI service at once.
+//! Counts every AI call and its tokens for a builder, and keeps one busy builder from using
+//! all of the AI service at once.
 
 use std::sync::Arc;
 
 use chrono::NaiveDateTime;
 use tokio::sync::Semaphore;
 
-use crate::llm::{ChatModel, LlmError, Message, Reply, Tool};
+use crate::llm::{AiStatus, Ask, ChatModel, LlmError, Reply};
 use crate::sqlite::SqliteStore;
 
 /// More calls than this wait for their turn, behind the same builder's other calls.
@@ -33,18 +33,27 @@ impl<M> Counted<M> {
 }
 
 impl<M: ChatModel> ChatModel for Counted<M> {
-    async fn reply(
-        &self,
-        system: &str,
-        tools: &[Tool],
-        history: &[Message],
-    ) -> Result<Reply, LlmError> {
-        let _place = self.places.acquire().await;
+    async fn reply(&self, ask: &Ask<'_>) -> Result<Reply, LlmError> {
+        // Waiting for a turn is a part of the time that the buyer waits.
+        let turn = tokio::time::timeout_at(ask.deadline.into(), self.places.acquire());
+        let _place = turn.await.map_err(|_| LlmError::Timeout)?;
         // Counted before the call, because a call that fails may cost something too.
         self.store
             .count_ai_call((self.clock)())
             .await
             .map_err(|error| LlmError::Other(error.to_string()))?;
-        self.model.reply(system, tools, history).await
+        let result = self.model.reply(ask).await;
+        if let Ok(Reply { spent, .. }) | Err(LlmError::NoReply { spent, .. }) = &result {
+            // The buyer still gets the reply if only counting it failed.
+            let counted = self.store.count_ai_tokens((self.clock)(), spent).await;
+            if let Err(error) = counted {
+                eprintln!("Could not count the AI's tokens. {error}");
+            }
+        }
+        result
+    }
+
+    fn status(&self) -> AiStatus {
+        self.model.status()
     }
 }

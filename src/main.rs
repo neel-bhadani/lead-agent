@@ -1,12 +1,16 @@
 mod address;
 mod admin_page;
 mod agent;
+mod api;
+#[cfg(test)]
+mod api_tests;
 #[cfg(test)]
 mod campaign_tests;
 mod campaigns;
 mod campaigns_page;
 mod cards;
 mod chat;
+mod choice;
 mod connection_page;
 mod connector;
 mod crm;
@@ -16,6 +20,7 @@ mod end_to_end;
 mod fake_crm;
 mod features_page;
 mod form;
+mod frontend;
 mod import;
 mod import_page;
 #[cfg(test)]
@@ -23,6 +28,7 @@ mod isolation;
 mod llm;
 mod login_page;
 mod money;
+mod prices;
 #[cfg(test)]
 mod project_tests;
 mod projects;
@@ -41,10 +47,13 @@ mod usage;
 mod users;
 mod users_page;
 mod web;
+mod when;
+mod words;
 
 use std::error::Error;
 use std::io::{self, Write};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
 
 use chrono::{FixedOffset, NaiveDateTime, Utc};
@@ -53,7 +62,8 @@ use agent::Agent;
 use connector::{Connector, CrmAccess};
 use crm::Crm;
 use fake_crm::FakeCrm;
-use llm::Gemini;
+use frontend::Frontend;
+use llm::{AiService, ChatModel};
 use secrets::MasterKey;
 use sqlite::{Database, NewUser};
 use store::{FAKE_LEAD_ID, FIRST_BUILDER_ID, LeadStore, SettingsStore};
@@ -216,7 +226,7 @@ async fn prepare() -> Result<(Database, CrmAccess), Box<dyn Error>> {
 
 /// The terminal chat is always a buyer of the first builder, Demo Homes.
 async fn chat() -> Result<(), Box<dyn Error>> {
-    let model = Gemini::from_env()?;
+    let model = AiService::from_env()?;
     let (database, access) = prepare().await?;
     let store = database.builder(FIRST_BUILDER_ID);
     let model = Counted::new(model, store.clone(), india_now);
@@ -266,7 +276,8 @@ async fn chat() -> Result<(), Box<dyn Error>> {
 }
 
 async fn serve_web() -> Result<(), Box<dyn Error>> {
-    let model = Gemini::from_env()?;
+    let model = AiService::from_env()?;
+    let ai = model.status();
     let (database, access) = prepare().await?;
     let no_master_key = access.master_key.is_none();
     let dev_mode = access.client.dev_mode();
@@ -274,7 +285,15 @@ async fn serve_web() -> Result<(), Box<dyn Error>> {
     let builders = database.builders().await?;
 
     let public_url = address::public_url(&setting("PUBLIC_URL", "http://localhost:3000"))?;
-    let app = App::new(database, model, access, india_now, public_url);
+    let app = App::new(
+        database,
+        model,
+        access,
+        india_now,
+        public_url,
+        Frontend::load(Path::new(frontend::FOLDER)),
+    );
+    let has_frontend = app.frontend.is_built();
     let router = web::router(app.clone());
     let listener = tokio::net::TcpListener::bind(WEB_ADDRESS)
         .await
@@ -287,6 +306,11 @@ async fn serve_web() -> Result<(), Box<dyn Error>> {
         );
     }
     println!("Log in: http://localhost:3000/login");
+    println!("AI: {}, model {}", ai.provider.name(), ai.model);
+    if !has_frontend {
+        println!("The new pages are not built, so the old ones are shown. Build them with:");
+        println!("  npm --prefix frontend ci && npm --prefix frontend run build");
+    }
     if !has_admin {
         println!("Nobody can add builders yet. Run: cargo run -- create-admin");
     }

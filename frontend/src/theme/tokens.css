@@ -1,0 +1,39 @@
+/* All colours, sizes and fonts of the React pages. Other files only use these names,
+   also the drawing in src/sky. */
+
+@font-face {
+  font-family: 'Anek Latin';
+  src: url('@fontsource-variable/anek-latin/files/anek-latin-latin-wght-normal.woff2') format('woff2');
+  font-weight: 100 800;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: dark;
+
+  /* The theme */
+  --night: #04101a;
+  --surface: #0e2a33;
+  /* Only for the main button and good status */
+  --aurora: #3fe0a0;
+  --violet: #8a7cff;
+  --danger: #ff6b5e;
+  --text: #eaf6f2;
+  --muted: #a9c4c0;
+
+  /* Made from the theme */
+  --raised: color-mix(in srgb, var(--surface) 88%, var(--text));
+  --line: color-mix(in srgb, var(--muted) 24%, transparent);
+  /* Edges of inputs and buttons need more contrast than a simple line */
+  --edge: color-mix(in srgb, var(--muted) 72%, var(--night));
+  --aurora-light: color-mix(in srgb, var(--aurora) 82%, white);
+  --city-glow: #14424c;
+  --city-far: #0c2935;
+  --city-near: #020a10;
+
+  --font: 'Anek Latin', system-ui, 'Segoe UI', Roboto, 'Noto Sans', sans-serif;
+  --radius: 10px;
+  --radius-large: 16px;
+  /* The smallest size that is easy to touch */
+  --touch: 46px;
+}

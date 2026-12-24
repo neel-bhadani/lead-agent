@@ -1,0 +1,24 @@
+{
+  "id": "msg_sample_2",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-haiku-5-5",
+  "content": [
+    { "type": "thinking", "thinking": "", "signature": "sample-signature-2==" },
+    { "type": "text", "text": "Let me look." },
+    {
+      "type": "tool_use",
+      "id": "toolu_sample_1",
+      "name": "search_projects",
+      "input": { "area": "Baner", "bhk": 2, "budget": "90 lakh" }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 720,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 4200,
+    "output_tokens": 95
+  }
+}

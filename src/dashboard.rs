@@ -497,7 +497,7 @@ pub async fn login<M: WebModel>(
 ) -> Result<Login, Box<Response>> {
     let visitor = match visitor(&app.database, cookies, (app.clock)()).await {
         Ok(Some(visitor)) => visitor,
-        Ok(None) => return Err(Box::new(please_log_in())),
+        Ok(None) => return Err(Box::new(please_log_in(app))),
         Err(error) => return Err(Box::new(problem(&error))),
     };
     if visitor.user.must_change {

@@ -1,0 +1,37 @@
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { brotliCompressSync } from 'node:zlib'
+import react from '@vitejs/plugin-react'
+import { defineConfig, type Plugin } from 'vite'
+
+/** Saves a smaller copy (.br) next to each script and stylesheet. axum sends that one. */
+function brotli(): Plugin {
+  return {
+    name: 'brotli',
+    apply: 'build',
+    writeBundle({ dir }) {
+      const folder = join(dir!, 'assets')
+      for (const name of readdirSync(folder)) {
+        if (!/\.(js|css|svg)$/.test(name)) continue
+        const file = join(folder, name)
+        writeFileSync(`${file}.br`, brotliCompressSync(readFileSync(file)))
+      }
+    },
+  }
+}
+
+export default defineConfig({
+  plugins: [react(), brotli()],
+  build: {
+    // The security headers allow only files, no data: addresses.
+    assetsInlineLimit: 0,
+    modulePreload: { polyfill: false },
+  },
+  server: {
+    // While developing, Vite shows the React pages and axum does the rest.
+    proxy: {
+      '^/(api|c|dashboard|admin|logout)(/|\\?|$)': 'http://127.0.0.1:3000',
+      '^/(brand|style|chat|dashboard)\\.(css|js)$': 'http://127.0.0.1:3000',
+    },
+  },
+})

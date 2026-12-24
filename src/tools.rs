@@ -1,10 +1,11 @@
 //! The tools the AI may ask for. The rules live here, in code, so a mistake by
 //! the AI can't book a wrong visit or touch another lead.
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{NaiveDate, NaiveDateTime};
 use serde_json::{Value, json};
 
 use crate::cards::Card;
+use crate::choice;
 use crate::llm::{Tool, ToolCall, ToolResult};
 use crate::money::parse_budget;
 use crate::projects::{
@@ -13,15 +14,18 @@ use crate::projects::{
 };
 use crate::settings::{Settings, is_forbidden};
 use crate::store::{
-    Answer, Booking, Contact, Lead, LeadStore, NewAlert, PropertyList, Requirements, SettingsStore,
-    StoreError, Visit, VisitState,
+    Answer, Booking, ChatMessage, Contact, Lead, LeadStore, NewAlert, NewMessage, PropertyList,
+    Requirements, Sender, SettingsStore, StoreError, Visit, VisitState,
 };
+use crate::when::{Said, date_from, time_from};
 
 const MAX_BHK: u64 = 10;
 /// Projects shown at once by list_projects.
 const LIST_SIZE: usize = 5;
 /// After this many buyer messages without a match, offer a call.
 const SEARCHES_BEFORE_CALL: u32 = 2;
+/// Where we look for what the buyer chose, and for the date and time of a visit.
+const RECENT_MESSAGES: u32 = 20;
 const MAX_NAME_CHARS: usize = 100;
 const MAX_ANSWER_CHARS: usize = 300;
 /// A shorter part of a name could mean almost any project.
@@ -29,6 +33,9 @@ const MIN_NAME_PART: usize = 4;
 /// Also used for Hidden projects, so the AI can't tell that they exist.
 const NO_SUCH_PROJECT: &str =
     "There is no project with that name. Use an exact name from search_projects.";
+/// After showing what we have for the type that the buyer named.
+const ASK_ONE: &str = "First say what we have. Then ask at most one short question, for \
+    example which one they like or which area they want.";
 /// Words that make a message a question or show doubt, in English, Hindi and Hindi
 /// in English letters. Then we never book, even if the AI wants to. A wrong guess here
 /// only means that the buyer is asked again.
@@ -132,10 +139,10 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             "search_projects" => self.search(&call.args).await,
             "list_projects" => self.list_projects(&call.args).await,
             "get_project" => self.get_project(&call.args).await,
-            "save_requirements" => self.save_requirements(&call.args).await,
+            "save_requirements" => self.save_requirements(&call.args, buyer_text).await,
             "save_contact" => self.save_contact(&call.args).await,
             "save_answer" => self.save_answer(&call.args).await,
-            "propose_site_visit" => self.propose_site_visit(&call.args, now).await,
+            "propose_site_visit" => self.propose_site_visit(&call.args, now, buyer_text).await,
             "book_site_visit" => self.book_site_visit(now, buyer_text).await,
             "alert_human" => self.alert_human(&call.args, now).await,
             _ => Err("There is no tool with that name.".to_string()),
@@ -176,18 +183,24 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
 
     async fn search(&self, args: &Value) -> Result<Success, String> {
         let kind = optional(&args["type"], parse_kind)?;
-        let area = parse_area(&args["area"])?;
+        let area = optional(&args["area"], parse_area)?;
         let bhk = optional(&args["bhk"], parse_bhk)?;
-        let max_price = budget(&args["budget"])?;
+        let max_price = optional(&args["budget"], budget)?;
         // Shops, offices and plots have no BHK, so a saved one doesn't count for them.
         let bhk = bhk.filter(|_| kind.is_none_or(|kind| kind.has_bhk()));
-        if bhk.is_none() && kind.is_none_or(|kind| kind.has_bhk()) {
-            return Err(
-                "Ask the buyer for the type of property. For a home, such as a flat, house or \
-                 villa, bhk is needed too."
-                    .to_string(),
-            );
+        if kind.is_none() && bhk.is_none() {
+            return Err("Ask the buyer which type of property they want.".to_string());
         }
+        let (Some(area), Some(max_price)) = (area.clone(), max_price) else {
+            // Something to look at first, and only then a question.
+            let known = Requirements {
+                kind,
+                area,
+                bhk,
+                budget: None,
+            };
+            return self.show_first(&known).await;
+        };
         let fields = self.store.custom_fields().await.map_err(database_error)?;
         let search = Search {
             kind,
@@ -221,6 +234,24 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
                 .collect(),
             output: json!({ "matches": matches.iter().map(project_json).collect::<Vec<_>>() }),
         })
+    }
+
+    /// What fits the details that the buyer has given so far. They see it before they are
+    /// asked for the rest.
+    async fn show_first(&self, wants: &Requirements) -> Result<Success, String> {
+        let kind = wants.kind;
+        let filter = json!({
+            "type": kind.map(|kind| kind.name()),
+            "area": wants.area,
+            "bhk": wants.bhk.filter(|_| kind.is_none_or(|kind| kind.has_bhk())),
+        });
+        let mut shown = self.list_projects(&filter).await?;
+        let found = !shown.cards.is_empty();
+        if found {
+            let next = shown.output["next_step"].as_str().unwrap_or_default();
+            shown.output["next_step"] = json!(format!("{next} {ASK_ONE}"));
+        }
+        Ok(shown)
     }
 
     /// Every project with something for sale, some at a time. The buyer may limit it.
@@ -391,7 +422,7 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .map_err(database_error)
     }
 
-    async fn save_requirements(&self, args: &Value) -> Result<Success, String> {
+    async fn save_requirements(&self, args: &Value, buyer_text: &str) -> Result<Success, String> {
         // Check everything first, so one wrong field means nothing is saved.
         let kind = optional(&args["type"], parse_kind)?;
         let area = optional(&args["area"], parse_area)?;
@@ -414,6 +445,24 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             .save_requirements(self.lead_id, &wants)
             .await
             .map_err(database_error)?;
+
+        // A buyer who names a type sees what we have, whatever the AI wants to ask first.
+        let named = kind.is_some_and(|kind| choice::kinds_said(buyer_text).contains(&kind));
+        if named && (wants.area.is_none() || wants.budget.is_none()) {
+            // Only what they say now, because the rest may be about something else.
+            let said = Requirements {
+                kind,
+                area: optional(&args["area"], parse_area)?,
+                bhk,
+                budget: None,
+            };
+            let shown = self.show_first(&said).await?;
+            return Ok(Success {
+                note: format!("saved, {}", shown.note),
+                output: json!({ "saved_requirements": wants, "we_have": shown.output }),
+                cards: shown.cards,
+            });
+        }
 
         Ok(Success::new(
             "saved",
@@ -470,23 +519,85 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
         Ok(Success::new("saved", json!({ "saved_answer": answer })))
     }
 
-    /// Checks the details and saves them for the buyer to confirm. Books nothing.
+    /// The recent chat, with the message that is being answered as the last one.
+    async fn recent_chat(
+        &self,
+        now: NaiveDateTime,
+        buyer_text: &str,
+    ) -> Result<Vec<ChatMessage>, String> {
+        let messages = self.store.recent_messages(self.lead_id, RECENT_MESSAGES);
+        let mut messages = messages.await.map_err(database_error)?;
+        let is_it = |m: &ChatMessage| {
+            m.message.sender == Sender::Buyer && m.message.text.trim() == buyer_text.trim()
+        };
+        if !messages.last().is_some_and(is_it) {
+            messages.push(ChatMessage {
+                id: 0,
+                message: NewMessage {
+                    sender: Sender::Buyer,
+                    text: buyer_text.to_string(),
+                    sent_at: now,
+                    client_id: None,
+                    reply_to: None,
+                    cards: vec![],
+                },
+            });
+        }
+        Ok(messages)
+    }
+
+    /// Checks the details and saves them for the buyer to confirm. Books nothing. The
+    /// project, the unit type, the date and the time must all be the buyer's choice.
     async fn propose_site_visit(
         &self,
         args: &Value,
         now: NaiveDateTime,
+        buyer_text: &str,
     ) -> Result<Success, String> {
         let all = self.projects().await?;
         let project = find_project(args, &all).ok_or(NO_SUCH_PROJECT)?;
-        let unit = unit_to_visit(project, args["unit_type"].as_str().unwrap_or_default())?;
-        let date = args["date"]
-            .as_str()
-            .and_then(|text| NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok())
-            .ok_or("date must look like 2026-01-31 (YYYY-MM-DD).")?;
-        let time = args["time"]
-            .as_str()
-            .and_then(|text| NaiveTime::parse_from_str(text.trim(), "%H:%M").ok())
-            .ok_or("time must look like 16:30 (24-hour HH:MM).")?;
+        let asked = args["unit_type"].as_str().unwrap_or_default();
+        let asked_for = project.find_units(asked);
+        let is_sold_out = !asked_for.is_empty() && asked_for.iter().all(|u| !u.is_available());
+        if is_sold_out || !project.is_available() {
+            unit_to_visit(project, asked)?; // says that it is sold out
+        }
+        let lead = self.lead().await.map_err(database_error)?;
+        let chat = self.recent_chat(now, buyer_text).await?;
+
+        let possible = choice::projects(&chat, &all, lead.origin.ad_project.as_deref());
+        if possible.len() != 1 || possible[0].id != project.id {
+            return Ok(not_chosen(&possible));
+        }
+        let unit = unit_to_visit(project, asked)?;
+        let possible = choice::units(&chat, project, &all);
+        if possible.len() != 1 || possible[0].id != unit.id {
+            return Err(which_unit(&possible));
+        }
+
+        let settings = self.store.settings().await.map_err(database_error)?;
+        let said: Vec<Said> = chat
+            .into_iter()
+            .filter(|m| m.message.sender == Sender::Buyer)
+            .map(|m| Said {
+                text: m.message.text,
+                on: m.message.sent_at.date(),
+            })
+            .collect();
+        let words = |name: &str| args[name].as_str().unwrap_or_default();
+        let hours = (settings.visit_from, settings.visit_to);
+        let date = date_from(words("date_words"), &said);
+        let time = time_from(words("time_words"), &said, hours);
+        let (date, time) = match (date, time) {
+            (Ok(date), Ok(time)) => (date, time),
+            (Err(date), Err(_)) => {
+                return Err(format!(
+                    "{date} The time is missing or not clear either, so ask for the day and \
+                     time together, in one question."
+                ));
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+        };
         let visit = Visit {
             project_id: project.id,
             project_name: project.name.clone(),
@@ -499,8 +610,6 @@ impl<S: LeadStore + SettingsStore> Toolbox<S> {
             list: PropertyList::Current,
         };
 
-        let lead = self.lead().await.map_err(database_error)?;
-        let settings = self.store.settings().await.map_err(database_error)?;
         check_visit(&visit, &lead, &settings, now)?;
         // The yes is the last step, so everything else must be ready before it.
         if !has_contact(&lead) {
@@ -755,10 +864,6 @@ fn unit_to_visit<'a>(project: &'a Project, asked: &str) -> Result<&'a Unit, Stri
     if let [unit] = fits[..] {
         return Ok(unit);
     }
-    let names = |units: &[&Unit]| {
-        let names: Vec<&str> = units.iter().map(|unit| unit.label.as_str()).collect();
-        names.join("; ")
-    };
     Err(
         if available.is_empty() || (fits.is_empty() && !asked_for.is_empty()) {
             "This is sold out, so there are no visits for it. Tell the buyer, and call get_project \
@@ -767,15 +872,66 @@ fn unit_to_visit<'a>(project: &'a Project, asked: &str) -> Result<&'a Unit, Stri
         } else if fits.is_empty() {
             format!(
                 "This project has no such unit type. It has: {}.",
-                names(&available)
+                labels(&available)
             )
         } else {
-            format!(
-                "Ask the buyer which one they want to see, then send its unit_type: {}.",
-                names(&fits)
-            )
+            which_unit(&fits)
         },
     )
+}
+
+fn labels(units: &[&Unit]) -> String {
+    let names: Vec<&str> = units.iter().map(|unit| unit.label.as_str()).collect();
+    names.join("; ")
+}
+
+fn which_unit(possible: &[&Unit]) -> String {
+    format!(
+        "The buyer has not chosen this unit type. Never choose for them. Ask which one they \
+         want to see, then send its unit_type: {}.",
+        labels(possible)
+    )
+}
+
+/// The AI wanted a visit to a project that the buyer didn't choose. The buyer sees the
+/// ones that fit as cards.
+fn not_chosen(possible: &[&Project]) -> Success {
+    let shown: Vec<Project> = possible
+        .iter()
+        .filter_map(|project| project.only_available())
+        .take(LIST_SIZE)
+        .collect();
+    let names: Vec<String> = shown
+        .iter()
+        .map(|project| format!("{} in {}", project.name, project.area))
+        .collect();
+    let more = possible.len() - shown.len();
+    let error = match shown.as_slice() {
+        [] => "The buyer has not chosen this project, and nothing available fits what they \
+             said. Say so and ask what they would like to see."
+            .to_string(),
+        [_] => format!(
+            "The buyer means another project: {}. Use that name, or ask if it is right.",
+            names[0]
+        ),
+        _ => format!(
+            "More than one project fits and the buyer has not chosen one. Never choose for \
+             them. They see these as cards, so ask only which one they want: {}{}.",
+            names.join("; "),
+            match more {
+                0 => String::new(),
+                more => format!("; and {more} more"),
+            }
+        ),
+    };
+    Success {
+        note: format!("not chosen, {} fit", possible.len()),
+        cards: match shown.len() {
+            1 => vec![],
+            _ => shown.iter().map(|p| Card::project(p, &[])).collect(),
+        },
+        output: json!({ "error": error }),
+    }
 }
 
 /// What to offer when a search found nothing.
@@ -1029,10 +1185,9 @@ pub fn definitions() -> Vec<Tool> {
             name: "search_projects",
             description: "Find projects in one area with unit types that start at or below a \
                 maximum price. Each project comes with only its matching unit types. If \
-                nothing matches, it returns the closest options and how they differ. Area and \
-                budget are always needed. bhk is needed for flats, houses, villas and row \
-                houses, and type for everything else, such as plots, shops and offices. Use \
-                only what the buyer told you.",
+                nothing matches, it returns the closest options and how they differ. Without \
+                an area or budget it shows what we have for the type or bhk. Send only what \
+                the buyer told you and leave out the rest.",
             parameters: Some(json!({
                 "type": "object",
                 "properties": {
@@ -1059,8 +1214,7 @@ pub fn definitions() -> Vec<Tool> {
                             "required": ["name"]
                         }
                     }
-                },
-                "required": ["area", "budget"]
+                }
             })),
         },
         Tool {
@@ -1068,7 +1222,8 @@ pub fn definitions() -> Vec<Tool> {
             description: "Show what is available, without needing any requirements: up to 5 \
                 projects with their unit types, the total number, and all areas and types we \
                 have. Limit it only by what the buyer says in this message, such as type Shop \
-                for: any shops? Use it when the buyer asks for a list, all projects or what \
+                for: any shops? Use it when the buyer names a type of property, such as: I \
+                want an individual house. Also when they ask for a list, all projects or what \
                 you have, also with spelling mistakes, or after a search that found nothing.",
             parameters: Some(json!({
                 "type": "object",
@@ -1160,8 +1315,9 @@ pub fn definitions() -> Vec<Tool> {
         Tool {
             name: "propose_site_visit",
             description: "Check a site visit and show it to the buyer to confirm. This does not \
-                book it. The buyer's name and phone must be saved first. Use it again for any \
-                change of project, unit type, date or time.",
+                book it. The buyer must have chosen the project, the unit type, the day and \
+                the time in their own words: never fill in one of them yourself. Their name \
+                and phone must be saved first. Use it again for any change.",
             parameters: Some(json!({
                 "type": "object",
                 "properties": {
@@ -1174,13 +1330,19 @@ pub fn definitions() -> Vec<Tool> {
                         "description": "The unit_type the buyer wants to see, from a tool \
                             result. Leave it out if the buyer has not said it"
                     },
-                    "date": { "type": "string", "description": "A date after today, as YYYY-MM-DD" },
-                    "time": {
+                    "date_words": {
                         "type": "string",
-                        "description": "24-hour HH:MM, within visit_hours"
+                        "description": "The buyer's own words for the day, copied exactly \
+                            from their message and not converted or translated, e.g. \
+                            tomorrow, Saturday or 26 Dec. Leave it out if they gave none"
+                    },
+                    "time_words": {
+                        "type": "string",
+                        "description": "The buyer's own words for the time, copied exactly, \
+                            e.g. at 11 am, 4 baje or 3pm. Leave it out if they gave none"
                     }
                 },
-                "required": ["project_name", "date", "time"]
+                "required": ["project_name"]
             })),
         },
         Tool {

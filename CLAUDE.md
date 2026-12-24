@@ -84,14 +84,20 @@ The agent and tools must not know which mode is used. All data goes through inte
 # TECHNICAL NOTES
 
 ## AI model
-- We use the Google Gemini API free tier for testing, with fake data only. Google may use free tier messages to improve its products, so never send real buyer details.
-- All Gemini code lives in src/llm.rs behind the ChatModel trait, so we can switch to Claude later.
-- Settings are GEMINI_API_KEY, MODEL and the optional FALLBACK_MODEL in .env (see .env.example).
-- A 503 or a timeout is retried up to 3 times. If the model is still busy (503), FALLBACK_MODEL is tried once.
-- A 429 is never retried on the same model. FALLBACK_MODEL is tried once straight away.
-- If FALLBACK_MODEL fails too, the buyer gets the friendly message.
+- Two providers: Google Gemini and Anthropic Claude. AI_PROVIDER in .env chooses one for the whole app (blank means gemini). It is read once on start.
+- src/llm.rs has the ChatModel trait, the plain types, AiService and the retries. Only src/llm/gemini.rs and src/llm/claude.rs know the JSON of a provider. The agent, the tools, the instructions, the limits and the checks are the same for both.
+- Settings are GEMINI_API_KEY, MODEL and FALLBACK_MODEL, or ANTHROPIC_API_KEY, CLAUDE_MODEL (default claude-haiku-5-5) and CLAUDE_FALLBACK_MODEL. Fallbacks are optional. See .env.example.
+- On Gemini's free plan Google may use messages to improve its products. Use fake data only while testing, with both providers.
+- Ask has the rules (SYSTEM_INSTRUCTION) apart from the details (date, settings, lead). Claude caches the tools and rules, so never put anything about a builder, a buyer or the time into them.
+- Claude uses the Messages API over plain HTTP, version 2026-10-21. It refuses temperature, top_p and top_k. Tools only run if stop_reason is tool_use, because a cut off reply may have half a tool call.
+- Busy errors (503 for Gemini; 500, 502, 503, 504 and 529 for Claude) and timeouts are retried up to 3 times. If the model is still busy, the fallback is tried once.
+- A 429 is never retried on the same model. The fallback is tried once straight away.
+- All AI calls for one buyer message share one deadline of 28 seconds (TIME_FOR_A_REPLY), and one request takes at most 15. No try starts without at least 3 seconds left.
+- A wrong key or no credit is never retried. The buyer gets the friendly message, and only the platform admin sees the reason (AiStatus). It is kept in memory and goes away with the next good reply.
 - Each failed AI call logs the model name and status code in the terminal. Never log the key or the buyer's message there.
-- Tests use saved JSON in tests/fixtures.
+- ai_tokens has the input, cache and output tokens per builder, month and model. Each token is counted in one column only. Refused and cut off replies count too.
+- ai-prices.json has the prices and checked_on, the day they were compared with the official pages. src/prices.rs works out the estimate. A model without a price shows "Price not known", never $0. After changing the file, build again.
+- Tests use saved JSON in tests/fixtures/gemini and tests/fixtures/claude, never the real API.
 
 ## Many builders
 - Database (src/sqlite/platform.rs) is for the whole platform: builders, users, logins and totals. Database::builder(id) is the only way to get a SqliteStore, which has all data of one builder and nothing else.
@@ -104,7 +110,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - src/isolation.rs has the tests between two builders. A new route, tool or table must be added there, or a test fails.
 
 ## Users and login
-- src/users.rs has the roles, password rules and login limits. src/login_page.rs has /login, /logout, /password and the cookie __Host-login (8 hours; the database has only its hash). Passwords use Argon2.
+- src/users.rs has the roles, password rules and login limits. src/login_page.rs has the login and password rules, the old forms for /login, /logout and /password, and the cookie __Host-login (8 hours; the database has only its hash). The API in src/api.rs calls the same functions. Passwords use Argon2.
 - Every dashboard page starts with start(app, cookies, Role, ..) and every form with check_form(app, cookies, Role, csrf). Role is the lowest role that may use it: Staff for leads, visits, alerts, sales and looking at projects and campaigns, Owner for everything else and every change to a project.
 - Sales staff see all projects, or only chosen ones (Access in src/users.rs, users.all_projects and user_projects). Owners always see all. The page is /dashboard/users/{id}/projects.
 - Access is applied in one place: Start in src/dashboard.rs loads only what the person may see. A new page must take its projects, leads, visits and alerts from Start, never straight from the store. Forms check it too.
@@ -142,14 +148,14 @@ The agent and tools must not know which mode is used. All data goes through inte
 ## Limits
 - Each builder has their own limits, set by the platform admin: builders.monthly_leads for new chats and monthly_ai_calls for requests to the AI. The defaults are 200 and 5,000 (DEFAULT_MONTHLY_LEADS in src/sqlite/platform.rs).
 - AI requests are counted by Counted in src/usage.rs, with at most 5 at the same time per builder. Months are India time. The Overview warns at 80%.
-- All builders share one GEMINI_API_KEY, for testing only. Every admin page warns that a paid AI plan is needed before real builders join. Keep the warning until that is done.
+- All builders share one AI key. With Gemini, every admin page warns that a paid AI plan is needed before real builders join, because this app can't know which plan the key has. With Claude there is no such warning. Keep it that way.
 - At a limit, a chat with a message in the last 24 hours goes on. Others get the contact form at the same link, without AI. It makes a lead and a contact_form alert. leads.chat_started_at is empty for these leads, so they don't count as chats.
 - If a builder is switched off, the link shows a polite message. The builder can still log in, and the CRM queue goes on.
 
 ## Agent loop
 - src/agent.rs runs the loop: at most 5 AI calls per buyer message, then a polite message.
 - Tool inputs from the AI are always checked. Mistakes go back to the AI as {"error": "..."}.
-- The AI's full response is sent back unchanged, because Gemini needs its thought signatures.
+- During one buyer message, the AI's full response is sent back unchanged, because both providers check the signatures of their own thinking. After the final reply only its text is kept, because the details change with the next message and Claude refuses old thinking then.
 - The AI is told the date and time in India with every buyer message.
 - Every AI call gets the lead's saved data from the database, as it was when the buyer message arrived. So if the AI fails after a tool saved something, the next reply still knows.
 - If an AI call fails, that buyer message is left out of the AI's history so it can be sent again. It stays in the messages table.
@@ -167,6 +173,9 @@ The agent and tools must not know which mode is used. All data goes through inte
 
 ## Booking a visit
 - The buyer confirms once, as the last step: details, then name and phone, then the visit card, then the yes.
+- The buyer chooses the project, the unit type, the day and the time. The AI passes the buyer's own words (date_words, time_words), and Rust checks that they are in this buyer's recent messages before it uses them. The AI never sends a date.
+- src/when.rs turns such words into a date and time (English, Hindi and Hindi in English letters), counted from the day the message was written. Anything missing or unclear is refused and the AI asks. src/words.rs has the shared word search.
+- src/choice.rs works out which projects and unit types the buyer can mean. If more than one fits, the visit is refused and the cards of those are shown. If only one was shown or chosen, "this one" is enough.
 - propose_site_visit checks the project, the unit type (it must be named if the project has several), the date (from tomorrow), the builder's visit days, hours and holidays, and that a name and phone are saved. It saves one pending visit per lead. A new proposal replaces the old one. Nothing is booked.
 - book_site_visit has no inputs. It books the pending visit only if it is under 24 hours old, a reply was sent after it, the buyer wrote again after that reply, and a name and phone are saved. Settings are checked again.
 - The Confirm button never depends on the AI: Agent::handle calls Toolbox::confirm first. If the message is exactly confirm_text of the pending visit, Rust books it with the same rules and writes the reply itself. static/chat.js must send the same text. A second click gives the same reply and books nothing new.
@@ -181,7 +190,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - The same phone may be on many leads. Never look up, show or merge another lead because of a phone number.
 
 ## Web chat and dashboard
-- src/chat.rs (ChatService) handles messages for any channel: length, 10 messages per minute, one at a time, a 90 second limit and friendly errors. It knows nothing about HTTP. WhatsApp must use it too.
+- src/chat.rs (ChatService) handles messages for any channel: length, 10 messages per minute, one at a time, a 45 second safety limit and friendly errors. It knows nothing about HTTP. WhatsApp must use it too.
 - src/web.rs has the routes and cookies. src/dashboard.rs has the dashboard pages.
 - The builder name and main colour come from the settings. CSS uses var(--main) from /c/name/brand.css or /dashboard/brand.css.
 - src/cards.rs has the cards. Card::add shows each project once per reply and drops closest options when there are real results. They are built from the database, never from the AI's text, and saved with the reply. Confirm and Change send a normal buyer message.
@@ -192,8 +201,25 @@ The agent and tools must not know which mode is used. All data goes through inte
 - CSRF: every POST from another website is refused, and every form behind the login has a csrf field checked by check_form.
 - A lead's status is worked out in Status::of: Needs attention, Sold, Visit booked, Interested or New. Search and filters are in the address, so a refresh keeps them. static/dashboard.js keeps the scroll position.
 - templates/ has Askama pages (like Blade). {{ value }} is escaped. Never use the safe filter. In static/*.js always use textContent, never innerHTML.
-- The security headers block inline scripts and styles and other websites, so keep CSS and JavaScript in static/ files. No frontend framework.
+- The security headers block inline scripts and styles and other websites, so keep CSS and JavaScript of the old pages in static/ files. New pages are made with React in frontend/ (see React pages). Do not add another framework.
 - The server listens on 127.0.0.1:3000 only.
+
+## React pages
+- We are moving the frontend to React, TypeScript and Vite in frontend/, in phases. Build only the phase I ask for.
+  - Phase 1 (done): basic components, the landing page at /, login and change password.
+  - Phase 2: dashboard in dark colours with no moving background. Phase 3: buyer chat, light, with the builder's own colour. Phase 4: platform admin, then remove the old pages.
+- Every rule stays in Rust. React only shows data and sends requests. Old pages keep working until each one is replaced.
+- src/frontend.rs reads frontend/dist once on start and serves it at the same address. Without a build the old pages are shown, which is also what most Rust tests use. A new build needs a restart.
+- frontend/src/main.tsx chooses the page from the address. For a private page without a login, Rust sends the same files with a 401, so any unknown address shows the login page.
+- src/api.rs is the JSON API: /api/session, /api/login, /api/logout and /api/password. The login is only in the HttpOnly cookie. Never put it or a token in localStorage or in an answer.
+- Every request that changes something needs the header X-CSRF-Token, checked by visitor_with_csrf. The page gets the token from /api/session. Errors are {"error": "...", "field": "..."}.
+- A new API route must be in the lists in src/isolation.rs. src/api_tests.rs has the API's tests.
+- All colours, sizes and fonts are in frontend/src/theme/tokens.css. Use the names, never a colour code in another file.
+- Aurora green is only for the main button and good status. Never show status by colour alone: Badge has a shape and a word for each tone.
+- Components are in frontend/src/ui. To see them all: npm --prefix frontend run dev, then /components.html. That page is not in the build.
+- The font (Anek Latin) comes from an npm package and is served by us. Load nothing from other websites.
+- frontend/src/sky draws the aurora, stars and city. The aurora canvas is very small and scaled up. It stops when it is not visible, the tab is hidden, the visitor pauses it, or they asked for less motion. The soft shade behind the hero text keeps it readable, so measure the contrast again after changing either.
+- The landing page may only say what the app really does. No invented customers, reviews, numbers or awards.
 
 ## Settings
 - src/settings.rs has the settings, their defaults and the visit day check. They are saved as JSON in one row per builder. A new setting needs a default, so older saves still open.
@@ -218,6 +244,8 @@ The agent and tools must not know which mode is used. All data goes through inte
 - Projects, unit types and fields can't be deleted, only hidden or switched off.
 
 ### Search and replies
+- If the buyer names a property type, what we have is shown first, then at most one question is asked. save_requirements adds it as we_have if the area or budget is still unknown. search_projects needs no BHK, area or budget.
+- At most one question per reply. Only the instructions ask for this; Rust doesn't check it.
 - search_projects returns one entry and one card per project, with its matching unit types. Cards show up to 4 custom features, the ones the buyer asked for first.
 - get_project takes an optional unit type. If something is sold out it returns other_unit_types_here first (same project), then up to 3 similar_available ones from other projects.
 - Prices and budgets are exact rupees, never rounded. The AI sees them as text, such as "from ₹88.45 lakh". Our own form uses lakh, with decimals.
@@ -268,7 +296,9 @@ The agent and tools must not know which mode is used. All data goes through inte
 
 ## Commands
 - cargo run: terminal chat of Demo Homes
+- npm --prefix frontend ci && npm --prefix frontend run build: builds the React pages. Needed once, and after every change in frontend/
 - cargo run -- web: web chats and dashboard
+- npm --prefix frontend run dev: React pages with instant reload on port 5173, next to cargo run -- web
 - cargo run -- create-admin: adds a platform admin, or gives one a new password, without showing it
 - cargo run -- demo-data add: fake projects, campaigns, leads, visits and sales for Demo Homes. "demo-data remove" removes them. Add demo-villas at the end for the other builder
 - cargo run -- fake-crm: the fake CRM for testing, needs FAKE_CRM_API_KEY

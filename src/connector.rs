@@ -761,20 +761,23 @@ mod tests {
             store: store.clone(),
             lead_id: 1,
         };
+        let text = match tool {
+            "propose_site_visit" => format!("{} tomorrow at 4:30", args["project_name"]),
+            _ => "Yes".to_string(),
+        };
         let call = ToolCall {
             id: None,
             name: tool.to_string(),
             args,
         };
-        toolbox.run(call, clock(), "Yes").await.0.output
+        toolbox.run(call, clock(), &text).await.0.output
     }
 
     /// Everything up to the buyer's yes for a visit to Fake Lotus Heights.
     async fn propose(store: &Connector) {
         let contact = json!({ "name": "Asha Test", "phone": "9800000000" });
         call(store, "save_contact", contact).await;
-        let visit =
-            json!({ "project_name": "Fake Lotus Heights", "date": "2026-12-23", "time": "16:30" });
+        let visit = json!({ "project_name": "Fake Lotus Heights", "date_words": "tomorrow", "time_words": "4:30" });
         let output = call(store, "propose_site_visit", visit).await;
         assert!(output["pending_visit"].is_object(), "{output}");
         for sender in [Sender::Ai, Sender::Buyer] {
@@ -1232,8 +1235,7 @@ mod tests {
         let dir = temp_dir();
         let crm = Running::start(&dir, 0).await;
         let store = store_in(&dir).await;
-        let visit =
-            json!({ "project_name": "Demo Green Heights", "date": "2026-12-23", "time": "16:30" });
+        let visit = json!({ "project_name": "Demo Green Heights", "date_words": "tomorrow", "time_words": "4:30" });
         call(
             &store,
             "save_contact",

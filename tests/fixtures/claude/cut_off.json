@@ -1,0 +1,17 @@
+{
+  "id": "msg_sample_5",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-haiku-5-5",
+  "content": [
+    {
+      "type": "tool_use",
+      "id": "toolu_sample_1",
+      "name": "save_contact",
+      "input": { "name": "Asha" }
+    }
+  ],
+  "stop_reason": "max_tokens",
+  "stop_sequence": null,
+  "usage": { "input_tokens": 700, "cache_read_input_tokens": 4200, "output_tokens": 8000 }
+}

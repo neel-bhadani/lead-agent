@@ -13,7 +13,7 @@ mod users;
 
 pub use campaigns::{NewSale, Sale};
 pub use demo::DEMO_BUILDERS;
-pub use platform::{Builder, Database, NewUser, Usage, User};
+pub use platform::{Builder, Database, NewUser, Usage, User, month};
 pub use users::PasswordReset;
 
 use crate::projects::{

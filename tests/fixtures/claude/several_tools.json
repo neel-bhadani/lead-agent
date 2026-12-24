@@ -1,0 +1,19 @@
+{
+  "id": "msg_sample_3",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-haiku-5-5",
+  "content": [
+    { "type": "redacted_thinking", "data": "sample-data==" },
+    {
+      "type": "tool_use",
+      "id": "toolu_sample_1",
+      "name": "save_requirements",
+      "input": { "type": "Shop" }
+    },
+    { "type": "tool_use", "id": "toolu_sample_2", "name": "get_lead", "input": {} }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": { "input_tokens": 720, "cache_read_input_tokens": 4200, "output_tokens": 110 }
+}

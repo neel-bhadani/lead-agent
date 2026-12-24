@@ -1,0 +1,75 @@
+/* Button */
+.button { display: inline-flex; align-items: center; justify-content: center; gap: .55em; min-height: var(--touch); padding: .5em 1.25em; border: 1px solid var(--edge); border-radius: var(--radius); background: color-mix(in srgb, var(--night) 70%, transparent); color: var(--text); font-weight: 600; line-height: 1.2; text-decoration: none; cursor: pointer; transition: background-color .15s; }
+.button:hover { background: var(--raised); }
+.button.main { border-color: transparent; background: var(--aurora); color: var(--night); }
+.button.main:hover { background: var(--aurora-light); }
+.button.danger { border-color: var(--danger); color: var(--danger); }
+.button.danger:hover { background: color-mix(in srgb, var(--danger) 14%, var(--night)); }
+.button[aria-disabled='true'] { cursor: progress; }
+.button.wide { width: 100%; }
+
+.spinner { flex: none; width: 1.1em; height: 1.1em; border: 2px solid; border-right-color: transparent; border-radius: 50%; animation: turn .8s linear infinite; }
+@keyframes turn { to { transform: rotate(1turn); } }
+
+/* Input */
+.field { display: grid; gap: 6px; }
+.field label { font-weight: 600; }
+.field input { width: 100%; min-height: var(--touch); padding: .5em .75em; border: 1px solid var(--edge); border-radius: var(--radius); background: var(--night); }
+.field input[aria-invalid='true'] { border: 2px solid var(--danger); }
+.hint { color: var(--muted); font-size: .94rem; }
+.field-error { display: flex; gap: .45em; color: var(--danger); font-weight: 500; }
+
+/* Card */
+.card { padding: clamp(18px, 4vw, 28px); border: 1px solid var(--line); border-radius: var(--radius-large); background: var(--surface); }
+.card-title { margin-bottom: 12px; font-size: 1.3rem; }
+
+/* Table */
+.table { width: 100%; border-collapse: collapse; }
+.table caption { padding-bottom: 10px; font-size: 1.2rem; font-weight: 650; text-align: left; }
+.table th { padding: 10px 14px; border-bottom: 1px solid var(--edge); color: var(--muted); font-size: .94rem; font-weight: 500; text-align: left; }
+.table td { padding: 13px 14px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+.table .number { text-align: right; font-variant-numeric: tabular-nums; }
+/* On a phone, each row becomes a small list with its own labels. */
+@media (max-width: 640px) {
+  .table, .table caption, .table tbody, .table tr, .table td { display: block; }
+  .table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .table tr { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  .table td, .table .number { display: flex; justify-content: space-between; gap: 20px; padding: 5px 0; border: 0; text-align: right; }
+  .table td::before { content: attr(data-label); color: var(--muted); text-align: left; }
+}
+
+/* Badge: always a shape and a word, never only a colour */
+.badge { display: inline-flex; align-items: center; gap: .4em; padding: .12em .6em .1em .45em; border: 1px solid; border-radius: 6px; font-size: .94rem; font-weight: 600; white-space: nowrap; }
+.badge svg, .field-error svg, .toast svg, .state svg { flex: none; width: 1.05em; height: 1.05em; }
+.field-error svg, .toast svg { margin-top: .22em; }
+.badge.good, .toast.good svg { color: var(--aurora); }
+.badge.attention { color: color-mix(in srgb, var(--violet) 72%, var(--text)); }
+.badge.bad, .toast.bad svg, .state.bad svg { color: var(--danger); }
+.badge.neutral { color: var(--muted); }
+
+/* Dialog */
+.dialog { width: min(480px, calc(100vw - 32px)); padding: 26px; border: 1px solid var(--edge); border-radius: var(--radius-large); background: var(--surface); color: var(--text); }
+.dialog::backdrop { background: color-mix(in srgb, var(--night) 78%, transparent); }
+.dialog h2 { margin-bottom: 10px; font-size: 1.4rem; }
+.dialog-buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 24px; }
+
+/* Menu */
+.menu { position: relative; display: inline-block; }
+.menu-list { position: absolute; z-index: 10; top: calc(100% + 6px); right: 0; min-width: 210px; padding: 6px; border: 1px solid var(--edge); border-radius: var(--radius); background: var(--raised); box-shadow: 0 14px 34px rgb(0 0 0 / .45); }
+.menu-list button { display: block; width: 100%; min-height: var(--touch); padding: .4em .8em; border: 0; border-radius: 7px; background: none; text-align: left; cursor: pointer; }
+.menu-list button:hover, .menu-list button:focus-visible { background: color-mix(in srgb, var(--raised) 84%, var(--text)); }
+.menu-list button:focus-visible { outline-offset: -3px; }
+
+/* Toast */
+.toasts { position: fixed; z-index: 20; right: 16px; bottom: 16px; left: 16px; display: grid; justify-items: end; gap: 10px; pointer-events: none; }
+.toast { display: flex; align-items: flex-start; gap: 10px; max-width: 420px; padding: 10px 10px 10px 16px; border: 1px solid var(--edge); border-radius: var(--radius); background: var(--raised); box-shadow: 0 14px 34px rgb(0 0 0 / .45); pointer-events: auto; }
+.toast p { padding-top: 2px; }
+.toast button { min-height: 32px; padding: 0 10px; border: 0; background: none; font-weight: 600; text-decoration: underline; cursor: pointer; }
+
+/* Loading, empty and error */
+.state { display: grid; justify-items: center; gap: 12px; padding: 40px 20px; text-align: center; }
+.state p { max-width: 44ch; color: var(--muted); }
+.state h2 { font-size: 1.25rem; }
+.state > svg { width: 28px; height: 28px; }
+.state .button { margin-top: 6px; }
+.state .spinner { width: 28px; height: 28px; border-width: 3px; color: var(--muted); }

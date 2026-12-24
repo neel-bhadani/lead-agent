@@ -16,7 +16,7 @@ use crate::chat::testing::fixed_time;
 use crate::connector::testing::access;
 use crate::connector::{ConnectionStore, Connector, KeyChange};
 use crate::fake_crm::testing::{FINE, KEY, Running, connection};
-use crate::llm::ToolCall;
+use crate::llm::{AiStatus, LlmError, Provider, ToolCall};
 use crate::sqlite::SqliteStore;
 use crate::sqlite::testing::{database_in, temp_dir};
 use crate::store::{
@@ -136,6 +136,9 @@ impl Two {
                  created_at)
              SELECT 2, 2, p.id, p.id, '2026-12-22', 77712300, u.id, '2026-12-22T14:00:00'
              FROM projects p, users u WHERE p.name = 'Demo Hillside Villa' AND u.builder_id = 2",
+            "INSERT INTO ai_tokens
+                 (builder_id, month, model, input, cache_write, cache_read, output)
+             VALUES (2, '2026-12', 'villa-model', 777, 0, 0, 0)",
             "INSERT INTO lead_projects (lead_id, project_id, builder_id)
              SELECT 2, id, 2 FROM projects WHERE name = 'Demo Hillside Villa'",
             "INSERT INTO users (id, builder_id, role, name, email, password_hash, all_projects)
@@ -267,8 +270,9 @@ fn assert_no_secrets(text: &str, place: &str) {
 
 // Every page and form
 
-const PUBLIC: [&str; 7] = [
+const PUBLIC: [&str; 8] = [
     "/",
+    "/assets/{name}",
     "/brand.css",
     "/style.css",
     "/chat.css",
@@ -283,7 +287,15 @@ const BUYER: [&str; 5] = [
     "/c/{slug}/messages",
     "/c/{slug}/contact",
 ];
-const ACCOUNT: [&str; 3] = ["/login", "/logout", "/password"];
+const ACCOUNT: [&str; 7] = [
+    "/login",
+    "/logout",
+    "/password",
+    "/api/session",
+    "/api/login",
+    "/api/logout",
+    "/api/password",
+];
 /// The method, the route, and the lowest role that may use it.
 const DASHBOARD: [(&str, &str, Role); 46] = [
     ("POST", "/dashboard/leads/{id}/sale", Role::Staff),
@@ -426,8 +438,9 @@ fn the_lists_above_have_every_route() {
     let get = |method: &&str| *method == "POST";
     let listed = DASHBOARD.iter().filter(|(m, ..)| get(m)).count()
         + ADMIN_ROUTES.iter().filter(|(m, _)| get(m)).count();
-    // /session, /messages, /contact, /login, /logout and /password have their own tests.
-    assert_eq!(forms, listed + 6);
+    // /session, /messages, /contact, /login, /logout and /password have their own tests,
+    // and so have the last three in the API (src/api_tests.rs).
+    assert_eq!(forms, listed + 9);
 }
 
 #[tokio::test]
@@ -571,8 +584,8 @@ async fn no_ai_tool_reaches_another_builder() {
     let before = two.everything_of_villas().await;
     let homes = Connector::new(two.site.store.clone(), access(), fixed_time);
     let villa = json!({ "project_name": "Demo Hillside Villa" });
-    let visit = json!({ "project_name": "Demo Hillside Villa", "date": "2026-12-24",
-        "time": "11:00" });
+    let visit = json!({ "project_name": "Demo Hillside Villa", "date_words": "Thursday",
+        "time_words": "11 am" });
     let wants = json!({ "area": "Bavdhan", "type": "Villa", "bhk": 4,
         "budget": "4 crore" });
 
@@ -1075,14 +1088,16 @@ async fn book(store: &Connector, project: &str) -> VisitState {
             name: name.to_string(),
             args,
         };
-        toolbox.run(call, fixed_time(), "Yes").await.0.output
+        let text = format!("{project} on Thursday at 11 am");
+        toolbox.run(call, fixed_time(), &text).await.0.output
     };
     run(
         "save_contact",
         json!({ "name": "Asha Test", "phone": "9800000000" }),
     )
     .await;
-    let visit = json!({ "project_name": project, "date": "2026-12-24", "time": "11:00" });
+    let visit = json!({ "project_name": project, "date_words": "Thursday",
+        "time_words": "11 am" });
     let proposed = run("propose_site_visit", visit).await;
     assert!(proposed["error"].is_null(), "{proposed}");
     for sender in [crate::store::Sender::Ai, crate::store::Sender::Buyer] {
@@ -1485,6 +1500,54 @@ async fn new_builders_get_the_default_limits_and_the_admin_is_warned_about_the_a
     for path in ["/admin", "/admin/builders/2"] {
         let page = site.get(path, &admin).await.body;
         assert!(page.contains("a paid AI plan is needed before real builders join"));
+    }
+}
+
+#[tokio::test]
+async fn the_admin_sees_the_provider_the_cost_and_ai_problems_but_builders_do_not() {
+    let two = Two::start().await;
+    let site = &two.site;
+    let buyer = site.new_visitor().await;
+    site.say(&buyer, "Hello").await;
+    site.say(&buyer, "Hello again").await;
+    *lock(&site.ai.status) = AiStatus {
+        provider: Provider::Claude,
+        model: "claude-haiku-5-5".to_string(),
+        fallback_model: None,
+        problem: Some(LlmError::NoCredit),
+    };
+
+    let admin = two.log_in(ADMIN).await;
+    let page = site.get("/admin", &admin).await.body;
+    assert!(page.contains("Anthropic Claude") && page.contains("claude-haiku-5-5"));
+    assert!(page.contains("no credit left"));
+    // This warning is only about Google's free plan.
+    assert!(!page.contains("free plan") && !page.contains("paid AI plan"));
+    assert!(page.contains("23 December 2026")); // when the prices were checked
+
+    // Two replies with 1,000 new, 4,000 cached and 100 output tokens each.
+    let page = site.get("/admin/builders/1", &admin).await.body;
+    for text in [">2,000<", ">8,000<", ">200<", "$0.0004", "no credit left"] {
+        assert!(page.contains(text), "{text}");
+    }
+    assert!(!page.contains("villa-model"));
+    // The other builder has only its own tokens. An unknown price is not shown as free.
+    let page = site.get("/admin/builders/2", &admin).await.body;
+    assert!(page.contains(">777<") && page.contains("Price not known"));
+    assert!(!page.contains(">2,000<"));
+
+    // Requests without counted tokens are not shown as free.
+    let deleted = sqlx::query("DELETE FROM ai_tokens").execute(two.villas.pool());
+    deleted.await.unwrap();
+    let page = site.get("/admin/builders/1", &admin).await.body;
+    assert!(page.contains("No tokens counted yet"));
+    let page = site.get("/admin", &admin).await.body;
+    assert!(page.contains(">No tokens counted<"));
+
+    let owner = two.log_in(OWNER).await;
+    for path in ["/dashboard", "/dashboard/settings"] {
+        let page = site.get(path, &owner).await.body;
+        assert!(!page.contains("no credit") && !page.contains("Claude"));
     }
 }
 

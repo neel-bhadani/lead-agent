@@ -1,0 +1,30 @@
+{
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "functionCall": {
+              "id": "call-1",
+              "name": "save_requirements",
+              "args": { "type": "Shop" }
+            },
+            "thoughtSignature": "sample-signature=="
+          },
+          { "functionCall": { "id": "call-2", "name": "get_lead", "args": {} } }
+        ]
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 5000,
+    "cachedContentTokenCount": 4000,
+    "candidatesTokenCount": 40,
+    "thoughtsTokenCount": 60,
+    "totalTokenCount": 5100
+  },
+  "modelVersion": "sample-model"
+}

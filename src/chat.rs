@@ -17,8 +17,8 @@ pub const MAX_MESSAGE_CHARS: usize = 1000;
 const MAX_CLIENT_ID_CHARS: usize = 200;
 const MAX_MESSAGES_PER_MINUTE: usize = 10;
 const MINUTE: Duration = Duration::from_secs(60);
-/// Stops one stuck AI call from blocking a buyer for many minutes.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
+/// Only a safety net: the AI has its own, shorter limit (TIME_FOR_A_REPLY in src/llm.rs).
+const REPLY_TIMEOUT: Duration = Duration::from_secs(45);
 /// How many earlier messages a buyer sees when they open the chat again.
 const MESSAGES_TO_SHOW: u32 = 50;
 
@@ -254,7 +254,7 @@ async fn answer<M: ChatModel, S: LeadStore + SettingsStore>(
 #[cfg(test)]
 pub mod testing {
     use super::*;
-    use crate::llm::{LlmError, Message, Reply, Tool, ToolCall};
+    use crate::llm::{AiStatus, Ask, LlmError, Message, Reply, Spent, Tokens, ToolCall};
     use serde_json::json;
     use tokio::sync::Semaphore;
 
@@ -266,6 +266,8 @@ pub mod testing {
         pub finish: Arc<Semaphore>,
         /// Everything the AI was sent, as text.
         pub seen: Arc<Mutex<Vec<String>>>,
+        /// What the platform admin sees.
+        pub status: Arc<Mutex<AiStatus>>,
     }
 
     impl FakeAi {
@@ -273,13 +275,19 @@ pub mod testing {
             Self {
                 finish: Arc::new(Semaphore::new(0)),
                 seen: Arc::default(),
+                status: Arc::default(),
             }
         }
     }
 
+    /// The buyer has to choose everything themselves, so it is all in the message.
+    pub const PROPOSE: &str = "propose Green Heights tomorrow at 4:30";
+    pub const PROPOSE_AND_BOOK: &str = "propose and book Green Heights tomorrow at 4:30";
+
     fn tools_for(text: &str) -> Vec<(&'static str, serde_json::Value)> {
-        let visit =
-            json!({ "project_name": "Demo Green Heights", "date": "2026-12-23", "time": "16:30" });
+        let visit = json!({
+            "project_name": "Demo Green Heights", "date_words": "tomorrow", "time_words": "4:30"
+        });
         match text {
             "save" => vec![("save_requirements", json!({ "area": "Secret Area" }))],
             "search" => vec![(
@@ -294,8 +302,8 @@ pub mod testing {
                 "save_contact",
                 json!({ "name": "Asha Test", "phone": "9800000000" }),
             )],
-            "propose" => vec![("propose_site_visit", visit)],
-            "propose and book" => vec![
+            PROPOSE => vec![("propose_site_visit", visit)],
+            PROPOSE_AND_BOOK => vec![
                 ("propose_site_visit", visit),
                 ("book_site_visit", json!({})),
             ],
@@ -305,14 +313,14 @@ pub mod testing {
     }
 
     impl ChatModel for FakeAi {
-        async fn reply(
-            &self,
-            system: &str,
-            _: &[Tool],
-            history: &[Message],
-        ) -> Result<Reply, LlmError> {
-            lock(&self.seen).push(format!("{system} {history:?}"));
-            let text = match history.last() {
+        fn status(&self) -> AiStatus {
+            lock(&self.status).clone()
+        }
+
+        async fn reply(&self, ask: &Ask<'_>) -> Result<Reply, LlmError> {
+            let seen = format!("{} {} {:?}", ask.rules, ask.details, ask.history);
+            lock(&self.seen).push(seen);
+            let text = match ask.history.last() {
                 Some(Message::User(text)) => text.as_str(),
                 _ => "Saved.",
             };
@@ -332,6 +340,15 @@ pub mod testing {
                         args,
                     })
                     .collect(),
+                spent: Spent {
+                    model: "claude-haiku-5-5".to_string(),
+                    tokens: Tokens {
+                        input: 1000,
+                        cache_write: 0,
+                        cache_read: 4000,
+                        output: 100,
+                    },
+                },
             })
         }
     }

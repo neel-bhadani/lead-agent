@@ -29,6 +29,10 @@
 .switch { display: grid; justify-items: start; gap: 8px; }
 .row-buttons { display: flex; flex-wrap: wrap; justify-content: inherit; gap: 4px 16px; }
 .usage { margin-top: 16px; }
+.provider { display: flex; flex-wrap: wrap; gap: 12px 36px; }
+.provider p { margin: 0; }
+.provider span { display: block; font-size: .88rem; }
+.provider strong { overflow-wrap: anywhere; }
 .remove-key { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-top: 24px; }
 .remove-key .hint { margin: 0; }
 code { padding: 2px 8px; border-radius: 5px; background: var(--surface); font: 1rem/1.6 ui-monospace, Menlo, Consolas, monospace; user-select: all; white-space: nowrap; }

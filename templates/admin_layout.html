@@ -18,7 +18,8 @@
     </form>
   </header>
   <main class="content admin">
-    <div class="errors"><strong>For testing only: a paid AI plan is needed before real builders join.</strong><p>All builders share one AI key. On Google's free plan, Google may use the messages to improve its products, and one busy builder can use up the limit for everybody. So use fake data only.</p></div>
+    {% if let Some(problem) = ai.problem_text() %}<div class="errors" role="alert"><strong>The AI has a problem, so buyers may get no replies.</strong><p>{{ problem }}</p></div>{% endif %}
+    {% if ai.is_gemini() %}<div class="errors"><strong>Google Gemini's free plan is for testing only: a paid AI plan is needed before real builders join.</strong><p>All builders share one AI key. On the free plan, Google may use the messages to improve its products, and one busy builder can use up the limit for everybody. So use fake data only.</p></div>{% endif %}
     {% block content %}{% endblock %}
   </main>
 </body>

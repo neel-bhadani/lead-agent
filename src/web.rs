@@ -28,7 +28,8 @@ use crate::chat::{ChatError, ChatService, MAX_MESSAGE_CHARS, RecentTimes, lock};
 use crate::connector::{Connector, CrmAccess};
 use crate::dashboard;
 use crate::form::FormData;
-use crate::llm::ChatModel;
+use crate::frontend::{self, Frontend};
+use crate::llm::{AiStatus, ChatModel};
 use crate::projects::for_buyers;
 use crate::settings::Settings;
 use crate::sqlite::{Builder, Database};
@@ -38,7 +39,7 @@ use crate::usage::Counted;
 use crate::users::LoginLimits;
 use crate::users_page;
 use crate::{
-    admin_page, campaigns_page, connection_page, features_page, import_page, login_page,
+    admin_page, api, campaigns_page, connection_page, features_page, import_page, login_page,
     projects_page, sales_page, settings_page, token, units_page,
 };
 
@@ -63,7 +64,7 @@ pub const CONTACT_FORM: &str = "contact_form";
 /// Only our own files may run or load. Even if some unsafe text got into a page,
 /// the browser would refuse to run it as a script.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
-style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; \
+style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; \
 frame-ancestors 'none'";
 
 /// A short name for what every page function below needs.
@@ -84,6 +85,8 @@ pub struct App<M> {
     pub logins: LoginLimits,
     /// The address that buyers use, such as https://example.com, for campaign links.
     pub public_url: String,
+    /// The built React pages.
+    pub frontend: Frontend,
     model: M,
     access: CrmAccess,
     sites: Mutex<HashMap<u32, Arc<BuilderSite<M>>>>,
@@ -96,16 +99,23 @@ impl<M: WebModel> App<M> {
         access: CrmAccess,
         clock: fn() -> NaiveDateTime,
         public_url: String,
+        frontend: Frontend,
     ) -> Arc<Self> {
         Arc::new(Self {
             database,
             clock,
             logins: LoginLimits::default(),
             public_url,
+            frontend,
             model,
             access,
             sites: Mutex::default(),
         })
+    }
+
+    /// Which AI is used, and if it has a problem. For the platform admin.
+    pub fn ai_status(&self) -> AiStatus {
+        self.model.status()
     }
 
     /// The part of one builder, made the first time it is needed.
@@ -146,7 +156,14 @@ impl<M: WebModel> App<M> {
 
 pub fn router<M: WebModel>(app: Arc<App<M>>) -> Router {
     Router::new()
-        .route("/", get(home))
+        .route("/", get(home::<M>))
+        // The React pages
+        .route("/assets/{name}", get(frontend::asset::<M>))
+        .route("/api/session", get(api::session::<M>))
+        .route("/api/login", post(api::log_in::<M>))
+        .route("/api/logout", post(api::log_out::<M>))
+        .route("/api/password", post(api::change_password::<M>))
+        // The old pages
         .route(
             "/brand.css",
             get(|| async { file(CSS, Settings::default().css()) }),
@@ -364,7 +381,10 @@ struct NotePage {
 }
 
 /// It doesn't list the builders: who they are is nobody else's business.
-async fn home() -> Response {
+async fn home<M: WebModel>(State(app): State<Arc<App<M>>>) -> Response {
+    if let Some(page) = app.frontend.page(StatusCode::OK) {
+        return page;
+    }
     let template = NotePage {
         colour: "/brand.css".to_string(),
         brand: "Property assistant".to_string(),
@@ -612,13 +632,17 @@ pub async fn add_security_headers(request: Request, next: Next) -> Response {
         (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
-        // Chats and leads are private, so browsers must not keep copies.
-        (header::CACHE_CONTROL, "no-store"),
     ] {
         response
             .headers_mut()
             .insert(name, HeaderValue::from_static(value));
     }
+    // Chats and leads are private, so browsers must not keep copies. Only the built
+    // React files say something else.
+    response
+        .headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     response
 }
 
@@ -997,8 +1021,12 @@ pub mod testing {
         changed.await.unwrap();
     }
 
-    /// Demo Homes with one owner.
+    /// Demo Homes with one owner, and the old pages.
     pub async fn site() -> Site {
+        site_with(Frontend::default()).await
+    }
+
+    pub async fn site_with(frontend: Frontend) -> Site {
         let dir = temp_dir();
         let store = open_in(&dir).await;
         add_person(&store, Role::Owner, OWNER).await;
@@ -1009,6 +1037,7 @@ pub mod testing {
             access(),
             fixed_time,
             "https://chat.example.com".to_string(),
+            frontend,
         );
         Site {
             router: router(app),
@@ -1176,6 +1205,7 @@ pub mod testing {
 mod tests {
     use super::testing::{PASSWORD, connection_form, encode, settings_form, site};
     use super::*;
+    use crate::chat::testing::{PROPOSE, PROPOSE_AND_BOOK};
     use crate::fake_crm::testing::{KEY, Running};
     use crate::store::{self, Contact, Requirements};
     use crate::users::TRIES_PER_ACCOUNT;
@@ -1247,7 +1277,7 @@ mod tests {
         let second = site.new_visitor().await;
 
         site.say(&first, "My secret plan").await;
-        for text in ["save", "contact", "search", "propose"] {
+        for text in ["save", "contact", "search", PROPOSE] {
             assert_eq!(site.say(&first, text).await.status, StatusCode::OK);
         }
         let answer = site.say(&second, "Hello").await;
@@ -1567,11 +1597,11 @@ mod tests {
         let cookie = site.new_visitor().await;
         let visits = async || site.store.count("SELECT COUNT(*) FROM site_visits").await;
 
-        let answer = site.say(&cookie, "propose").await.body;
+        let answer = site.say(&cookie, PROPOSE).await.body;
         assert!(answer.contains("\"cards\":[]") && answer.contains("\"pending\":false")); // no phone
 
         site.say(&cookie, "contact").await;
-        let answer = site.say(&cookie, "propose and book").await.body;
+        let answer = site.say(&cookie, PROPOSE_AND_BOOK).await.body;
         assert!(answer.contains("pending_visit") && answer.contains("\"pending\":true"));
         assert_eq!(visits().await, 0); // same message
 
@@ -1634,7 +1664,7 @@ mod tests {
                 .body
                 .contains("#1d4e89")
         );
-        site.say(&visitor, "propose").await; // for Wednesday, which is now closed
+        site.say(&visitor, PROPOSE).await; // for Wednesday, which is now closed
         assert!(
             lock(&site.ai.seen)
                 .last()
@@ -1810,12 +1840,12 @@ mod tests {
     async fn a_sold_property_leaves_the_chat_and_warns_about_booked_visits() {
         let site = site().await;
         let booked = site.new_visitor().await;
-        for text in ["contact", "propose", "book"] {
+        for text in ["contact", PROPOSE, "book"] {
             site.say(&booked, text).await;
         }
         let pending = site.new_visitor().await;
         site.say(&pending, "contact").await;
-        site.say(&pending, "propose").await;
+        site.say(&pending, PROPOSE).await;
         assert!(
             site.get("/c/demo-homes/messages", &pending)
                 .await

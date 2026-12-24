@@ -1,4 +1,4 @@
-//! The platform admin's pages: builders, their limits and their owners. There are only
+//! The platform admin's pages: builders, their limits, AI costs and their owners. There are only
 //! numbers about leads and visits here, and no way to open a chat.
 
 use std::sync::Arc;
@@ -11,8 +11,10 @@ use axum_extra::extract::cookie::CookieJar;
 use serde::Deserialize;
 
 use crate::dashboard::{Saved, page, problem};
+use crate::llm::{AiStatus, Spent};
 use crate::login_page::{Visitor, csrf_is_right, please_log_in, visitor, wrong_csrf};
-use crate::sqlite::{Builder, Usage, User};
+use crate::prices::{dollars, prices};
+use crate::sqlite::{Builder, Usage, User, month};
 use crate::store::StoreError;
 use crate::tools::one_line;
 use crate::users::Role;
@@ -27,13 +29,30 @@ struct Row {
     leads: u32,
     visits: u32,
     usage: Usage,
+    /// This month's AI tokens, one entry for each model.
+    spent: Vec<Spent>,
+    cost: String,
+}
+
+/// One line of the table with AI tokens.
+struct ModelRow {
+    model: String,
+    input: String,
+    cache_write: String,
+    cache_read: String,
+    output: String,
+    cost: String,
 }
 
 #[derive(Template)]
 #[template(path = "admin.html")]
 struct BuildersPage {
     csrf: String,
+    ai: AiStatus,
+    prices_checked: String,
     rows: Vec<Row>,
+    /// Of all builders together.
+    cost: String,
     errors: Vec<String>,
     name: String,
     slug: String,
@@ -43,7 +62,10 @@ struct BuildersPage {
 #[template(path = "admin_builder.html")]
 struct BuilderPage {
     csrf: String,
+    ai: AiStatus,
+    prices_checked: String,
     row: Row,
+    models: Vec<ModelRow>,
     warnings: Vec<String>,
     owners: Vec<User>,
     starting: Option<StartingPassword>,
@@ -72,7 +94,7 @@ async fn admin_visitor<M: WebModel>(
 ) -> Page<Visitor> {
     let found = visitor(&app.database, cookies, (app.clock)()).await;
     let Some(visitor) = found.map_err(failed)? else {
-        return Err(Box::new(please_log_in()));
+        return Err(Box::new(please_log_in(app)));
     };
     if visitor.user.role != Role::Admin {
         let message = "This page is only for the platform admin.";
@@ -90,12 +112,52 @@ async fn admin_visitor<M: WebModel>(
 async fn row<M: WebModel>(app: &App<M>, builder: Builder) -> Result<Row, StoreError> {
     let (leads, visits) = app.database.totals(builder.id).await?;
     let store = app.database.builder(builder.id);
+    let now = (app.clock)();
+    let spent = store.ai_tokens(now).await?;
+    let usage = store.usage(now).await?;
+    // Requests from before tokens were counted, or that all failed, are not free for sure.
+    let cost = match spent.is_empty() && usage.ai_calls > 0 {
+        true => "No tokens counted".to_string(),
+        false => prices().total(&month(now), &spent),
+    };
     Ok(Row {
         leads,
         visits,
-        usage: store.usage((app.clock)()).await?,
+        usage,
+        cost,
+        spent,
         builder,
     })
+}
+
+fn model_row(month: &str, spent: &Spent) -> ModelRow {
+    let tokens = spent.tokens;
+    let cost = prices().cost(month, spent);
+    ModelRow {
+        model: spent.model.clone(),
+        input: grouped(tokens.input),
+        cache_write: grouped(tokens.cache_write),
+        cache_read: grouped(tokens.cache_read),
+        output: grouped(tokens.output),
+        cost: cost.map_or("Price not known".to_string(), dollars),
+    }
+}
+
+/// 1234567 as "1,234,567".
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+fn prices_checked() -> String {
+    prices().checked_on.format("%-d %B %Y").to_string()
 }
 
 async fn builders_page<M: WebModel>(app: &App<M>, csrf: String) -> Page<BuildersPage> {
@@ -103,8 +165,12 @@ async fn builders_page<M: WebModel>(app: &App<M>, csrf: String) -> Page<Builders
     for builder in app.database.builders().await.map_err(failed)? {
         rows.push(row(app, builder).await.map_err(failed)?);
     }
+    let spent: Vec<Spent> = rows.iter().flat_map(|row| row.spent.clone()).collect();
     Ok(BuildersPage {
         csrf,
+        ai: app.ai_status(),
+        prices_checked: prices_checked(),
+        cost: prices().total(&month((app.clock)()), &spent),
         rows,
         errors: vec![],
         name: String::new(),
@@ -120,9 +186,17 @@ async fn builder_page<M: WebModel>(app: &App<M>, csrf: String, id: u32) -> Page<
     };
     let users = app.database.builder(id).users().await.map_err(failed)?;
     let row = row(app, builder).await.map_err(failed)?;
+    let this_month = month((app.clock)());
     Ok(BuilderPage {
         csrf,
+        ai: app.ai_status(),
+        prices_checked: prices_checked(),
         warnings: row.usage.warnings(),
+        models: row
+            .spent
+            .iter()
+            .map(|spent| model_row(&this_month, spent))
+            .collect(),
         row,
         owners: users
             .into_iter()

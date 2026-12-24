@@ -14,6 +14,28 @@
 </div>
 <p class="hint usage">You see only numbers here. Leads, phone numbers and chats are private to the builder.</p>
 
+<h2>AI tokens this month</h2>
+{% if models.is_empty() %}
+<p class="hint">No tokens counted yet.</p>
+{% else %}
+<table>
+  <thead><tr><th>Model</th><th>New input</th><th>Saved to cache</th><th>Read from cache</th><th>Output</th><th>Estimated cost</th></tr></thead>
+  <tbody>
+    {% for model in models %}
+    <tr>
+      <td class="title">{{ model.model }}</td>
+      <td data-label="New input">{{ model.input }}</td>
+      <td data-label="Saved to cache">{{ model.cache_write }}</td>
+      <td data-label="Read from cache">{{ model.cache_read }}</td>
+      <td data-label="Output">{{ model.output }}</td>
+      <td data-label="Estimated cost">{{ model.cost }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+<p class="hint usage">Together: {{ row.cost }}. Prices were checked on {{ prices_checked }}.</p>
+{% endif %}
+
 <h2>Chat link</h2>
 <form class="switch" method="post" action="/admin/builders/{{ row.builder.id }}/switch">
   <input type="hidden" name="csrf" value="{{ csrf }}">

@@ -10,7 +10,8 @@ use crate::chat::testing::fixed_time;
 use crate::connector::testing::access;
 use crate::connector::{ConnectionStore, Connector, KeyChange};
 use crate::fake_crm::testing::{ALL_UNKNOWN, DOWN, FINE, KEY, ODD_ANSWERS, Running, connection};
-use crate::llm::{ChatModel, LlmError, Message, Reply, Tool, ToolCall};
+use crate::frontend::Frontend;
+use crate::llm::{AiStatus, Ask, ChatModel, LlmError, Reply, Spent, ToolCall};
 use crate::sqlite::testing::{open_in, temp_dir};
 use crate::store::{LeadStore, VisitState};
 use crate::web::App;
@@ -25,7 +26,11 @@ struct ScriptedAi {
 }
 
 impl ChatModel for ScriptedAi {
-    async fn reply(&self, _: &str, _: &[Tool], _: &[Message]) -> Result<Reply, LlmError> {
+    fn status(&self) -> AiStatus {
+        AiStatus::default()
+    }
+
+    async fn reply(&self, _: &Ask<'_>) -> Result<Reply, LlmError> {
         let call = self.calls.lock().unwrap().pop_front().flatten();
         let tool_calls = call.into_iter().map(|(name, args)| ToolCall {
             id: None,
@@ -36,12 +41,13 @@ impl ChatModel for ScriptedAi {
             raw: json!({}),
             text: "Done.".to_string(),
             tool_calls: tool_calls.collect(),
+            spent: Spent::default(),
         })
     }
 }
 
 const ASK: &str = "I want a 2 BHK in Baner under 8845000";
-const CONTACT: &str = "Asha Test, 9800000000, tomorrow at 11 am";
+const CONTACT: &str = "Asha Test, 9800000000, Thursday at 11 am";
 
 /// Our server with its worker, the fake CRM, and one visitor. Everything between them
 /// goes over HTTP.
@@ -61,7 +67,14 @@ impl World {
         let crm = Running::start(&dir, 0).await;
         let ai = ScriptedAi::default();
         let database = open_in(&dir).await.database();
-        let app = App::new(database, ai.clone(), access(), fixed_time, String::new());
+        let app = App::new(
+            database,
+            ai.clone(),
+            access(),
+            fixed_time,
+            String::new(),
+            Frontend::default(),
+        );
         let store = app.site(1).chat.store.clone();
         if connected {
             let fields = store.custom_fields().await.unwrap();
@@ -136,7 +149,8 @@ impl World {
         assert_eq!(found["reply"]["cards"][0]["name"], project);
 
         let contact = json!({ "name": "Asha Test", "phone": "9800000000" });
-        let visit = json!({ "project_name": project, "date": "2026-12-24", "time": "11:00" });
+        let visit =
+            json!({ "project_name": project, "date_words": "Thursday", "time_words": "11 am" });
         let calls = vec![("save_contact", contact), ("propose_site_visit", visit)];
         let answer = self.say(CONTACT, calls).await;
         assert_eq!(answer["pending"], true);
