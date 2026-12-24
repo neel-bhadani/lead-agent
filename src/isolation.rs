@@ -271,8 +271,9 @@ fn assert_no_secrets(text: &str, place: &str) {
 
 // Every page and form
 
-const PUBLIC: [&str; 8] = [
+const PUBLIC: [&str; 9] = [
     "/",
+    "/health",
     "/assets/{name}",
     "/brand.css",
     "/style.css",

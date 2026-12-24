@@ -1,0 +1,24 @@
+# Nothing goes into the image unless it is listed here. So a new file with keys or data
+# stays out by itself.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!ai-prices.json
+!migrations
+!src
+!static
+!templates
+!frontend
+
+# And these never, wherever they are.
+**/.env
+**/.env.*
+**/*.db
+**/*.db-*
+**/.git
+**/target
+**/node_modules
+**/design
+frontend/dist
+frontend/src/tests

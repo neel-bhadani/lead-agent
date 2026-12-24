@@ -30,6 +30,7 @@ use crate::dashboard;
 use crate::form::FormData;
 use crate::frontend::{self, Frontend};
 use crate::llm::{AiStatus, ChatModel};
+use crate::online::Proxy;
 use crate::projects::for_buyers;
 use crate::settings::Settings;
 use crate::sqlite::{Builder, Database};
@@ -58,6 +59,8 @@ const MAX_SETTINGS_BYTES: usize = 512 * 1024;
 const MAX_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 /// How often we look if there is a new builder that needs a worker.
 const LOOK_FOR_BUILDERS_EVERY: Duration = Duration::from_secs(5);
+/// The host waits only a short time for an answer about our health.
+const TIME_FOR_HEALTH: Duration = Duration::from_secs(3);
 /// The alert for somebody who left their details while the AI chat was closed.
 pub const CONTACT_FORM: &str = "contact_form";
 
@@ -97,6 +100,8 @@ pub struct App<M> {
     pub logins: LoginLimits,
     /// The address that buyers use, such as https://example.com, for campaign links.
     pub public_url: String,
+    /// Who is believed about a visitor's address.
+    pub proxy: Proxy,
     /// The built React pages.
     pub frontend: Frontend,
     model: M,
@@ -111,6 +116,7 @@ impl<M: WebModel> App<M> {
         access: CrmAccess,
         clock: fn() -> NaiveDateTime,
         public_url: String,
+        proxy: Proxy,
         frontend: Frontend,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -118,6 +124,7 @@ impl<M: WebModel> App<M> {
             clock,
             logins: LoginLimits::default(),
             public_url,
+            proxy,
             frontend,
             model,
             access,
@@ -169,6 +176,7 @@ impl<M: WebModel> App<M> {
 pub fn router<M: WebModel>(app: Arc<App<M>>) -> Router {
     Router::new()
         .route("/", get(home::<M>))
+        .route("/health", get(health::<M>))
         // The React pages
         .route("/assets/{name}", get(frontend::asset::<M>))
         .route("/api/session", get(api::session::<M>))
@@ -393,6 +401,18 @@ fn file(kind: &'static str, content: impl IntoResponse) -> impl IntoResponse {
 /// The builder's main colour as a stylesheet.
 pub fn colour_file(settings: &Settings) -> Response {
     file(CSS, settings.css()).into_response()
+}
+
+/// For the host, which asks if the app still works. It says nothing about the reason.
+async fn health<M: WebModel>(State(app): State<Arc<App<M>>>) -> Response {
+    let read = tokio::time::timeout(TIME_FOR_HEALTH, app.database.can_be_read()).await;
+    let problem = match read {
+        Ok(Ok(())) => return "ok".into_response(),
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => "It took too long.".to_string(),
+    };
+    eprintln!("The database can't be read. {problem}");
+    (StatusCode::SERVICE_UNAVAILABLE, "not working").into_response()
 }
 
 /// For an address that this app doesn't have.
@@ -1077,6 +1097,7 @@ pub mod testing {
             access(),
             fixed_time,
             "https://chat.example.com".to_string(),
+            Proxy::ThisComputer,
             frontend,
         );
         Site {

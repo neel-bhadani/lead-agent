@@ -119,7 +119,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - A new person gets a starting password, shown once. A starting or reset password must be changed at the next login, before anything opens. Nothing is emailed. An owner resets it on Users, the admin resets it for owners.
 - Every reset is saved in password_resets in the same transaction, with the date and who did it (admin or owner). Owners see the list on Users. Never change or remove these rows.
 - A changed or reset password and a switched-off person end all logins of that person. A builder always keeps one active owner.
-- 5 wrong tries per account and 30 tries per address in 15 minutes. X-Forwarded-For is only believed if the request comes from this computer (a proxy).
+- 5 wrong tries per account and 30 tries per address in 15 minutes. The visitor's address comes from address_of in src/login_page.rs: X-Forwarded-For is only believed if the request comes from this computer (a proxy). With TRUSTED_PROXY=railway only X-Real-IP is believed, because Railway's edge replaces it. Never believe X-Real-IP without that setting.
 
 ## Campaigns
 - src/campaigns.rs has the types, the report's sums, the CSV file and the QR code. src/campaigns_page.rs has the pages, src/sqlite/campaigns.rs the SQL.
@@ -203,7 +203,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - A lead's status is worked out in Status::of: Needs attention, Sold, Visit booked, Interested or New. Search and filters are in the address, so a refresh keeps them. static/dashboard.js keeps the scroll position.
 - templates/ has Askama pages (like Blade). {{ value }} is escaped. Never use the safe filter. In static/*.js always use textContent, never innerHTML.
 - The security headers block inline scripts and styles and other websites, so keep CSS and JavaScript of the old pages in static/ files. New pages are made with React in frontend/ (see React pages). Do not add another framework.
-- The server listens on 127.0.0.1:3000 only.
+- Without PORT the server listens on 127.0.0.1:3000 only. See Online.
 
 ## React pages
 - We are moving the frontend to React, TypeScript and Vite in frontend/, in phases. Build only the phase I ask for.
@@ -316,6 +316,16 @@ The agent and tools must not know which mode is used. All data goes through inte
 - src/end_to_end.rs has tests with both apps, the worker and a visitor over real HTTP. Only the AI is scripted.
 - Every dashboard page shows the mode (Layout::connected).
 
+## Online
+- src/online.rs has everything that is different online: the address, TRUSTED_PROXY, the checks at the start and the stop. README.md has the steps for Railway and a table of all settings. Update the table and .env.example with every new setting.
+- PORT decides: with it the app is online, listens on 0.0.0.0 and starts only with an https PUBLIC_URL, a MASTER_KEY and DEV_MODE off.
+- Online the start doesn't log the builders, and a crash logs only the place in the code, because the text of a crash can have a part of a message.
+- GET /health says "ok", or 503 if the database can't be read. It saves nothing and says no reason.
+- After SIGTERM or Ctrl+C new requests are refused and open ones get 10 seconds (TIME_TO_FINISH).
+- Dockerfile makes one image with the program, frontend/dist and CA certificates. The database is on the volume at /data. It runs as root, because Railway mounts the volume as root. .dockerignore lets in only the files it lists, so a new folder that the build needs must be added there.
+- Only one container can run at a time: limits per minute, queues and SQLite are for one program.
+- New Railway services don't read railway.json, so its settings must also be set by hand. Keep both the same.
+
 ## Database
 - SQLite with sqlx. DATABASE_URL is in .env; the default is sqlite://lead-agent.db.
 - Migrations are in migrations/ and run on start. Never edit one that has already run; add a new file.
@@ -327,6 +337,7 @@ The agent and tools must not know which mode is used. All data goes through inte
 - cargo run: terminal chat of Demo Homes
 - npm --prefix frontend ci && npm --prefix frontend run build: builds the React pages. Needed once, and after every change in frontend/
 - cargo run -- web: web chats and dashboard
+- docker build -t lead-agent . : the image for online
 - npm --prefix frontend test: the React tests. Run them after every change in frontend/
 - npm --prefix frontend run dev: React pages with instant reload on port 5173, next to cargo run -- web
 - cargo run -- create-admin: adds a platform admin, or gives one a new password, without showing it

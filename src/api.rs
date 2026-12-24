@@ -103,7 +103,7 @@ pub async fn log_in<M: WebModel>(
     parts: Parts,
     Json(login): Json<Login>,
 ) -> Answer {
-    let address = address_of(&parts);
+    let address = address_of(app.proxy, &parts);
     let user = login_page::try_log_in(&app, &address, &login.email, &login.password).await;
     let user = user.map_err(refused)?;
     let cookies = login_page::start(&app, cookies, &user).await;
@@ -128,7 +128,8 @@ pub async fn change_password<M: WebModel>(
     Json(new): Json<NewPassword>,
 ) -> Answer {
     let visitor = visitor_with_csrf(&app, &cookies, &parts.headers).await?;
-    let changed = login_page::try_change(&app, &visitor.user, &address_of(&parts), &new).await;
+    let changed =
+        login_page::try_change(&app, &visitor.user, &address_of(app.proxy, &parts), &new).await;
     changed.map_err(refused)?;
     let cookies = login_page::start(&app, cookies, &visitor.user).await;
     let next = Json(json!({ "next": login_page::home_of(&visitor.user) }));

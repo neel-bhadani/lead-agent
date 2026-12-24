@@ -31,6 +31,7 @@ mod isolation;
 mod llm;
 mod login_page;
 mod money;
+mod online;
 mod prices;
 #[cfg(test)]
 mod project_tests;
@@ -55,7 +56,6 @@ mod words;
 
 use std::error::Error;
 use std::io::{self, Write};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -67,6 +67,7 @@ use crm::Crm;
 use fake_crm::FakeCrm;
 use frontend::Frontend;
 use llm::{AiService, ChatModel};
+use online::Proxy;
 use secrets::MasterKey;
 use sqlite::{Database, NewUser};
 use store::{FAKE_LEAD_ID, FIRST_BUILDER_ID, LeadStore, SettingsStore};
@@ -74,10 +75,9 @@ use tools::Toolbox;
 use usage::Counted;
 use web::App;
 
-/// Only this computer can connect directly. Codespaces forwards the port for us.
-const WEB_ADDRESS: &str = "127.0.0.1:3000";
 const FAKE_CRM_ADDRESS: &str = "127.0.0.1:4000";
 const DEFAULT_FAKE_CRM_DATABASE_URL: &str = "sqlite://fake-crm.db";
+const DEFAULT_PUBLIC_URL: &str = "http://localhost:3000";
 const DEFAULT_DATABASE_URL: &str = "sqlite://lead-agent.db";
 
 #[tokio::main]
@@ -164,6 +164,7 @@ async fn demo_data(what: Option<String>, slug: Option<String>) -> Result<(), Box
 /// Adds a platform admin, or gives an existing one a new password. Only somebody with
 /// access to the server can run this.
 async fn create_admin() -> Result<(), Box<dyn Error>> {
+    let public_url = public_url()?;
     let database = open_database().await?;
     print!("Email: ");
     io::stdout().flush()?;
@@ -188,7 +189,7 @@ async fn create_admin() -> Result<(), Box<dyn Error>> {
     if !database.save_admin(&admin).await? {
         return Err("This email address belongs to a builder's user. Use another one.".into());
     }
-    println!("Saved. Log in at http://localhost:3000/login");
+    println!("Saved. Log in at {public_url}/login");
     Ok(())
 }
 
@@ -201,15 +202,23 @@ fn setting(name: &str, default: &str) -> String {
     }
 }
 
+/// The website's address that buyers use.
+fn public_url() -> Result<String, String> {
+    address::public_url(&setting("PUBLIC_URL", DEFAULT_PUBLIC_URL))
+}
+
+fn dev_mode() -> Result<bool, String> {
+    match setting("DEV_MODE", "off").to_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err("DEV_MODE must be on or off.".to_string()),
+    }
+}
+
 /// The database with both fake builders, and what is needed to reach a CRM.
 async fn prepare() -> Result<(Database, CrmAccess), Box<dyn Error>> {
-    let dev_mode = match setting("DEV_MODE", "off").to_lowercase().as_str() {
-        "on" | "true" | "1" => true,
-        "off" | "false" | "0" => false,
-        _ => return Err("DEV_MODE must be on or off.".into()),
-    };
     let access = CrmAccess {
-        client: Crm::new(dev_mode)?,
+        client: Crm::new(dev_mode()?)?,
         master_key: MasterKey::new(&setting("MASTER_KEY", ""))?,
     };
     let database = open_database().await?;
@@ -279,6 +288,16 @@ async fn chat() -> Result<(), Box<dyn Error>> {
 }
 
 async fn serve_web() -> Result<(), Box<dyn Error>> {
+    // First the settings, so a wrong one changes nothing.
+    let (address, online) = online::listen_on(&setting("PORT", ""))?;
+    let proxy = Proxy::new(&setting("TRUSTED_PROXY", ""))?;
+    if online {
+        let (url, key) = (setting("PUBLIC_URL", ""), setting("MASTER_KEY", ""));
+        online::check_settings(&url, &key, dev_mode()?)?;
+        online::log_only_the_place_of_a_crash();
+    }
+    let public_url = public_url()?;
+
     let model = AiService::from_env()?;
     let ai = model.status();
     let (database, access) = prepare().await?;
@@ -287,35 +306,44 @@ async fn serve_web() -> Result<(), Box<dyn Error>> {
     let has_admin = database.has_admin().await?;
     let builders = database.builders().await?;
 
-    let public_url = address::public_url(&setting("PUBLIC_URL", "http://localhost:3000"))?;
     let app = App::new(
         database,
         model,
         access,
         india_now,
-        public_url,
+        public_url.clone(),
+        proxy,
         Frontend::load(Path::new(frontend::FOLDER)),
     );
     let has_frontend = app.frontend.is_built();
     let router = web::router(app.clone());
-    let listener = tokio::net::TcpListener::bind(WEB_ADDRESS)
+    let listener = tokio::net::TcpListener::bind(address)
         .await
-        .map_err(|error| format!("Could not start on {WEB_ADDRESS}: {error}"))?;
+        .map_err(|error| format!("Could not start on {address}: {error}"))?;
 
-    for builder in builders {
-        println!(
-            "Chat of {}: http://localhost:3000/c/{}",
-            builder.name, builder.slug
-        );
+    if online {
+        println!("Online at {public_url}, listening on {address}");
+        if proxy == Proxy::ThisComputer {
+            println!("TRUSTED_PROXY is not set, so all visitors may look like one address.");
+            println!("On Railway, set it to railway. Otherwise one person can block the login.");
+        }
+    } else {
+        for builder in builders {
+            println!(
+                "Chat of {}: {DEFAULT_PUBLIC_URL}/c/{}",
+                builder.name, builder.slug
+            );
+        }
+        println!("Log in: {DEFAULT_PUBLIC_URL}/login");
     }
-    println!("Log in: http://localhost:3000/login");
     println!("AI: {}, model {}", ai.provider.name(), ai.model);
     if !has_frontend {
         println!("The new pages are not built, so the old ones are shown. Build them with:");
         println!("  npm --prefix frontend ci && npm --prefix frontend run build");
     }
     if !has_admin {
-        println!("Nobody can add builders yet. Run: cargo run -- create-admin");
+        let program = if online { "lead-agent" } else { "cargo run --" };
+        println!("Nobody can add builders yet. Run: {program} create-admin");
     }
     if no_master_key {
         println!("MASTER_KEY is not set, so CRM keys can't be saved or used.");
@@ -326,9 +354,13 @@ async fn serve_web() -> Result<(), Box<dyn Error>> {
     println!("Press Ctrl+C to stop.");
     // Copies properties and sends waiting changes, for builders in Connected mode.
     tokio::spawn(app.work());
-    // The login limits need the visitor's address.
-    let app = router.into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app).await?;
+    online::serve(
+        listener,
+        router,
+        online::stop_signal(),
+        online::TIME_TO_FINISH,
+    )
+    .await?;
     Ok(())
 }
 

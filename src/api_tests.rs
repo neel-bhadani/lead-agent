@@ -7,6 +7,7 @@ use tower::ServiceExt;
 
 use crate::frontend::Frontend;
 use crate::sqlite::testing::temp_dir;
+use crate::store::LeadStore;
 use crate::users::{Role, TRIES_PER_ACCOUNT};
 use crate::web::testing::{Answer, OWNER, PASSWORD, Site, add_person, encode, site, site_with};
 
@@ -334,6 +335,24 @@ async fn the_main_page_comes_with_its_text_and_only_at_its_own_address() {
     for path in ["/login", "/dashboard"] {
         assert!(!site.get(path, "").await.body.contains(text), "{path}");
     }
+}
+
+#[tokio::test]
+async fn health_says_only_if_the_database_can_be_read() {
+    let site = site_with_react().await;
+    let leads = site.store.all_leads().await.unwrap().len();
+    let answer = site.get("/health", "").await;
+    assert_eq!(
+        (answer.status, answer.body.as_str()),
+        (StatusCode::OK, "ok")
+    );
+    assert!(!answer.headers.contains_key("set-cookie"));
+    assert_eq!(site.store.all_leads().await.unwrap().len(), leads);
+
+    site.store.pool().close().await;
+    let answer = site.get("/health", "").await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.body, "not working");
 }
 
 #[tokio::test]

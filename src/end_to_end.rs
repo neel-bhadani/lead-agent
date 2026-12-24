@@ -12,6 +12,7 @@ use crate::connector::{ConnectionStore, Connector, KeyChange};
 use crate::fake_crm::testing::{ALL_UNKNOWN, DOWN, FINE, KEY, ODD_ANSWERS, Running, connection};
 use crate::frontend::Frontend;
 use crate::llm::{AiStatus, Ask, ChatModel, LlmError, Reply, Spent, ToolCall};
+use crate::online::Proxy;
 use crate::sqlite::testing::{open_in, temp_dir};
 use crate::store::{LeadStore, VisitState};
 use crate::web::App;
@@ -73,6 +74,7 @@ impl World {
             access(),
             fixed_time,
             String::new(),
+            Proxy::ThisComputer,
             Frontend::default(),
         );
         let store = app.site(1).chat.store.clone();

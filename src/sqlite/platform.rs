@@ -208,6 +208,14 @@ impl Database {
         Ok(Some(id))
     }
 
+    /// A quick check for /health.
+    pub async fn can_be_read(&self) -> Result<(), StoreError> {
+        sqlx::query("SELECT id FROM builders LIMIT 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn builders(&self) -> Result<Vec<Builder>, StoreError> {
         Ok(sqlx::query_as("SELECT * FROM builders ORDER BY id")
             .fetch_all(&self.pool)

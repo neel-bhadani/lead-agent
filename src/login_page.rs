@@ -15,6 +15,7 @@ use chrono::{NaiveDateTime, TimeDelta};
 use serde::Deserialize;
 
 use crate::dashboard::{page, problem};
+use crate::online::Proxy;
 use crate::sqlite::{Database, User};
 use crate::store::StoreError;
 use crate::token;
@@ -123,18 +124,17 @@ pub async fn show<M: WebModel>(State(app): State<Arc<App<M>>>, cookies: CookieJa
     }
 }
 
-/// The network address of the visitor. Our server only listens on this computer, so
-/// behind Codespaces or another proxy the real address is the last one in the header:
-/// the proxy adds it at the end, and what is before it can be made up.
-pub fn address_of(parts: &Parts) -> String {
+/// The network address of the visitor, for the login limits. Everybody can send any header,
+/// so only the one of a proxy we trust is believed.
+pub fn address_of(proxy: Proxy, parts: &Parts) -> String {
     let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
     let peer = peer.map(|info| info.0.ip());
-    let forwarded = parts.headers.get_all("x-forwarded-for").iter().next_back();
-    let forwarded: Option<IpAddr> =
-        forwarded.and_then(|value| value.to_str().ok()?.rsplit(',').next()?.trim().parse().ok());
-    let address = match (peer, forwarded) {
-        (Some(peer), _) if !peer.is_loopback() => Some(peer),
-        (peer, forwarded) => forwarded.or(peer),
+    let address = match (proxy, peer) {
+        (Proxy::Railway, peer) => real_ip(parts).or(peer),
+        // The proxy of Codespaces runs on this computer. It adds the real address at the
+        // end of the header, and what is before it can be made up.
+        (Proxy::ThisComputer, Some(peer)) if !peer.is_loopback() => Some(peer),
+        (Proxy::ThisComputer, peer) => last_forwarded(parts).or(peer),
     };
     match address {
         // One home gets a whole block of these, so count the block.
@@ -142,6 +142,26 @@ pub fn address_of(parts: &Parts) -> String {
         Some(ip) => ip.to_string(),
         None => String::new(),
     }
+}
+
+/// Railway sends exactly one. An IPv4 address can be written as an IPv6 one, and then all of
+/// them would look like one block.
+fn real_ip(parts: &Parts) -> Option<IpAddr> {
+    let mut values = parts.headers.get_all("x-real-ip").iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let ip: IpAddr = value.to_str().ok()?.trim().parse().ok()?;
+    Some(ip.to_canonical())
+}
+
+fn last_forwarded(parts: &Parts) -> Option<IpAddr> {
+    let value = parts
+        .headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()?;
+    value.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
 }
 
 #[derive(Deserialize)]
@@ -211,7 +231,14 @@ pub async fn log_in<M: WebModel>(
     parts: Parts,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    match try_log_in(&app, &address_of(&parts), &form.email, &form.password).await {
+    match try_log_in(
+        &app,
+        &address_of(app.proxy, &parts),
+        &form.email,
+        &form.password,
+    )
+    .await
+    {
         Ok(user) => start_and_open(&app, cookies, &user).await,
         Err(Refused::Because { status, error, .. }) => login_page(status, error),
         Err(Refused::Problem(error)) => problem(&error),
@@ -365,7 +392,14 @@ pub async fn change_password<M: WebModel>(
     if !csrf_is_right(&visitor, &form.csrf) {
         return wrong_csrf();
     }
-    match try_change(&app, &visitor.user, &address_of(&parts), &form.passwords).await {
+    match try_change(
+        &app,
+        &visitor.user,
+        &address_of(app.proxy, &parts),
+        &form.passwords,
+    )
+    .await
+    {
         Ok(()) => start_and_open(&app, cookies, &visitor.user).await,
         Err(Refused::Because { error, .. }) => password_page(visitor, error),
         Err(Refused::Problem(error)) => problem(&error),
@@ -377,17 +411,23 @@ mod tests {
     use super::*;
     use axum::http::Request;
 
+    /// The visitor's address for a request from `peer` with these headers.
+    fn address(proxy: Proxy, peer: &str, headers: &[(&str, &str)]) -> String {
+        let mut request = Request::builder();
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let (mut parts, ()) = request.body(()).unwrap().into_parts();
+        let peer: SocketAddr = peer.parse().unwrap();
+        parts.extensions.insert(ConnectInfo(peer));
+        address_of(proxy, &parts)
+    }
+
     #[test]
     fn the_address_comes_from_the_nearest_proxy() {
         let address = |peer: &str, forwarded: &[&str]| {
-            let mut request = Request::builder();
-            for value in forwarded {
-                request = request.header("x-forwarded-for", *value);
-            }
-            let (mut parts, ()) = request.body(()).unwrap().into_parts();
-            let peer: SocketAddr = peer.parse().unwrap();
-            parts.extensions.insert(ConnectInfo(peer));
-            address_of(&parts)
+            let headers: Vec<_> = forwarded.iter().map(|v| ("x-forwarded-for", *v)).collect();
+            address(Proxy::ThisComputer, peer, &headers)
         };
         assert_eq!(address("127.0.0.1:5000", &[]), "127.0.0.1");
         assert_eq!(address("127.0.0.1:5000", &["1.1.1.1, 8.8.8.8"]), "8.8.8.8");
@@ -400,5 +440,40 @@ mod tests {
         let first = address("[2606:4700:1:2::1]:5000", &[]);
         assert_eq!(first, address("[2606:4700:1:2::9]:5000", &[]));
         assert_ne!(first, address("[2606:4700:1:3::1]:5000", &[]));
+    }
+
+    #[test]
+    fn without_the_setting_x_real_ip_is_never_believed() {
+        let made_up = [("x-real-ip", "8.8.8.8")];
+        for (peer, expected) in [("127.0.0.1:5000", "127.0.0.1"), ("9.9.9.9:5000", "9.9.9.9")] {
+            assert_eq!(address(Proxy::ThisComputer, peer, &made_up), expected);
+        }
+        let both = [("x-real-ip", "8.8.8.8"), ("x-forwarded-for", "1.1.1.1")];
+        let found = address(Proxy::ThisComputer, "127.0.0.1:5000", &both);
+        assert_eq!(found, "1.1.1.1");
+    }
+
+    #[test]
+    fn on_railway_only_x_real_ip_is_believed() {
+        // Railway's own machines have such an address.
+        const EDGE: &str = "100.64.0.2:5000";
+        let address = |headers: &[(&str, &str)]| address(Proxy::Railway, EDGE, headers);
+        assert_eq!(address(&[("x-real-ip", "8.8.8.8")]), "8.8.8.8");
+        assert_eq!(address(&[("x-real-ip", "::ffff:8.8.8.8")]), "8.8.8.8");
+        // Two people at different addresses stay apart, and a made-up header changes nothing.
+        let forwarded = ("x-forwarded-for", "1.1.1.1");
+        assert_eq!(address(&[("x-real-ip", "8.8.4.4"), forwarded]), "8.8.4.4");
+        // Missing or wrong: the address of the connection.
+        for wrong in [
+            &[][..],
+            &[forwarded],
+            &[("x-real-ip", "")],
+            &[("x-real-ip", "unknown")],
+            &[("x-real-ip", "8.8.8.8, 1.1.1.1")],
+            &[("x-real-ip", "8.8.8.8:80")],
+            &[("x-real-ip", "8.8.8.8"), ("x-real-ip", "1.1.1.1")],
+        ] {
+            assert_eq!(address(wrong), "100.64.0.2", "{wrong:?}");
+        }
     }
 }

@@ -49,7 +49,8 @@ body:has(.landing)::before { content: none; }
 .floor.open .off { opacity: 0; }
 
 .lift { position: absolute; top: 0; right: 0; display: grid; place-items: center; width: calc(var(--shaft-width) - var(--frame)); height: calc(20% - var(--frame)); background: var(--accent); box-shadow: 0 0 40px color-mix(in srgb, var(--accent) 70%, transparent); color: var(--on-accent); font-size: 1.75rem; font-weight: 800; pointer-events: none; transition: transform .7s cubic-bezier(.6, 0, .2, 1); }
-.lift::before { content: ''; position: absolute; inset: 7px 50% 7px auto; border-left: 2px solid color-mix(in srgb, var(--on-accent) 28%, transparent); }
+/* The line between its doors, only above and below the number */
+.lift::before { --line-colour: color-mix(in srgb, var(--on-accent) 28%, transparent); content: ''; position: absolute; inset: 7px calc(50% - 1px); background: linear-gradient(var(--line-colour) calc(50% - .5em), transparent 0 calc(50% + .5em), var(--line-colour) 0); }
 .lift { transform: translateY(calc(var(--down) * (100% + var(--frame)))); }
 .at-5 { --down: 0; }
 .at-4 { --down: 1; }
