@@ -67,6 +67,18 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
 style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; \
 frame-ancestors 'none'";
 
+/// The look of the pages made here. React uses the same files, so there is only one copy.
+const STYLE: &str = concat!(
+    include_str!("../frontend/src/theme/tokens.css"),
+    include_str!("../frontend/src/theme/base.css"),
+    include_str!("../frontend/src/ui/ui.css"),
+    include_str!("../static/style.css"),
+);
+const DASHBOARD_STYLE: &str = concat!(
+    include_str!("../frontend/src/dashboard/dashboard.css"),
+    include_str!("../static/dashboard.css"),
+);
+
 /// A short name for what every page function below needs.
 pub trait WebModel: ChatModel + Clone + 'static {}
 impl<T: ChatModel + Clone + 'static> WebModel for T {}
@@ -185,10 +197,7 @@ pub fn router<M: WebModel>(app: Arc<App<M>>) -> Router {
             "/brand.css",
             get(|| async { file(CSS, Settings::default().css()) }),
         )
-        .route(
-            "/style.css",
-            get(|| async { file(CSS, include_str!("../static/style.css")) }),
-        )
+        .route("/style.css", get(|| async { file(CSS, STYLE) }))
         .route(
             "/chat.css",
             get(|| async { file(CSS, include_str!("../static/chat.css")) }),
@@ -199,7 +208,7 @@ pub fn router<M: WebModel>(app: Arc<App<M>>) -> Router {
         )
         .route(
             "/dashboard.css",
-            get(|| async { file(CSS, include_str!("../static/dashboard.css")) }),
+            get(|| async { file(CSS, DASHBOARD_STYLE) }),
         )
         .route(
             "/dashboard.js",

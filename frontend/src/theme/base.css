@@ -1,12 +1,33 @@
+/* The start of every page, also of the pages made by Rust. */
 *, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; background: var(--night); color: var(--text); font: 400 1.0625rem/1.55 var(--font); -webkit-text-size-adjust: 100%; }
-h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; }
-h1, h2, h3 { line-height: 1.12; font-weight: 650; text-wrap: balance; }
+[hidden] { display: none !important; }
+html { background: var(--night); -webkit-text-size-adjust: 100%; }
+body { margin: 0; color: var(--text); font: 400 1rem/1.5 var(--font); text-align: left; }
+/* The sky: one still layer behind everything */
+body::before { content: ''; position: fixed; z-index: -1; inset: 0; background: url('/assets/evening-sky.svg') 80% 100% / cover no-repeat; pointer-events: none; }
+
+/* Liquid glass. Text never lies on the sky, always on glass. Glass inside glass has no blur
+   of its own: it becomes a lighter area. */
+.glass { border: 1px solid var(--glass-edge); border-radius: var(--radius); background: var(--glass); box-shadow: var(--glass-shadow); -webkit-backdrop-filter: var(--glass-blur); backdrop-filter: var(--glass-blur); }
+.glass.dense { background: var(--glass-dense); }
+.glass .glass { border-color: var(--line); background: var(--inner); box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+.glass .glass.dense { border-color: var(--glass-edge); background: var(--glass-dense); box-shadow: var(--glass-shadow); }
+
+h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; padding: 0; }
+h1, h2, h3 { font-weight: var(--bold); overflow-wrap: anywhere; text-wrap: balance; }
+h1 { font-size: var(--title); line-height: 1.1; }
+h2 { font-size: var(--section); line-height: 1.15; }
+h3 { font-size: var(--heading); line-height: 1.2; }
 p { text-wrap: pretty; }
-a { color: inherit; text-decoration-color: var(--violet); text-decoration-thickness: 2px; text-underline-offset: .22em; }
+strong, b { font-weight: var(--half-bold); }
+small, .hint { color: var(--muted); font-size: var(--small); font-weight: 400; }
+.muted { color: var(--muted); }
+.nowrap { white-space: nowrap; }
+/* The space above and below makes a link in a text easy to touch, and moves nothing. */
+a { padding-block: 13px; color: inherit; text-decoration-color: var(--accent); text-decoration-thickness: 2px; text-underline-offset: .22em; }
 a:hover { text-decoration-color: currentColor; }
-button, input, select { font: inherit; color: inherit; }
-:focus-visible { outline: 3px solid var(--text); outline-offset: 3px; }
+button, input, select, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }

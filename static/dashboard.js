@@ -53,3 +53,16 @@ if (fileInput) {
     if (file) document.getElementById(fileInput.dataset.file).value = await file.text();
   });
 }
+
+// The menus of the frame: Escape and a touch next to one close it.
+const menus = () => document.querySelectorAll("details.menu[open]");
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  for (const menu of menus()) {
+    menu.open = false;
+    menu.querySelector("summary").focus();
+  }
+});
+document.addEventListener("pointerdown", (event) => {
+  for (const menu of menus()) if (!menu.contains(event.target)) menu.open = false;
+});

@@ -1,9 +1,8 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import { useEffect, useRef, type MouseEvent, type ReactNode } from 'react'
 import { CampaignReport, ConfirmVisit, LateChat, MatchAndVisit } from '../book/pictures'
 import { useBook } from '../book/useBook'
 import '../ui/ui.css'
 import '../book/book.css'
-import { Sky } from '../sky/Sky'
 import { Button, ButtonLink } from '../ui'
 
 const DEMO = '/c/demo-homes'
@@ -14,12 +13,7 @@ const PAGES: { id: string; title: string; text: ReactNode; picture?: ReactNode }
   {
     id: 'cover',
     title: 'Reply to every property enquiry, day or night',
-    text: (
-      <>
-        <p>An AI assistant that talks to your buyers, shows your projects and books site visits.</p>
-        <div className="book-buttons"><TryTheDemo /><ButtonLink href="/login">Log in</ButtonLink></div>
-      </>
-    ),
+    text: <p>An AI assistant that talks to your buyers, shows your projects and books site visits.</p>,
   },
   {
     id: 'the-problem',
@@ -58,14 +52,11 @@ const PAGES: { id: string; title: string; text: ReactNode; picture?: ReactNode }
     id: 'in-control',
     title: 'You stay in control',
     text: (
-      <>
-        <ul>
-          <li>It shares only the prices and details you have saved</li>
-          <li>It books a visit only after the buyer confirms</li>
-          <li>Your team takes over whenever a buyer wants a person</li>
-        </ul>
-        <div className="book-buttons"><TryTheDemo /></div>
-      </>
+      <ul>
+        <li>It shares only the prices and details you have saved</li>
+        <li>It books a visit only after the buyer confirms</li>
+        <li>Your team takes over whenever a buyer wants a person</li>
+      </ul>
     ),
     picture: <ConfirmVisit />,
   },
@@ -76,7 +67,6 @@ const LAST = PAGES.length - 1
 export default function Landing() {
   const book = useRef<HTMLDivElement>(null)
   const { page, go, turn, ready } = useBook(IDS, book)
-  const drawn = useDrawnSkies(page, turn !== undefined)
   useRoomForBars(book)
 
   const open = (event: MouseEvent, index: number) => {
@@ -87,7 +77,7 @@ export default function Landing() {
 
   return (
     <div ref={book} className="book" data-ready={ready || undefined} data-turn={turn && (turn.forward ? 'forward' : 'back')}>
-      <header className="book-top glass">
+      <header className="book-top glass dense">
         <span className="book-name">Property assistant</span>
         <TryTheDemo look="plain" />
         <a className="book-login" href="/login">Log in</a>
@@ -98,21 +88,21 @@ export default function Landing() {
           const state = index === page ? 'open' : index === turn?.from ? 'leaving' : ''
           return (
             <section key={id} id={id} className={`page ${state}`} aria-labelledby={`${id}-title`} inert={ready && index !== page}>
-              <div className="side words">
-                <div className="words-inner">
-                  <Title id={`${id}-title`} tabIndex={-1}>{title}</Title>
-                  {text}
+              <div className="words card glass">
+                <Title id={`${id}-title`} tabIndex={-1}>{title}</Title>
+                {text}
+                {/* The one main button of the page */}
+                <div className="book-buttons">
+                  <TryTheDemo />
+                  {index === 0 && <ButtonLink href="/login">Log in</ButtonLink>}
                 </div>
               </div>
-              <div className={picture ? 'side view' : 'side view cover-view'}>
-                {index === 0 ? <Sky asleep={page !== 0 && !turn} /> : drawn.has(index) && <Sky still />}
-                {picture}
-              </div>
+              {picture}
             </section>
           )
         })}
       </main>
-      <nav className="book-controls glass" aria-label="Pages">
+      <nav className="book-controls glass dense" aria-label="Pages">
         <Button aria-disabled={page === 0} onClick={() => go(page - 1)}>Back</Button>
         <div className="book-place">
           <ul>
@@ -132,20 +122,6 @@ export default function Landing() {
   )
 }
 
-/** Drawing a sky takes a moment, so it never happens during a page-turn: first the open
- *  page gets its sky, and a little later the pages next to it. */
-function useDrawnSkies(page: number, turning: boolean) {
-  const [drawn, setDrawn] = useState<ReadonlySet<number>>(new Set())
-  useEffect(() => {
-    if (turning) return
-    const add = (...pages: number[]) => setDrawn((old) => (pages.every((p) => old.has(p)) ? old : new Set([...old, ...pages])))
-    add(page)
-    const timer = setTimeout(add, 250, page - 1, page + 1)
-    return () => clearTimeout(timer)
-  }, [page, turning])
-  return drawn
-}
-
 /** The bars lie on top of the pages. With large text they get higher, and the pages must
  *  keep that much room free. */
 function useRoomForBars(book: { current: HTMLElement | null }) {
@@ -157,7 +133,7 @@ function useRoomForBars(book: { current: HTMLElement | null }) {
       }
     }
     const sizes = new ResizeObserver(measure)
-    box.querySelectorAll('.glass').forEach((bar) => sizes.observe(bar))
+    box.querySelectorAll('.book-top, .book-controls').forEach((bar) => sizes.observe(bar))
     return () => sizes.disconnect()
   }, [book])
 }

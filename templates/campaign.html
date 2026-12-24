@@ -2,20 +2,19 @@
 {% import "macros.html" as ui %}
 {% block title %}{% if let Some(c) = campaign %}{{ c.name }}{% else %}Add campaign{% endif %}{% endblock %}
 {% block content %}
-<a class="back" href="/dashboard/campaigns">Back to campaigns</a>
 {% if let Some(c) = campaign %}
-<div class="lead-head"><h1>{{ c.name }}</h1><span class="badge{% if c.state == "Running" %} booked{% endif %}">{{ c.state }}</span>{% if c.demo %}<span class="badge">Demo data</span>{% endif %}</div>
+<div class="page-head lead-head card glass"><a class="back" href="/dashboard/campaigns">Back to campaigns</a><h1>{{ c.name }}</h1><span class="badge{% if c.state == "Running" %} good{% endif %}">{{ c.state }}</span>{% if c.demo %}<span class="badge">Demo data</span>{% endif %}</div>
 {% call ui::messages(errors, saved) %}{% endcall %}
-<section class="panel link-panel">
+<section class="card glass link-panel">
   <div>
     <h2>Chat link</h2>
     <p class="hint">Use this link only in this ad, so its leads are counted here.</p>
     <div class="copy">
-      <input id="link" aria-label="Chat link" readonly value="{{ c.link }}">
-      <button type="button" data-copy="link">Copy</button>
+      <input class="input" id="link" aria-label="Chat link" readonly value="{{ c.link }}">
+      <button class="button" type="button" data-copy="link">Copy</button>
     </div>
     <p id="copied" class="hint" role="status"></p>
-    {% if c.local_link %}<p class="error">This link works only on this computer. Set PUBLIC_URL in .env to your website's address before you use it in an ad.</p>{% endif %}
+    {% if c.local_link %}<p class="field-error">This link works only on this computer. Set PUBLIC_URL in .env to your website's address before you use it in an ad.</p>{% endif %}
     {% if c.state != "Running" %}<p>This campaign is not running now. The link opens your normal chat, and new leads count as Direct.</p>
     {% else if c.project.is_some() && !c.card_shown %}<p>The project has nothing available now, so the chat opens without its card.</p>{% endif %}
   </div>
@@ -25,49 +24,49 @@
   </div>
 </section>
 {% else %}
-<h1>Add campaign</h1>
+<div class="page-head card glass"><a class="back" href="/dashboard/campaigns">Back to campaigns</a><h1>Add campaign</h1></div>
 {% call ui::messages(errors, false) %}{% endcall %}
 {% endif %}
 {% if layout.owner %}
 <form class="edit" method="post" action="/dashboard/campaigns{% if let Some(c) = campaign %}/{{ c.id }}{% endif %}">
   <input type="hidden" name="csrf" value="{{ layout.csrf }}">
-  <fieldset>
+  <fieldset class="card glass">
     <legend>Details</legend>
     <div class="fields">
-      <label class="wide">Name <span class="hint">Buyers never see it</span> <input name="name" maxlength="80" required value="{{ form.name }}"></label>
+      <label class="wide">Name <span class="hint">Buyers never see it</span> <input class="input" name="name" maxlength="80" required value="{{ form.name }}"></label>
       <label>Source
-        <select name="source" required>
+        <select class="input" name="source" required>
           <option value="">Choose</option>
           {% for source in sources %}<option{% if form.source == source.name() %} selected{% endif %}>{{ source.name() }}</option>
           {% endfor %}
         </select></label>
       <label>Status
-        <select name="active">
+        <select class="input" name="active">
           <option value="yes">Active</option>
           <option value="no"{% if !form.active %} selected{% endif %}>Stopped</option>
         </select></label>
-      <label>Start date <input name="starts_on" type="date" required value="{{ form.starts_on }}"></label>
-      <label>End date <span class="hint">Empty: until you stop it</span> <input name="ends_on" type="date" value="{{ form.ends_on }}"></label>
+      <label>Start date <input class="input" name="starts_on" type="date" required value="{{ form.starts_on }}"></label>
+      <label>End date <span class="hint">Empty: until you stop it</span> <input class="input" name="ends_on" type="date" value="{{ form.ends_on }}"></label>
       <label class="wide">Project <span class="hint">Optional. The chat then starts with its card, while something in it is available.</span>
-        <select name="project">
+        <select class="input" name="project">
           <option value="">No project</option>
           {% for (id, name) in projects %}<option value="{{ id }}"{% if form.project == id.to_string() %} selected{% endif %}>{{ name }}</option>
           {% endfor %}
         </select></label>
-      <label>Ad spend in rupees <span class="hint">Optional. The total until now. Staff can't see it.</span> <input name="spend" inputmode="numeric" maxlength="20" value="{{ form.spend }}"></label>
+      <label>Ad spend in rupees <span class="hint">Optional. The total until now. Staff can't see it.</span> <input class="input" name="spend" inputmode="numeric" maxlength="20" value="{{ form.spend }}"></label>
     </div>
   </fieldset>
-  <div class="actions"><button>Save campaign</button><a class="button outline" href="/dashboard/campaigns">Cancel</a></div>
+  <div class="actions"><button class="button main">Save campaign</button><a class="button danger" href="/dashboard/campaigns">Cancel</a></div>
 </form>
 {% else if let Some(c) = campaign %}
-<section class="panel">
+<section class="card glass">
   <h2>Details</h2>
-  <dl>
+  <dl class="details">
     <dt>Source</dt><dd>{{ c.source }}</dd>
     <dt>Dates</dt><dd>{{ c.dates }}</dd>
     <dt>Project</dt><dd>{% if let Some(name) = c.project %}{{ name }}{% else %}None{% endif %}</dd>
   </dl>
-  <p class="hint usage">Only an owner can change a campaign.</p>
+  <p class="hint">Only an owner can change a campaign.</p>
 </section>
 {% endif %}
 {% endblock %}

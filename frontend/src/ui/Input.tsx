@@ -1,5 +1,4 @@
 import { useId, type InputHTMLAttributes, type Ref } from 'react'
-import { ToneIcon } from './icons'
 
 type InputProps = InputHTMLAttributes<HTMLInputElement> & {
   label: string
@@ -15,9 +14,9 @@ export function Input({ label, hint, error, ...rest }: InputProps) {
   return (
     <div className="field">
       <label htmlFor={id}>{label}</label>
-      <input {...rest} id={id} aria-describedby={described || undefined} aria-invalid={error ? true : undefined} />
+      <input {...rest} className="input" id={id} aria-describedby={described || undefined} aria-invalid={error ? true : undefined} />
       {hint && <p id={`${id}-hint`} className="hint">{hint}</p>}
-      {error && <p id={`${id}-error`} className="field-error"><ToneIcon tone="bad" />{error}</p>}
+      {error && <p id={`${id}-error`} className="field-error">{error}</p>}
     </div>
   )
 }

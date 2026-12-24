@@ -1,0 +1,16 @@
+/* The fonts of the React pages, from npm packages. The pages made by Rust load the same
+   files in static/style.css. */
+@font-face {
+  font-family: 'Red Hat Display';
+  src: url('@fontsource-variable/red-hat-display/files/red-hat-display-latin-wght-normal.woff2') format('woff2');
+  font-weight: 300 900;
+  font-display: swap;
+}
+/* Only for the rupee sign, which Red Hat Display doesn't have. */
+@font-face {
+  font-family: 'Anek Latin';
+  src: url('@fontsource-variable/anek-latin/files/anek-latin-latin-wght-normal.woff2') format('woff2');
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range: U+20B9;
+}

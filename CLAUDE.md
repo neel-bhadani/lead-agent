@@ -192,7 +192,8 @@ The agent and tools must not know which mode is used. All data goes through inte
 ## Web chat and dashboard
 - src/chat.rs (ChatService) handles messages for any channel: length, 10 messages per minute, one at a time, a 45 second safety limit and friendly errors. It knows nothing about HTTP. WhatsApp must use it too.
 - src/web.rs has the routes and cookies. src/dashboard.rs has the dashboard pages.
-- The builder name and main colour come from the settings. CSS uses var(--main) from /c/name/brand.css or /dashboard/brand.css.
+- The builder name and main colour come from the settings. The colour is only used behind the builder's initial (.monogram, var(--main) from /c/name/brand.css). Everything else has the colours of Aurora Evening.
+- static/chat.js sets --view-height from visualViewport, so the input stays above a phone's keyboard.
 - src/cards.rs has the cards. Card::add shows each project once per reply and drops closest options when there are real results. They are built from the database, never from the AI's text, and saved with the reply. Confirm and Change send a normal buyer message.
 - The lead comes only from the cookie, in current_lead in src/web.rs. The database keeps only a hash of the cookie. Each builder's link has its own cookie, __Host-chat-{builder id}, so one browser is a separate lead for each builder.
 - The page calls POST /c/name/session before each message. A new browser gets its lead then, so opening the page alone creates no lead.
@@ -207,10 +208,10 @@ The agent and tools must not know which mode is used. All data goes through inte
 ## React pages
 - We are moving the frontend to React, TypeScript and Vite in frontend/, in phases. Build only the phase I ask for.
   - Phase 1 (done): basic components, the landing page at /, login and change password.
-  - Phase 2: dashboard in dark colours with no moving background, in three parts.
+  - Phase 2: dashboard, in three parts.
     - 2a (done): the frame, Overview, Leads, one lead with chat and sales, Visits and Alerts.
     - 2b: projects, unit types, custom fields, CSV import and campaigns. 2c: settings, connection and users.
-  - Phase 3: buyer chat, light, with the builder's own colour. Phase 4: platform admin, then remove the old pages.
+  - Phase 3: buyer chat, in the design it has now. Phase 4: platform admin, then remove the old pages.
 - Every rule stays in Rust. React only shows data and sends requests. Old pages keep working until each one is replaced.
 - src/frontend.rs reads frontend/dist once on start and serves it at the same address. Without a build the old pages are shown, which is also what most Rust tests use. A new build needs a restart.
 - frontend/src/main.tsx chooses the page from the address. For a private page without a login, Rust sends the same files with a 401, and the login is shown at that address. After the login the same address opens again (placeAfterLogin in frontend/src/addresses.ts). There is never a return address in a link.
@@ -223,14 +224,26 @@ The agent and tools must not know which mode is used. All data goes through inte
 - frontend/src/dashboard has the pages. router.tsx keeps filters and page number in the address and the scroll position in sessionStorage. useDraft keeps half-typed text in sessionStorage per builder and person, and logging out removes it. isDashboard in addresses.ts lists the React pages, also for vite.config.ts.
 - Table shows cards when its own space is under 780px, not by the width of the screen.
 - React tests are in frontend/src/tests (vitest, with made-up answers from server.ts). They never use the network.
-- All colours, sizes and fonts are in frontend/src/theme/tokens.css. Use the names, never a colour code in another file.
-- Aurora green is only for the main button and good status. Never show status by colour alone: Badge has a shape and a word for each tone.
 - Components are in frontend/src/ui. To see them all: npm --prefix frontend run dev, then /components.html. That page is not in the build.
-- The font (Anek Latin) comes from an npm package and is served by us. Load nothing from other websites.
-- frontend/src/sky draws the aurora, stars and city. The aurora canvas is very small and scaled up. It stops when it is not visible, the tab is hidden, the visitor pauses it, or they asked for less motion.
-- The main page at / is a book of 5 pages: frontend/src/pages/Landing.tsx has the text, frontend/src/book the turning (useBook.ts), the pictures and the styles. The open page is in the address (/#how-it-works), so never change an id. The browser's page never scrolls; a page that is too long scrolls inside itself.
+- The main page at / is a book of 5 pages: frontend/src/pages/Landing.tsx has the text, frontend/src/book the page change (useBook.ts, under 200ms; buttons, arrow keys and swipe), the pictures and the styles. The open page is in the address (/#how-it-works), so never change an id. The browser's page never scrolls; a page that is too long scrolls inside itself.
 - "npm run build" also runs prerender.mjs. It writes dist/landing.html, the main page with all its text in the HTML, and Rust sends that file only at /. So Landing.tsx must also render without a browser: use window and matchMedia only in effects or with a server value.
 - The landing page may only say what the app really does. No invented customers, reviews, numbers or awards.
+
+## Design: Aurora Evening
+- This is the only theme, for every page, at any hour. No light mode, no theme switch, no other colours.
+- frontend/src/theme/tokens.css has all colours, sizes and spaces. No other file may have a colour code, except evening-sky.svg.
+- React and the pages made by Rust share the same CSS files: tokens.css, base.css and ui.css. src/web.rs joins them with static/style.css into /style.css, and frontend/src/dashboard/dashboard.css with static/dashboard.css into /dashboard.css. So change a component only in frontend/src/ui, then build both.
+- frontend/public/assets has evening-sky.svg (one fixed layer behind every page, it never moves) and icons.svg (used as a CSS mask, class "icon name"). They are real files at /assets, never data: URLs. Without a React build, the Rust pages have only the night colour and a system font.
+- Text always sits on glass, never on the sky. Use the class glass. Glass inside glass becomes a plain inner area without blur by itself. Dialogs, menus and bars use "glass dense", which nothing shows through.
+- With less transparency, more contrast or no blur support, glass is one solid colour.
+- Font: Red Hat Display. It has no rupee sign, so Anek Latin is loaded only for U+20B9. Nothing is smaller than 14px, and nothing is in capitals only. Load nothing from other websites.
+- Spaces are 4, 8, 12, 16, 20, 24, 32 or 48px, with 14px between cards. Everything clickable is at least 44px high.
+- One main button (accent) per card or page. Red (danger) is only for delete, cancel, undo and switching off.
+- Status is never shown by colour alone: circle is good, triangle is waiting, square is bad, ring is new.
+- Text needs a contrast of at least 4.5 to 1, borders of inputs 3 to 1. Focus is a 3px ring.
+- Animations only on hover, press, open and close, under 200ms, and none if the visitor asked for less motion.
+- The dashboard has a side menu from 900px, and a bar at the bottom with More below that. templates/frame.html is the same menu for the Rust pages: change both together.
+- Screenshots of every page are in design/screens/evening.
 
 ## Settings
 - src/settings.rs has the settings, their defaults and the visit day check. They are saved as JSON in one row per builder. A new setting needs a default, so older saves still open.

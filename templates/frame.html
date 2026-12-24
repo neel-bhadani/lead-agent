@@ -1,0 +1,24 @@
+{% macro main_links(layout) %}
+<a href="/dashboard"{% if layout.active == "overview" %} aria-current="page"{% endif %}><span class="icon overview" aria-hidden="true"></span><span>Overview</span></a>
+<a href="/dashboard/leads"{% if layout.active == "leads" %} aria-current="page"{% endif %}><span class="icon leads" aria-hidden="true"></span><span>Leads</span></a>
+<a href="/dashboard/visits"{% if layout.active == "visits" %} aria-current="page"{% endif %}><span class="icon visits" aria-hidden="true"></span><span>Visits</span></a>
+<a href="/dashboard/alerts"{% if layout.active == "alerts" %} aria-current="page"{% endif %}><span class="icon alerts" aria-hidden="true"></span><span>Alerts</span>{% if layout.open_alerts > 0 %} <span class="count">{{ layout.open_alerts }}</span> <span class="visually-hidden">open</span>{% endif %}</a>
+{% endmacro %}
+
+{% macro more_links(layout) %}
+<a href="/dashboard/projects"{% if layout.active == "projects" %} aria-current="page"{% endif %}><span class="icon projects" aria-hidden="true"></span><span>Projects</span></a>
+<a href="/dashboard/campaigns"{% if layout.active == "campaigns" %} aria-current="page"{% endif %}><span class="icon campaigns" aria-hidden="true"></span><span>Campaigns</span></a>
+{% if layout.owner %}<a href="/dashboard/connection"{% if layout.active == "connection" %} aria-current="page"{% endif %}><span class="icon connection" aria-hidden="true"></span><span>Connection</span></a>
+<a href="/dashboard/settings"{% if layout.active == "settings" %} aria-current="page"{% endif %}><span class="icon settings" aria-hidden="true"></span><span>Settings</span></a>
+<a href="/dashboard/users"{% if layout.active == "users" %} aria-current="page"{% endif %}><span class="icon users" aria-hidden="true"></span><span>Users</span></a>{% endif %}
+{% endmacro %}
+
+{% macro builder(layout) %}
+<span class="brand">{{ layout.brand }}</span>
+<span class="badge{% if layout.connected %} good{% endif %}"><span class="visually-hidden">Mode: </span>{% if layout.connected %}Connected{% else %}Built-in{% endif %}</span>
+{% endmacro %}
+
+{% macro account(csrf) %}
+<a href="/password">Change password</a>
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Log out</button></form>
+{% endmacro %}

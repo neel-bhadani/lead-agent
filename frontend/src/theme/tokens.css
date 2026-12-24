@@ -1,42 +1,69 @@
-/* All colours, sizes and fonts of the React pages. Other files only use these names,
-   also the drawing in src/sky. */
-
-@font-face {
-  font-family: 'Anek Latin';
-  src: url('@fontsource-variable/anek-latin/files/anek-latin-latin-wght-normal.woff2') format('woff2');
-  font-weight: 100 800;
-  font-display: swap;
-}
+/* Aurora Evening, the only theme. All colours, sizes and spaces of every page, also of the
+   pages made by Rust. Other files only use these names, never a colour code. */
 
 :root {
   color-scheme: dark;
 
-  /* The theme */
-  --night: #04101a;
-  --surface: #0e2a33;
-  /* Only for the main button and good status */
-  --aurora: #3fe0a0;
-  --violet: #8a7cff;
-  --danger: #ff6b5e;
-  --text: #eaf6f2;
-  --muted: #a9c4c0;
-  /* The main page only: longer text, and the text on its main button */
-  --body: #c4d8d4;
-  --on-aurora: #04241e;
+  --night: #2b1450;
+  --text: #fff0f6;
+  --muted: #e9cfe5;
+  /* The main button, the active icon and progress */
+  --accent: #ffabbc;
+  --on-accent: #3b0a22;
+  --accent-light: color-mix(in srgb, var(--accent) 80%, var(--text));
+  /* Behind every status label and message. The three status colours are only read on it. */
+  --pill: #1f0c38;
+  --good: #72e6a8;
+  --warn: #ffd27a;
+  --bad: #ffb0a8;
+  /* Fill of buttons that delete, cancel or switch off */
+  --danger: #a3182a;
+  --white: #ffffff;
+  /* Borders of inputs, selects and checkboxes */
+  --edge: #b99ac4;
+  --line: rgb(255 255 255 / .15);
 
-  /* Made from the theme */
-  --raised: color-mix(in srgb, var(--surface) 88%, var(--text));
-  --line: color-mix(in srgb, var(--muted) 24%, transparent);
-  /* Edges of inputs and buttons need more contrast than a simple line */
-  --edge: color-mix(in srgb, var(--muted) 72%, var(--night));
-  --aurora-light: color-mix(in srgb, var(--aurora) 82%, white);
-  --city-glow: #14424c;
-  --city-far: #0c2935;
-  --city-near: #020a10;
+  /* Inside glass */
+  --inner: rgb(255 255 255 / .09);
+  --button: rgb(255 255 255 / .08);
+  --hover: rgb(255 255 255 / .16);
+  --field: color-mix(in srgb, var(--pill) 72%, transparent);
+  --behind-dialog: rgb(20 6 38 / .62);
 
-  --font: 'Anek Latin', system-ui, 'Segoe UI', Roboto, 'Noto Sans', sans-serif;
-  --radius: 10px;
-  --radius-large: 16px;
-  /* The smallest size that is easy to touch */
-  --touch: 46px;
+  /* Glass. First the solid kind, for browsers that can't blur. */
+  --glass-solid: #2c154e;
+  --glass: var(--glass-solid);
+  --glass-dense: var(--glass-solid);
+  --glass-edge: rgb(190 205 235 / .42);
+  --glass-shadow: inset 0 1px 0 rgb(255 255 255 / .2), inset 0 -1px 0 rgb(255 255 255 / .07), 0 14px 36px rgb(0 0 0 / .2);
+  --glass-blur: none;
+
+  --font: 'Red Hat Display', 'Anek Latin', system-ui, 'Segoe UI', Roboto, 'Noto Sans', sans-serif;
+  --title: 2.375rem;
+  --section: 1.5rem;
+  --heading: 1.25rem;
+  --small: .875rem;
+  --bold: 750;
+  --half-bold: 650;
+
+  --radius: 16px;
+  --radius-button: 12px;
+  --radius-input: 9px;
+  /* Between cards. All other spaces are 4, 8, 12, 16, 20, 24, 32 or 48px. */
+  --gap: 14px;
+  /* The smallest height that is easy to touch */
+  --touch: 44px;
+  --quick: .15s ease-out;
 }
+@media (max-width: 640px) { :root { --title: 1.875rem; } }
+
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  :root {
+    --glass: linear-gradient(150deg, rgb(44 21 78 / .76), rgb(44 21 78 / .92));
+    /* For dialogs, menus and bars that lie on top of text */
+    --glass-dense: rgb(44 21 78 / .99);
+    --glass-blur: blur(22px) saturate(1.7);
+  }
+}
+@media (prefers-reduced-transparency: reduce) { :root { --glass: var(--glass-solid); --glass-dense: var(--glass-solid); --glass-blur: none; } }
+@media (prefers-contrast: more) { :root { --glass: var(--glass-solid); --glass-dense: var(--glass-solid); --glass-blur: none; } }

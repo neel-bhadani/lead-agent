@@ -1,17 +1,19 @@
-/* Looks different from the dashboard on purpose, so nobody mixes them up. */
+
+/* The fake CRM, after tokens.css. It has the same colours, but no sky and no glass, and a
+   yellow line on top, so nobody mixes it up with the dashboard. */
 * { box-sizing: border-box; }
-body { margin: 0; background: #fff; color: #1d1d1d; font: 16px/1.5 system-ui, sans-serif; }
-header { padding: 14px 24px; border-bottom: 4px solid #8a5a00; background: #fff3d6; }
+body { margin: 0; background: var(--glass-solid); color: var(--text); font: 1rem/1.5 var(--font); }
+header { padding: 16px 24px; border-top: 8px solid var(--warn); background: var(--pill); }
 main { padding: 8px 24px 48px; }
 h1, header p { margin: 0; }
-h1 { font-size: 1.4rem; }
-h2 { margin: 24px 0 8px; font-size: 1.1rem; }
+h1 { font-size: var(--section); }
+h2 { margin: 24px 0 8px; font-size: var(--heading); }
 .scroll { overflow-x: auto; }
 table { min-width: 100%; border-collapse: collapse; }
-th, td { padding: 8px 12px; border: 1px solid #cfcfcf; text-align: left; vertical-align: top; }
-th { background: #f3f3f3; font: 600 .88rem/1.5 ui-monospace, monospace; }
-form { display: flex; gap: 6px; }
-button { min-height: 36px; padding: 4px 12px; border: 1px solid #8a5a00; border-radius: 4px; background: #fff; color: #6b4600; font: inherit; cursor: pointer; }
-button:hover { background: #fff3d6; }
-:focus-visible { outline: 3px solid #8a5a00; outline-offset: 2px; }
-.hint { margin: 6px 0; color: #595959; }
+th, td { padding: 8px 12px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+th { background: var(--pill); font: 600 var(--small)/1.5 ui-monospace, monospace; }
+form { display: flex; gap: 8px; }
+button { min-height: var(--touch); padding: 8px 12px; border: 1px solid var(--glass-edge); border-radius: var(--radius-button); background: var(--button); color: var(--text); font: inherit; cursor: pointer; }
+button:hover { background: var(--hover); }
+:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
+.hint { margin: 8px 0; color: var(--muted); }

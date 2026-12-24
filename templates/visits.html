@@ -2,22 +2,27 @@
 {% import "macros.html" as ui %}
 {% block title %}Visits{% endblock %}
 {% block content %}
-<h1>Visits</h1>
-{% call ui::project_filter("/dashboard/visits", projects) %}{% endcall %}
+<div class="page-head card glass"><h1>Visits</h1>{% call ui::project_filter("/dashboard/visits", projects) %}{% endcall %}</div>
 {% call ui::visit_warning(visits_to_check, false) %}{% endcall %}
+<section class="card glass">
 <h2>Upcoming</h2>
 {% if upcoming.is_empty() %}
-<div class="empty"><h3>No upcoming visits</h3><p>A visit appears here after a buyer confirms it in the chat.</p></div>
+<div class="state"><h3>No upcoming visits</h3><p>A visit appears here after a buyer confirms it in the chat.</p></div>
 {% else %}
 {% call ui::visit_table(upcoming) %}{% endcall %}
 {% endif %}
+</section>
 {% if !other_list.is_empty() %}
+<section class="card glass">
 <h2>Upcoming, for projects that are not in your current list</h2>
 <p class="hint">{% call ui::other_list_text(layout.connected) %}{% endcall %}</p>
 {% call ui::visit_table(other_list) %}{% endcall %}
+</section>
 {% endif %}
 {% if !past.is_empty() %}
+<section class="card glass">
 <h2>Past</h2>
 {% call ui::visit_table(past) %}{% endcall %}
+</section>
 {% endif %}
 {% endblock %}

@@ -21,14 +21,29 @@ function brotli(): Plugin {
   }
 }
 
+/** The colour of the browser's own bar, so that tokens.css stays the only file with it. */
+function browserColour(): Plugin {
+  return {
+    name: 'browser-colour',
+    transformIndexHtml: (html) =>
+      html.replace('%NIGHT%', /--night: (#\w+)/.exec(readFileSync('src/theme/tokens.css', 'utf8'))![1]!),
+  }
+}
+
 export default defineConfig({
-  plugins: [react(), brotli()],
+  plugins: [react(), brotli(), browserColour()],
   build: {
     // The security headers allow only files, no data: addresses.
     assetsInlineLimit: 0,
     modulePreload: { polyfill: false },
     // prerender.mjs reads the names of the files from it.
     manifest: true,
+    rolldownOptions: {
+      output: {
+        // The pages made by Rust use the fonts too, so their names must stay the same.
+        assetFileNames: ({ names }) => `assets/[name]${names[0]?.endsWith('.woff2') ? '' : '-[hash]'}[extname]`,
+      },
+    },
   },
   server: {
     // While developing, Vite shows the React pages and axum does the rest.
@@ -36,6 +51,7 @@ export default defineConfig({
       '^/(api|c|admin|logout)(/|\\?|$)': 'http://127.0.0.1:3000',
       // The pages of the dashboard that are not React yet
       '^/dashboard/(?!leads|visits|alerts)': 'http://127.0.0.1:3000',
+      '^/assets/.*\\.woff2$': 'http://127.0.0.1:3000',
       '^/(brand|style|chat|dashboard)\\.(css|js)$': 'http://127.0.0.1:3000',
     },
   },

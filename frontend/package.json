@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@fontsource-variable/anek-latin": "^5.3.1",
+    "@fontsource-variable/red-hat-display": "^5.3.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

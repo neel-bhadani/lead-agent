@@ -1,4 +1,4 @@
-import { Button, Empty, Input, Pages, Select } from '../ui'
+import { Button, Card, Empty, Input, Pages, Select } from '../ui'
 import type { LeadsData } from './data'
 import { LeadTable } from './parts'
 import { go, replace, useAddress, withFilters, withPage } from './router'
@@ -19,7 +19,7 @@ export function Leads({ data, exact }: { data: LeadsData; exact: boolean }) {
   const filtered = FILTERS.some((name) => value(name).trim())
   const first = (page - 1) * 25 + 1
   return (
-    <>
+    <Card>
       <form className="filters" role="search" onSubmit={(event) => event.preventDefault()}>
         <Input label="Search" type="search" placeholder="Name, phone or area" maxLength={100} autoComplete="off"
           value={value('q')} onChange={(event) => replace(withFilters(address, { q: event.target.value }))} />
@@ -42,7 +42,7 @@ export function Leads({ data, exact }: { data: LeadsData; exact: boolean }) {
         </Select>
         {filtered && <Button onClick={() => go('/dashboard/leads')}>Clear</Button>}
       </form>
-      <p className="muted" role="status">
+      <p className="muted showing" role="status">
         {!exact ? 'Searching' : total === 0 ? '' : `Showing ${first} to ${first + rows.length - 1} of ${total} ${filtered ? `matching leads (${data.all} in all)` : 'leads'}`}
       </p>
       {data.all === 0 ? <Empty title="No leads yet">A lead appears here when a buyer sends their first message in the web chat.</Empty>
@@ -56,6 +56,6 @@ export function Leads({ data, exact }: { data: LeadsData; exact: boolean }) {
             <Pages page={page} pages={pages} onPage={(page) => go(withPage(address, page))} />
           </>
         )}
-    </>
+    </Card>
   )
 }

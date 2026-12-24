@@ -2,42 +2,41 @@
 {% import "macros.html" as ui %}
 {% block title %}{% if id.is_some() %}Edit project{% else %}Add project{% endif %}{% endblock %}
 {% block content %}
-<a class="back" href="/dashboard/projects{% if let Some(id) = id %}/{{ id }}{% endif %}">Back</a>
-<h1>{% if id.is_some() %}Edit project{% else %}Add project{% endif %}</h1>
+<div class="page-head card glass"><a class="back" href="/dashboard/projects{% if let Some(id) = id %}/{{ id }}{% endif %}">Back</a><h1>{% if id.is_some() %}Edit project{% else %}Add project{% endif %}</h1></div>
 {% call ui::messages(errors, false) %}{% endcall %}
 <form class="edit" method="post" action="/dashboard/projects{% if let Some(id) = id %}/{{ id }}{% endif %}">
   <input type="hidden" name="csrf" value="{{ layout.csrf }}">
-  <fieldset>
+  <fieldset class="card glass">
     <legend>Details</legend>
     <div class="fields">
       <p class="wide hint">Leave empty what isn't known. The assistant then tells buyers it doesn't have that detail.{% if id.is_none() %} Unit types and prices come next.{% endif %}</p>
-      <label class="wide">Name <input name="name" maxlength="80" required value="{{ form.name }}"></label>
+      <label class="wide">Name <input class="input" name="name" maxlength="80" required value="{{ form.name }}"></label>
       <label>Type
-        <select name="kind" required>
+        <select class="input" name="kind" required>
           <option value="">Choose</option>
           {% for kind in kinds %}<option{% if form.kind == kind.name() %} selected{% endif %}>{{ kind.name() }}</option>
           {% endfor %}
         </select></label>
       <label>Status
-        <select name="stage">
+        <select class="input" name="stage">
           <option value="">Not known</option>
           {% for stage in stages %}<option{% if form.stage == stage.name() %} selected{% endif %}>{{ stage.name() }}</option>
           {% endfor %}
         </select></label>
-      <label>Area <input name="area" maxlength="80" required value="{{ form.area }}"></label>
-      <label>City <input name="city" maxlength="80" value="{{ form.city }}"></label>
-      <label class="wide">Address <input name="address" maxlength="200" value="{{ form.address }}"></label>
-      <label>Possession date <input name="possession_date" type="date" value="{{ form.possession_date }}"></label>
-      <label>RERA number <span class="hint">Optional</span> <input name="rera" maxlength="60" value="{{ form.rera }}"></label>
-      <label class="wide">Description <textarea name="description" maxlength="1000">{{ form.description }}</textarea></label>
-      <label class="wide">Amenities <span class="hint">With commas: Gym, Lift, Garden</span> <input name="amenities" maxlength="500" value="{{ form.amenities }}"></label>
+      <label>Area <input class="input" name="area" maxlength="80" required value="{{ form.area }}"></label>
+      <label>City <input class="input" name="city" maxlength="80" value="{{ form.city }}"></label>
+      <label class="wide">Address <input class="input" name="address" maxlength="200" value="{{ form.address }}"></label>
+      <label>Possession date <input class="input" name="possession_date" type="date" value="{{ form.possession_date }}"></label>
+      <label>RERA number <span class="hint">Optional</span> <input class="input" name="rera" maxlength="60" value="{{ form.rera }}"></label>
+      <label class="wide">Description <textarea class="input" name="description" maxlength="1000">{{ form.description }}</textarea></label>
+      <label class="wide">Amenities <span class="hint">With commas: Gym, Lift, Garden</span> <input class="input" name="amenities" maxlength="500" value="{{ form.amenities }}"></label>
       <label class="wide">Shown to buyers <span class="hint">Hidden: buyers never hear about this project or its unit types.</span>
-        <select name="active">
+        <select class="input" name="active">
           <option value="yes">Active</option>
           <option value="no"{% if form.hidden %} selected{% endif %}>Hidden</option>
         </select></label>
     </div>
   </fieldset>
-  <div class="actions"><button>Save project</button><a class="button outline" href="/dashboard/projects{% if let Some(id) = id %}/{{ id }}{% endif %}">Cancel</a></div>
+  <div class="actions"><button class="button main">Save project</button><a class="button danger" href="/dashboard/projects{% if let Some(id) = id %}/{{ id }}{% endif %}">Cancel</a></div>
 </form>
 {% endblock %}

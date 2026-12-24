@@ -1,6 +1,5 @@
 import { useRef, useState } from 'react'
-import { Badge, Button, Notice, Select, Table, useToast, type Column } from '../ui'
-import type { Tone } from '../ui/icons'
+import { Badge, Button, Notice, Select, Table, Tabs, useToast, type Column, type Tone } from '../ui'
 import { useDashboard } from './context'
 import { markDone, type AlertRow, type Choice, type LeadRow, type Status, type VisitRow } from './data'
 import { go, Link, useAddress, withFilters } from './router'
@@ -15,7 +14,7 @@ export function ProjectFilter({ projects }: { projects: Choice[] }) {
   const chosen = new URLSearchParams(address.split('?')[1]).get('project') ?? ''
   if (projects.length < 2) return null
   return (
-    <div className="filters">
+    <div className="project-filter">
       <Select label="Project" value={chosen} onChange={(event) => go(withFilters(address, { project: event.target.value }))}>
         <option value="">All projects</option>
         {projects.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
@@ -35,9 +34,9 @@ const LEAD_COLUMNS: Column<LeadRow>[] = [
   ) },
   { label: 'Phone', cell: (lead) => <Phone number={lead.phone} /> },
   { label: 'Area', cell: (lead) => lead.area },
-  { label: 'BHK', cell: (lead) => lead.bhk },
+  { label: 'BHK', extra: true, cell: (lead) => lead.bhk },
   { label: 'Budget', cell: (lead) => <span className="nowrap">{lead.budget}</span> },
-  { label: 'Campaign', cell: (lead) => lead.campaign },
+  { label: 'Campaign', extra: true, cell: (lead) => lead.campaign },
   { label: 'Status', cell: (lead) => <LeadStatus status={lead.status} /> },
   { label: 'Last message', cell: (lead) => lead.last_message },
 ]
@@ -137,12 +136,8 @@ export function Lists({ label, lists }: { label: string; lists: { show: string; 
   const address = useAddress()
   const shown = new URLSearchParams(address.split('?')[1]).get('show') ?? ''
   return (
-    <nav className="lists" aria-label={label}>
-      {lists.map((list) => (
-        <Link key={list.show} href={withFilters(address, { show: list.show })} aria-current={shown === list.show ? 'true' : undefined}>
-          {list.label} <span className="muted">{list.count}</span>
-        </Link>
-      ))}
-    </nav>
+    <Tabs label={label} link={Link} tabs={lists.map((list) => ({
+      href: withFilters(address, { show: list.show }), label: list.label, count: list.count, current: shown === list.show,
+    }))} />
   )
 }

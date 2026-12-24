@@ -1,94 +1,30 @@
-/* Shared by every page. --main comes from /brand.css. */
-:root {
-  --tint: color-mix(in srgb, var(--main) 9%, white);
-  --page: #f6f4f0;
-  --surface: #fff;
-  --line: #dfdad1;
-  --control: #8d877c;
-  --text: #24221e;
-  --muted: #625d54;
-  --danger: #a3261c;
+
+/* Only for the pages made by Rust. /style.css starts with tokens.css, base.css and ui.css of
+   frontend/src, so both kinds of pages look the same. The fonts are files of the React build. */
+@font-face {
+  font-family: 'Red Hat Display';
+  src: url('/assets/red-hat-display-latin-wght-normal.woff2') format('woff2');
+  font-weight: 300 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Anek Latin';
+  src: url('/assets/anek-latin-latin-wght-normal.woff2') format('woff2');
+  font-weight: 100 800;
+  font-display: swap;
+  unicode-range: U+20B9;
 }
 
-* { box-sizing: border-box; }
-[hidden] { display: none !important; }
+textarea.input { display: block; min-height: 88px; resize: vertical; field-sizing: content; }
+.check .hint { flex: 1; }
 
-html { background: var(--page); }
-body {
-  margin: 0;
-  background: var(--page);
-  color: var(--text);
-  font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-}
-h1, h2, h3, p, dl, dd, ul { margin: 0; padding: 0; }
-h1 { font: 600 1.6rem/1.25 Georgia, "Times New Roman", serif; }
-h2 { font-size: 1.05rem; line-height: 1.35; }
-h3 { font-size: 1rem; line-height: 1.4; }
-a { color: var(--main); }
-
-button, .button {
-  display: inline-block;
-  min-height: 44px; /* easy to tap */
-  padding: 9px 18px;
-  border: 1px solid var(--main);
-  border-radius: 8px;
-  background: var(--main);
-  color: #fff;
-  font: inherit;
-  font-weight: 600;
-  text-decoration: none;
-  cursor: pointer;
-}
-button:hover, .button:hover { background: color-mix(in srgb, var(--main) 88%, black); }
-button:disabled { opacity: .55; cursor: default; }
-button.outline, .button.outline { background: var(--surface); color: var(--main); }
-button.outline:hover, .button.outline:hover { background: var(--tint); }
-button.link {
-  min-height: 0;
-  padding: 4px 2px;
-  border: 0;
-  background: none;
-  color: var(--main);
-  text-decoration: underline;
-}
-
-input, select, textarea {
-  min-height: 44px;
-  padding: 9px 12px;
-  border: 1px solid var(--control);
-  border-radius: 8px;
-  background: var(--surface);
-  color: inherit;
-  font: inherit; /* 16px, so iPhones don't zoom in */
-}
-:focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
-
-.muted { color: var(--muted); }
-.error { padding: 10px 14px; border-radius: 8px; background: #fbeceb; color: var(--danger); }
-.monogram {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 42px;
-  height: 42px;
-  border-radius: 8px;
-  background: var(--main);
-  color: #fff;
-  font: 600 1.35rem/1 Georgia, "Times New Roman", serif;
-}
-.visually-hidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
+/* The builder's initial in their own colour, from /c/name/brand.css. The settings only accept
+   colours that white text can be read on. */
+.monogram { display: grid; flex: none; place-items: center; width: 44px; height: 44px; border: 1px solid var(--glass-edge); border-radius: var(--radius-button); background: var(--main, var(--pill)); color: var(--white); font-size: var(--heading); font-weight: var(--bold); }
 
 /* A page with only a short text or a small form */
-.note-page { display: grid; gap: 14px; max-width: 480px; margin: 10vh auto 0; padding: 0 20px 40px; }
-.note-page form { display: grid; gap: 6px; }
-.note-page label { margin-top: 8px; font-weight: 600; }
-.note-page label .muted { font-weight: 400; }
-.note-page input, .note-page textarea { width: 100%; }
+.note-page { display: grid; gap: 16px; width: min(480px, 100% - 32px); margin: max(16px, 10vh) auto 16px; padding: 32px; }
+.note-page form { display: grid; gap: 8px; }
+.note-page label { margin-top: 8px; font-weight: var(--half-bold); }
 .note-page button { margin-top: 12px; }
+@media (max-width: 480px) { .note-page { padding: 24px 20px; } }

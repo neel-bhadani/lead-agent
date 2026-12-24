@@ -1,6 +1,7 @@
 import { StrictMode, type ComponentType } from 'react'
 import { createRoot, hydrateRoot } from 'react-dom/client'
 import { isDashboard } from './addresses'
+import './theme/fonts.css'
 import './theme/tokens.css'
 import './theme/base.css'
 

@@ -2,34 +2,35 @@
 {% import "macros.html" as ui %}
 {% block title %}Overview{% endblock %}
 {% block content %}
-<h1>Overview</h1>
-{% call ui::project_filter("/dashboard", projects) %}{% endcall %}
+<div class="page-head card glass"><h1>Overview</h1>{% call ui::project_filter("/dashboard", projects) %}{% endcall %}</div>
 {% call ui::visit_warning(visits_to_check, true) %}{% endcall %}
 {% if other_list_visits > 0 %}
-<div class="notice"><strong>{{ other_list_visits }} upcoming {% if other_list_visits == 1 %}visit is for a project that is{% else %}visits are for projects that are{% endif %} not in your current list.</strong>
+<div class="notice attention"><strong>{{ other_list_visits }} upcoming {% if other_list_visits == 1 %}visit is for a project that is{% else %}visits are for projects that are{% endif %} not in your current list.</strong>
   <p>{% call ui::other_list_text(layout.connected) %}{% endcall %} <a href="/dashboard/visits">See the visits</a></p>
 </div>
 {% endif %}
 {% if waiting + failed > 0 %}
-<div class="errors" role="alert"><strong>Not in the CRM yet: {{ waiting }} waiting, {{ failed }} failed.</strong>
+<div class="notice bad" role="alert"><strong>Not in the CRM yet: {{ waiting }} waiting, {{ failed }} failed.</strong>
   <p>They are saved here. Waiting ones are sent again automatically.{% if layout.owner %} <a href="/dashboard/connection">See the details</a>{% endif %}</p>
 </div>
 {% endif %}
 {% if !warnings.is_empty() %}
-<div class="errors" role="alert">{% for warning in warnings %}<strong>{{ warning }}</strong>{% endfor %}
+<div class="notice bad" role="alert">{% for warning in warnings %}<strong>{{ warning }}</strong>{% endfor %}
   <p>At a limit, open chats can go on, but new buyers see a contact form instead of the AI. Please ask the platform admin for a higher limit.</p>
 </div>
 {% endif %}
 <div class="numbers">
-  <a href="/dashboard/leads{{ query }}"><strong>{{ new_today }}</strong> New leads today</a>
-  <a href="/dashboard/visits{{ query }}"><strong>{{ upcoming_visits }}</strong> Upcoming visits</a>
-  <a href="/dashboard/alerts"><strong>{{ layout.open_alerts }}</strong> Open alerts</a>
+  <a class="glass" href="/dashboard/leads{{ query }}"><strong>{{ new_today }}</strong> New leads today</a>
+  <a class="glass" href="/dashboard/visits{{ query }}"><strong>{{ upcoming_visits }}</strong> Upcoming visits</a>
+  <a class="glass" href="/dashboard/alerts"><strong>{{ layout.open_alerts }}</strong> Open alerts</a>
 </div>
+<section class="card glass">
 <div class="section-head"><h2>Latest leads</h2><a href="/dashboard/leads{{ query }}">See all leads</a></div>
 {% if latest.is_empty() %}
-<div class="empty"><h3>No leads yet</h3><p>A lead appears here when a buyer sends their first message in the web chat.</p></div>
+<div class="state"><h3>No leads yet</h3><p>A lead appears here when a buyer sends their first message in the web chat.</p></div>
 {% else %}
 {% call ui::lead_table(latest) %}{% endcall %}
 {% endif %}
-<p class="hint usage">Chat link: <a href="/c/{{ layout.slug }}">/c/{{ layout.slug }}</a>. This month: {{ usage.leads }} of {{ usage.monthly_leads }} new chats and {{ usage.ai_calls }} of {{ usage.monthly_ai_calls }} AI requests.</p>
+<p class="hint">Chat link: <a href="/c/{{ layout.slug }}">/c/{{ layout.slug }}</a>. This month: {{ usage.leads }} of {{ usage.monthly_leads }} new chats and {{ usage.ai_calls }} of {{ usage.monthly_ai_calls }} AI requests.</p>
+</section>
 {% endblock %}

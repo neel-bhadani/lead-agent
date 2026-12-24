@@ -19,6 +19,3 @@ beforeEach(() => {
   history.replaceState(null, '', '/')
 })
 afterEach(cleanup)
-
-// The sky behind the login is drawn on a canvas, which jsdom can't do.
-vi.mock('../sky/Sky', () => ({ Sky: () => null }))

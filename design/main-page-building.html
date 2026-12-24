@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Main page: the building</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@400..800&display=swap">
+<style>
+:root{--text:#fff0f6;--muted:#e9cfe5;--accent:#ffabbc;--on:#3b0a22;--pill:#1f0c38;--good:#72e6a8;--warn:#ffd27a;--lamp:#ffd79a;--night:#1c0c3a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--night);color:var(--text);font:400 17px/1.5 'Red Hat Display',system-ui,sans-serif;color-scheme:dark;overflow-x:clip}
+h1,h2,p,ol,ul{margin:0;padding:0}ol,ul{list-style:none}
+h1{font-weight:750;font-size:clamp(38px,5vw,76px);line-height:1.03;letter-spacing:-.025em;text-wrap:balance}
+button,input{font:inherit;color:inherit}button{cursor:pointer}
+:focus-visible{outline:3px solid var(--text);outline-offset:3px}
+[hidden]{display:none!important}
+.page{position:relative;isolation:isolate;min-height:100svh;display:flex;flex-direction:column;overflow:hidden;padding-inline:clamp(18px,5vw,88px)}
+.sky{position:absolute;inset:0;z-index:-1;background:linear-gradient(#1c0c3a,#3a1d6b 38%,#8b3a78 74%,#e96a80)}
+.sky svg{position:absolute;inset:0;width:100%;height:100%}
+.top{display:flex;align-items:center;justify-content:space-between;min-height:84px;font-weight:700;font-size:19px}
+.top a{display:inline-flex;align-items:center;min-height:44px;font-size:17px;font-weight:600;color:inherit;text-decoration-color:var(--accent);text-underline-offset:5px}
+.lead{font-size:clamp(17px,1.45vw,21px);color:var(--muted);max-width:34em;margin-top:20px}
+.go{display:inline-flex;align-items:center;gap:12px;min-height:56px;margin-top:28px;padding:0 28px;border-radius:14px;background:var(--accent);color:var(--on);font-weight:700;font-size:18px;text-decoration:none;transition:transform .15s,background-color .2s}
+.go:hover{background:#ffc2ce}.go:active{transform:scale(.98)}
+.note{margin-top:12px;font-size:15px;color:var(--muted)}
+.glass{border:1px solid rgb(190 205 235/.42);border-radius:18px;background:linear-gradient(150deg,rgb(44 21 78/.78),rgb(44 21 78/.93));box-shadow:inset 0 1px 0 rgb(255 255 255/.22),0 24px 60px rgb(10 2 30/.45);-webkit-backdrop-filter:blur(22px) saturate(1.7);backdrop-filter:blur(22px) saturate(1.7)}
+.tag{display:inline-flex;align-items:center;gap:7px;padding:3px 11px;border-radius:99px;background:var(--pill);font-size:14px;font-weight:650;white-space:nowrap}.tag::before{content:'';width:8px;height:8px;border-radius:50%;background:currentColor}
+.ok{color:var(--good)}.wait{color:var(--warn)}.wait::before{border-radius:0;clip-path:polygon(50% 0,100% 100%,0 100%)}
+.ctl{white-space:nowrap;min-height:44px;padding:0 18px;border:1px solid rgb(255 255 255/.4);border-radius:12px;background:rgb(44 21 78/.8);font-weight:600;font-size:16px}.ctl:hover{background:rgb(80 45 120/.9)}
+
+/* 2. The building */
+.tower{flex:1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.02fr);gap:clamp(24px,5vw,90px)}
+.tower .say{align-self:center;padding-bottom:40px}
+.tower h1{font-size:clamp(36px,4.3vw,66px)}
+.room{margin-top:30px;padding:22px 24px;max-width:560px;min-height:218px}
+.room h2{font-size:26px;font-weight:750;line-height:1.15;margin-bottom:8px}.room p{color:var(--muted)}.room .ex{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin-top:16px;padding-top:14px;border-top:1px solid rgb(255 255 255/.18);color:var(--text);font-weight:600}
+.house{align-self:end;position:relative;width:100%;max-width:640px;margin-left:auto}
+.roof{display:block;width:100%;height:64px}
+.floors{position:relative;border:6px solid #1a0a34;border-bottom:0;background:#1a0a34}
+.floors button{display:grid;grid-template-columns:minmax(0,1fr) 78px;width:100%;height:clamp(56px,11.6svh,116px);padding:0;border:0;border-bottom:6px solid #1a0a34;background:#3b1c5e;text-align:left}
+.floors button:focus-visible{outline-offset:-5px;z-index:2}
+.floors svg{width:100%;height:100%;display:block}
+.floors .n{display:grid;place-items:center;background:#25103f;font-size:26px;font-weight:750;color:#c9a9cf;border-left:6px solid #1a0a34}
+.floors .off{transition:opacity .5s}.floors button:hover .off,.floors .been .off{opacity:.62}.floors [aria-current] .off{opacity:0!important}
+.floors{--b:6px}.lift{position:absolute;right:0;top:0;width:72px;height:calc(20% - 6px);display:grid;place-items:center;background:var(--accent);color:var(--on);font-size:28px;font-weight:800;pointer-events:none;transition:transform .7s cubic-bezier(.6,0,.2,1);box-shadow:0 0 40px rgb(255 171 188/.7)}
+.lift::before{content:'';position:absolute;inset:7px 50% 7px auto;border-left:2px solid rgb(59 10 34/.28)}
+.door{display:block;width:100%;height:58px;background:#1a0a34}
+.updown{display:flex;gap:10px;margin-top:16px}.updown svg{display:none;width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+.small{display:none}#lift{min-height:100svh}
+/* Tablets and small windows: still side by side, only smaller */
+@media(min-width:641px) and (max-width:1100px){.tower{gap:28px;grid-template-columns:minmax(0,1fr) minmax(0,.92fr)}.tower h1{font-size:clamp(30px,4.5vw,48px)}.room{padding:18px 20px;margin-top:22px;min-height:264px}.floors button{height:clamp(56px,9svh,76px)}.room h2{font-size:22px}#lift{padding-inline:26px}}
+@media(max-height:760px) and (min-width:641px){.tower h1{font-size:clamp(28px,3.7vw,50px)}#lift .top{min-height:62px}#lift .go{min-height:50px;margin-top:18px}.room{margin-top:18px;padding:16px 20px;min-height:0}.tower .say{padding-bottom:20px}}
+/* Phones: the building stands on the card that explains the floor */
+@media(max-width:640px){
+#lift{padding-inline:16px}#lift .top{min-height:60px}
+.tower{display:flex;flex-direction:column;gap:0;padding-bottom:16px}.tower .say{display:contents}
+.tower h1{order:1;font-size:clamp(27px,8.1vw,40px)}
+.house{order:2;margin-top:14px;align-self:stretch}.roof{height:34px}.door{display:none}
+.floors{--n:58px;--b:5px;border-width:5px 5px 0}.floors button{height:clamp(46px,6.9svh,66px);border-bottom-width:5px;grid-template-columns:minmax(0,1fr) var(--n)}.floors .n{font-size:21px;border-width:5px}
+.lift{width:53px;height:calc(20% - 5px);font-size:23px}
+.room{order:3;max-width:none;margin:0;padding:15px 18px;min-height:196px;border-radius:0 0 18px 18px}.room h2{font-size:21px;margin-bottom:5px}.room p{font-size:16px;line-height:1.4}.room .ex{margin-top:10px;padding-top:10px}
+#lift .wide{display:none}#lift .small{display:inline-flex}.act{order:4;display:flex;gap:10px;margin-top:14px}#lift .go{flex:1;justify-content:center;min-height:54px;margin:0;padding:0 14px}
+.updown{margin:0}.updown .ctl{width:54px;height:54px;padding:0;display:grid;place-items:center}.updown span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}.updown svg{display:block}}
+
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){.glass{background:#2c154e;-webkit-backdrop-filter:none;backdrop-filter:none}}
+</style></head><body>
+<main id="lift" class="page"><div class="sky" id="sky2"></div>
+<header class="top"><span>Property assistant</span><a href="/login">Log in</a></header>
+<div class="tower"><div class="say"><h1>From first message to site visit, one floor at a time</h1><a class="go wide" href="/c/demo-homes">Try the demo</a>
+<div class="room glass" aria-live="polite"><h2 id="rh"></h2><p id="rp"></p><p class="ex" id="rx"></p></div><div class="act"><a class="go small" href="/c/demo-homes">Try the demo</a><div class="updown"><button class="ctl" id="up"><span>Go up</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button><button class="ctl" id="down"><span>Go down</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12l7 7 7-7"/></svg></button></div></div></div>
+<div class="house"><svg class="roof" viewBox="0 0 640 64" preserveAspectRatio="none" aria-hidden="true"><path fill="#1a0a34" d="M0 54h640v10H0zM70 14h92v40H70zM84 6h64v8H84zM470 0h4v54h-4zM452 12h40v3h-40zM458 22h28v3h-28zM250 34h120v20H250z"/><path fill="#ffabbc" d="M262 40h96v4h-96z"/></svg><div class="floors" id="floors"></div><svg class="door" viewBox="0 0 640 58" preserveAspectRatio="none" aria-hidden="true"><path fill="#ffd79a" d="M262 10h52v48h-52zM320 10h52v48h-52z"/><path fill="#5a2a6e" d="M20 10h200v34H20zM412 10h200v34H412z"/></svg></div></div></main>
+<script>
+{
+const $=i=>document.getElementById(i);
+const rnd=s=>()=>(s=s*16807%2147483647)/2147483647;
+// Blocks of flats with lit windows. Two rows for depth.
+const city=(max,fill,seed,lit)=>{const r=rnd(seed);let x=-10,s='';while(x<1450){const w=70+r()*80|0,h=max*(.45+r()*.55)|0,y=900-h;s+=`<path fill="${fill}" d="M${x} 900V${y}h${w}v${h}z${r()>.5?`M${x+w/2|0} ${y}v-30h3v30z`:`M${x+12} ${y}v-14h22v14z`}"/>`;for(let a=x+11;a<x+w-14;a+=20)for(let b=y+16;b<890;b+=27)s+=`<rect class="w" data-r="${r().toFixed(2)}" x="${a}" y="${b}" width="10" height="14" fill="#ffd79a" opacity="${r()<lit?.8:.1}"/>`;x+=w+(r()*8|0)}return s};
+const glow='<radialGradient id="G"><stop stop-color="#ffd0a0" stop-opacity=".6"/><stop offset="1" stop-color="#ffd0a0" stop-opacity="0"/></radialGradient>';
+$('sky2').innerHTML=`<svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMax slice" aria-hidden="true">${glow.replace('"G"','"H"')}<circle cx="430" cy="720" r="420" fill="url(#H)"/>${city(120,'#6b2f74',14,.25)}</svg>`;
+
+// 2. The building
+const F=[['It answers the first message','Buyers open your chat link and ask in their own words, day or night. No app and no form.','<span>"Any 2 BHK in Baner under 90 lakh?"</span>'],['It shows homes that fit','It learns the area, budget and type, then shows only projects you saved. It never makes up a price.','<span>Demo Garden Residency</span><span>from ₹88 lakh</span>'],['It books the site visit','The buyer picks a day and time inside your visiting hours, then presses Confirm.','<span>Saturday, 4:00 pm</span><span class="tag ok">Booked</span>'],['It calls your team when needed','Your sales team gets an alert for each visit, and for questions that need a person.','<span>Asks for a lower price</span><span class="tag wait">Open</span>'],['It fits the way you work','Connect your CRM, or use the dashboard that is included. Each ad gets its own link, so you see which one brings buyers.','<span>Baner Diwali Ad</span><span>Leads, visits and sales</span>']];
+const win=(i,k,x)=>{const p=['<path d="M22 74V50h16v24zM30 50a9 9 0 1 0-.1 0"/>','<path d="M14 74V56h48v18zM14 56v-9h8v9z"/>','<path d="M54 74V38l-9-9h18l-9 9zM20 74V58h20v16z"/>','<path d="M30 74c-3-13-12-15-13-25 9 1 13 8 13 13 0-9 5-15 13-17 0 12-9 15-12 29z"/>'][(i*3+k*5)%4];return`<g transform="translate(${x} 0)"><path fill="#ffd79a" d="M0 16h102v58H0z"/><g fill="#7a3a5e">${p}</g><path fill="#fff0d8" opacity=".6" d="M0 16h102v7H0z"/><path fill="#1a0a34" d="M50 16h3v58h-3z"/><path class="off" fill="#2f1650" d="M-1 15h104v60H-1z"/><path class="off" fill="#4d2a72" d="M0 16h50v26H0z"/></g>`};
+$('floors').innerHTML=[4,3,2,1,0].map(i=>`<button value="${i}" aria-label="Floor ${i+1}: ${F[i][0]}"><svg aria-hidden="true"></svg><span class="n">${i+1}</span></button>`).join('')+'<div class="lift" id="car" aria-hidden="true"></div>';
+// Draws as many whole windows as fit, so none is cut on a small screen.
+const draw=()=>document.querySelectorAll('#floors button').forEach(b=>{const v=b.firstChild,w=90*v.clientWidth/v.clientHeight||482,n=Math.max(2,Math.min(4,Math.floor((w-8)/112))),gap=(w-n*102)/(n+1);v.setAttribute('viewBox',`0 0 ${w.toFixed(1)} 90`);v.innerHTML=Array.from({length:n},(_,k)=>win(+b.value,k,(gap+k*(102+gap)).toFixed(1))).join('')});
+new ResizeObserver(draw).observe($('floors'));
+let floor=0;const ride=n=>{floor=n;$('rh').textContent=F[n][0];$('rp').textContent=F[n][1];$('rx').innerHTML=F[n][2];$('car').textContent=n+1;$('car').style.transform=`translateY(calc(${4-n}*(100% + var(--b))))`;document.querySelectorAll('#floors button').forEach(b=>{b.classList.toggle('been',+b.value<n);+b.value==n?b.setAttribute('aria-current','true'):b.removeAttribute('aria-current')});$('up').disabled=n==4;$('down').disabled=n==0;for(const k of['up','down'])$(k).style.opacity=$(k).disabled?.5:1};
+$('floors').onclick=e=>{const b=e.target.closest('button');if(b)ride(+b.value)};$('up').onclick=()=>ride(floor+1);$('down').onclick=()=>ride(floor-1);
+$('floors').onkeydown=e=>{const d={ArrowUp:1,ArrowDown:-1}[e.key],n=floor+d;if(d){e.preventDefault();if(n>=0&&n<5){ride(n);$('floors').querySelector(`[value="${n}"]`).focus()}}};ride(0);
+
+}
+</script></body></html>

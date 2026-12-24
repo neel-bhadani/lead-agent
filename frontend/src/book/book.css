@@ -1,131 +1,90 @@
-/* The main page: a book of five pages that fills the screen. The browser's page never
-   scrolls. A page that is too long scrolls inside itself. */
-.book { --top: 4.25rem; --bottom: 4.75rem; position: fixed; inset: 0; height: 100vh; height: 100dvh; overflow: clip; overscroll-behavior: none; touch-action: pan-y pinch-zoom; background: var(--night); color: var(--body); font-size: 1rem; line-height: 1.5; }
-.book h1, .book h2 { color: var(--text); font-size: clamp(1.75rem, 8.2vw, 2.125rem); font-weight: 600; line-height: 1.12; }
+/* The main page: a book of five pages that fills the screen, in front of the sky. The
+   browser's page never scrolls. A page that is too long scrolls inside itself. */
+.book { --top: 4.5rem; --bottom: 5rem; position: fixed; inset: 0; height: 100vh; height: 100dvh; overflow: clip; overscroll-behavior: none; touch-action: pan-y pinch-zoom; }
+.book :is(h1, h2) { font-size: var(--title); line-height: 1.1; }
 .book :is(h1, h2):focus { outline: none; }
-.book strong { font-weight: 600; }
 
-/* The glass bars, on every page */
-.glass { position: absolute; z-index: 5; right: 0; left: 0; display: flex; align-items: center; background: color-mix(in srgb, var(--night) 62%, transparent); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); color: var(--text); }
-.book-top { top: 0; flex-wrap: wrap; gap: 4px 14px; min-height: 4.25rem; padding: 8px 16px; border-bottom: 1px solid var(--line); }
-.book-name { flex: 1 1 min-content; font-size: 1.0625rem; font-weight: 600; line-height: 1.15; }
-.book .button { min-height: 44px; background: transparent; }
-.book .button:hover { background: color-mix(in srgb, var(--text) 10%, transparent); }
-.book .button.main { background: var(--aurora); color: var(--on-aurora); }
-.book .button.main:hover { background: var(--aurora-light); }
-.book-top .button { padding: .4em .85em; }
-.book-login { display: inline-flex; align-items: center; min-height: 44px; padding: 0 2px; font-weight: 600; white-space: nowrap; }
-.book-controls { bottom: 0; flex-wrap: wrap; justify-content: center; gap: 4px clamp(8px, 4vw, 40px); min-height: 4.75rem; padding: 8px 12px; border-top: 1px solid var(--line); }
-.book-controls .button { min-width: 5.2rem; padding: .4em .9em; }
-.book-controls .button[aria-disabled='true'] { border-color: var(--line); color: var(--muted); cursor: default; }
-.book-controls .button[aria-disabled='true']:hover { background: transparent; }
+/* The bars, on every page */
+.book-top, .book-controls { position: absolute; z-index: 5; right: 0; left: 0; display: flex; align-items: center; border-width: 0; border-radius: 0; }
+.book-top { top: 0; flex-wrap: wrap; gap: 4px 16px; min-height: 4.5rem; padding: 12px 16px; border-bottom-width: 1px; }
+.book-name { flex: 1 1 min-content; font-weight: var(--bold); line-height: 1.15; }
+.book-top .button { padding: 8px 16px; }
+.book-login { display: inline-flex; align-items: center; min-height: var(--touch); padding: 0; font-weight: var(--half-bold); white-space: nowrap; }
+.book-controls { bottom: 0; flex-wrap: wrap; justify-content: center; gap: 4px clamp(8px, 4vw, 48px); min-height: 5rem; padding: 8px 12px; border-top-width: 1px; }
+.book-controls .button { min-width: 5.25rem; padding: 8px 16px; }
 .book-place { text-align: center; }
-.book-place ul { display: flex; padding: 0; list-style: none; }
-.book-place a { display: grid; place-items: center; width: 28px; height: 28px; }
-.book-place a::after { content: ''; width: 9px; height: 9px; border: 2px solid var(--edge); border-radius: 5px; }
-.book-place a[aria-current]::after { width: 22px; border-color: var(--violet); background: var(--violet); }
-.book-place p { font-size: 1rem; line-height: 1.2; }
+.book-place ul { display: flex; list-style: none; }
+.book-place a { display: grid; place-items: center; width: 28px; height: var(--touch); padding: 0; }
+.book-place a::after { content: ''; width: 10px; height: 10px; border: 2px solid var(--edge); border-radius: 5px; }
+.book-place a[aria-current]::after { width: 24px; border-color: var(--accent); background: var(--accent); }
+.book-place p { margin-top: -8px; font-size: var(--small); line-height: 1.3; }
 @media (max-width: 22.4em) {
-  .book-controls .button { min-width: 4.3rem; padding-inline: .6em; }
+  .book-controls .button { min-width: 4.25rem; padding-inline: 8px; }
   .book-place a { width: 24px; }
 }
 /* Very large text on a phone: the dots get their own row, so both buttons stay together. */
 @media (max-width: 16em) {
-  .book-top, .book-controls { gap: 0 10px; padding-block: 4px; }
-  .book-top .button, .book-controls .button { min-width: 0; padding: .1em .5em; }
+  .book-top, .book-controls { gap: 0 12px; padding-block: 4px; }
+  .book-top .button, .book-controls .button { min-width: 0; padding: 4px 16px; }
   .book-place { display: flex; flex-basis: 100%; align-items: center; justify-content: center; gap: 12px; order: -1; }
+  .book-place p { margin: 0; }
 }
 
 /* The pages lie on top of each other. visibility also takes the hidden ones away from the
    keyboard and from screen readers. */
-.page { position: absolute; inset: 0; display: flex; flex-direction: column; overflow: hidden auto; overscroll-behavior: none; visibility: hidden; background: var(--night); }
+.page { position: absolute; inset: 0; display: flex; flex-direction: column; gap: var(--gap); padding: calc(var(--top) + 16px) 16px calc(var(--bottom) + 16px); overflow: hidden auto; overscroll-behavior: none; visibility: hidden; }
 .page.open, .page.leaving { visibility: visible; }
 /* Before React works, the address decides. */
 .book:not([data-ready]):has(.page:target) .page:not(:target) { visibility: hidden; }
 .book:not([data-ready]) .page:target { visibility: visible; }
 
-.side { position: relative; }
-.words { flex: none; padding: calc(var(--top) + 26px) 20px 26px; background: var(--surface); }
-.words-inner { display: grid; gap: 18px; max-width: 36rem; }
-.words-inner p, .words-inner li { max-width: 48ch; }
-.words ul, .words ol { display: grid; gap: 12px; padding: 0; list-style: none; }
-.words li { position: relative; padding-left: 1.7em; }
-.words ul li::before { content: ''; position: absolute; top: .56em; left: .2em; width: .5em; height: .5em; border: 2px solid var(--violet); border-radius: 50%; }
+.words { display: grid; flex: none; gap: 16px; }
+.words > :is(p, ul, ol) { max-width: 48ch; }
+.words ul, .words ol { display: grid; gap: 12px; list-style: none; }
+.words li { position: relative; padding-left: 28px; }
+.words ul li::before { content: ''; position: absolute; top: 8px; left: 4px; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
 .words ol { counter-reset: step; }
-.words ol li::before { content: counter(step) '.'; counter-increment: step; position: absolute; left: 0; color: var(--text); font-weight: 600; }
-.small-print { font-size: 1rem; color: var(--muted); }
-.book-buttons { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 4px; }
-
-.view { display: flex; flex: 1 0 auto; flex-direction: column; min-height: calc(var(--bottom) + 1rem); padding-bottom: var(--bottom); overflow: hidden; background: linear-gradient(var(--night) 40%, var(--city-far)); }
-.cover-view { min-height: calc(var(--bottom) + 3.5rem); }
-/* The city stands on the lower bar, and is not hidden behind it. */
-.view .sky { bottom: calc(var(--bottom) - 8px); }
-.view:not(.cover-view) .sky { opacity: .5; }
-.cover-view .sky-switch { bottom: calc(var(--bottom) + 10px); }
+.words ol li::before { content: counter(step) '.'; counter-increment: step; position: absolute; left: 0; font-weight: var(--bold); }
+.small-print { color: var(--muted); font-size: var(--small); }
+.book-buttons { display: flex; flex-wrap: wrap; gap: 12px; }
 
 /* The pictures. `room` knows its size, so parts can be left out when there is little. */
-.room { position: relative; flex: 1; margin: 14px 16px; container-type: size; }
-.picture { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 12px; width: min(100%, 25rem); margin: 0 auto; font-size: 1rem; line-height: 1.4; }
-.panel { display: grid; gap: 8px; padding: 16px 18px; border: 1px solid var(--line); border-radius: var(--radius-large); background: var(--surface); }
-.panel-title { color: var(--text); font-size: 1.15rem; line-height: 1.25; }
-.panel .badge { justify-self: start; font-weight: 600; }
+.room { position: relative; flex: 1 0 0; container-type: size; }
+.picture { position: absolute; top: 50%; left: 50%; display: grid; gap: 12px; width: min(100%, 27rem); padding: 16px; transform: translate(-50%, -50%); }
+.panel { display: grid; justify-items: start; gap: 4px; padding: 12px 16px; border-radius: var(--radius-button); background: var(--inner); }
+.panel-title { font-size: var(--heading); font-weight: var(--bold); line-height: 1.25; }
+.picture .badge { margin-top: 4px; }
 .chat-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
-.chat-head strong { color: var(--text); }
-.when { color: var(--muted); text-align: center; }
-.bubble { justify-self: start; width: fit-content; max-width: 88%; padding: 8px 14px; border: 1px solid var(--line); border-radius: 14px 14px 14px 4px; }
-.bubble.buyer { justify-self: end; margin-left: auto; border-color: transparent; border-radius: 14px 14px 4px; background: var(--raised); color: var(--text); }
-.unit { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; padding-top: 8px; border-top: 1px solid var(--line); }
-.unit strong { color: var(--text); }
-.report { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, auto); gap: 9px 14px; font-variant-numeric: tabular-nums; }
-.report > :nth-child(-n + 4) { color: var(--muted); }
-.report > :not(:nth-child(4n + 1)) { text-align: right; }
-.report strong { color: var(--text); font-weight: 400; }
-.picture-buttons { display: flex; gap: 10px; margin-top: 4px; }
-.picture-buttons span { padding: 5px 16px; border: 1px solid var(--edge); border-radius: 8px; color: var(--text); font-weight: 600; }
-@container (max-height: 19rem) { .extra { display: none; } }
-@container (max-height: 15.5rem) { .visit .badge ~ *, .panel + .visit { display: none; } }
-@container (max-height: 15rem) { .when { display: none; } .panel { gap: 5px; padding: 10px 14px; } .report { gap: 3px 12px; } }
-@container (max-height: 11.5rem) { .late { display: none; } }
-@container (max-height: 9.5rem) { .picture { display: none; } }
+.chat-head .badge { margin: 0; }
+.when { color: var(--muted); font-size: var(--small); }
+.bubble { width: fit-content; max-width: 86%; padding: 8px 16px; border-radius: 16px 16px 16px 4px; background: var(--inner); }
+.bubble.buyer { margin-left: auto; border-radius: 16px 16px 4px; background: var(--accent); color: var(--on-accent); }
+.unit { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; width: 100%; margin-top: 4px; padding-top: 8px; border-top: 1px solid var(--line); }
+.report-picture { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, auto); gap: 8px 16px; font-variant-numeric: tabular-nums; }
+.report-picture > :nth-child(-n + 4) { color: var(--muted); font-size: var(--small); }
+.report-picture > :not(:nth-child(4n + 1)) { text-align: right; }
+.report-picture strong { font-weight: 400; }
+.picture-buttons { display: flex; gap: 12px; margin-top: 8px; }
+@container (max-height: 23rem) { .extra { display: none; } }
+@container (max-height: 19rem) { .panel + .visit { display: none; } }
+@container (max-height: 15.5rem) { .picture-buttons, .when { display: none; } }
+@container (max-height: 12rem) { .picture { display: none; } }
 
-/* Desktop: an open book. The words are on the left side and the picture on the right. The
-   sizes are in em, so large text gets the simple layout sooner. */
+/* Desktop: an open book, with the words on the left and the picture on the right. The size
+   is in em, so large text gets the simple layout sooner. The cover has only words. */
 @media (min-width: 56em) {
-  .book { font-size: 1.125rem; }
-  .book h1, .book h2 { font-size: clamp(2.5rem, min(4vw, 8.4vh), 3.5rem); line-height: 1.08; }
-  .book-top { gap: 18px; padding: 8px clamp(20px, 3vw, 44px); }
-  .book-name { font-size: 1.2rem; }
-  .book-top .button { padding: .4em 1.2em; }
-  .page { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  .side { min-height: 100%; }
-  .words { display: grid; align-content: center; padding: calc(var(--top) + 24px) clamp(28px, 5vw, 88px) calc(var(--bottom) + 24px); background: linear-gradient(to left, color-mix(in srgb, var(--night) 70%, var(--surface)), var(--surface) 72px); }
-  .words-inner { gap: 24px; }
-  .words ul, .words ol { gap: 16px; }
-  .view { padding-top: var(--top); }
-  /* The fold of the book */
-  .view::before { content: ''; position: absolute; z-index: 1; inset: 0 auto 0 0; width: 48px; background: linear-gradient(to right, var(--night), transparent); pointer-events: none; }
-  .room { margin: 24px clamp(28px, 5vw, 80px); }
-  .picture { width: min(100%, 27rem); gap: 16px; }
+  .book-top { gap: 20px; padding: 12px clamp(20px, 4vw, 48px); }
+  .page { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 32px; max-width: 1280px; margin: 0 auto; padding-inline: clamp(20px, 4vw, 48px); }
+  .words { gap: 20px; padding: 32px; }
+  .room { height: 100%; }
+  .picture { padding: 20px; gap: 16px; }
 }
 
-/* The page-turn, 420ms. On a phone the whole page turns around its left edge. On a desktop
-   first the old side turns up to the fold, and then the new one comes down on the other
-   side. TURN_MS in useBook.ts must be a little longer. */
-@keyframes turn-page { to { transform: perspective(1400px) rotateY(-92deg); } }
-@keyframes turn-page-back { from { transform: perspective(1400px) rotateY(-92deg); } }
-@keyframes turn-up { to { transform: perspective(2200px) rotateY(var(--away)); } }
-@keyframes turn-down { from { transform: perspective(2200px) rotateY(var(--away)); } }
-@keyframes shade { to { opacity: .4; } }
-@media (max-width: 55.99em) {
-  .page { transform-origin: left; }
-  [data-turn=forward] .leaving { z-index: 2; animation: turn-page .42s ease-in-out both; }
-  [data-turn=back] .open { z-index: 2; animation: turn-page-back .42s ease-in-out both; }
-}
-@media (min-width: 56em) {
-  .words { --away: 90deg; transform-origin: right; }
-  .view { --away: -90deg; transform-origin: left; }
-  [data-turn=forward] .leaving .view, [data-turn=back] .leaving .words { z-index: 3; animation: turn-up .2s ease-in both; }
-  [data-turn=forward] .open .words, [data-turn=back] .open .view { z-index: 3; animation: turn-down .22s .2s ease-out both; }
-  [data-turn] .leaving .side::after { content: ''; position: absolute; inset: 0; background: var(--night); opacity: 0; animation: shade .2s ease-in both; }
-  [data-turn] .page { background: none; }
-}
+/* The page change. Only the glass moves: if the page itself faded, the blur would go away
+   for that moment. */
+@keyframes page-in { from { opacity: 0; translate: var(--from) 0; } }
+@keyframes page-out { to { opacity: 0; } }
+[data-turn='forward'] { --from: 32px; }
+[data-turn='back'] { --from: -32px; }
+[data-turn] .open .glass { animation: page-in .18s ease-out both; }
+[data-turn] .leaving .glass { animation: page-out .1s ease-in both; }

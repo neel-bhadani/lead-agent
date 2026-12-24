@@ -2,11 +2,10 @@
 {% import "macros.html" as ui %}
 {% block title %}{{ lead.name }}{% endblock %}
 {% block content %}
-<a class="back" href="/dashboard/leads">Back to leads</a>
-<div class="lead-head"><h1>{{ lead.name }}</h1><span class="badge {{ lead.status.key() }}">{{ lead.status.label() }}</span>{% if lead.demo %}<span class="badge">Demo data</span>{% endif %}</div>
+<div class="page-head lead-head card glass"><a class="back" href="/dashboard/leads">Back to leads</a><h1>{{ lead.name }}</h1><span class="badge {% call ui::status_tone(lead.status) %}{% endcall %}">{{ lead.status.label() }}</span>{% if lead.demo %}<span class="badge">Demo data</span>{% endif %}</div>
 <div class="lead-grid">
-  <div>
-    <section class="panel">
+  <div class="lead-facts">
+    <section class="card glass">
       <h2>Contact</h2>
       <dl>
         <dt>Phone</dt><dd>{% call ui::phone(lead.phone) %}{% endcall %}</dd>
@@ -16,7 +15,7 @@
         {% if let Some(name) = latest_campaign %}<dt>Came back from</dt><dd>{{ name }}</dd>{% endif %}
       </dl>
     </section>
-    <section class="panel">
+    <section class="card glass">
       <h2>Requirements</h2>
       <dl>
         <dt>Type</dt><dd>{{ lead.kind }}</dd>
@@ -27,7 +26,7 @@
       </dl>
     </section>
     {% if !answers.is_empty() %}
-    <section class="panel">
+    <section class="card glass">
       <h2>Your questions</h2>
       <dl class="answers">
         {% for (question, answer) in answers %}<dt>{{ question }}</dt><dd>{% if let Some(answer) = answer %}{{ answer }}{% else %}<span class="muted">Not answered yet</span>{% endif %}</dd>
@@ -35,17 +34,17 @@
       </dl>
     </section>
     {% endif %}
-    <section class="panel">
+    <section class="card glass">
       <h2>Visits</h2>
       {% if let Some(visit) = pending %}<p><strong>Not booked, waiting for the buyer:</strong> {{ visit }}</p>{% endif %}
       {% if visits.is_empty() %}<p class="muted">No booked visits yet.</p>{% else %}
-      <ul class="plain">
-        {% for visit in visits %}<li><strong>{{ visit.project_name }}</strong>, {{ visit.unit }}<br>{{ visit.date }} at {{ visit.time }}{% if visit.past %} <span class="muted">(past)</span>{% endif %}{% if let Some(problem) = visit.problem %}<br><span class="badge attention">{{ problem }}</span> Please contact the buyer about this visit.{% endif %}{% if let Some(list) = visit.other_list %}<br><span class="badge">{{ list }}</span>{% endif %}{% if let Some(note) = visit.not_booked %}<br><span class="badge attention">{{ note }}</span> Please contact the buyer.{% endif %}</li>
+      <ul class="rows">
+        {% for visit in visits %}<li><strong>{{ visit.project_name }}</strong>, {{ visit.unit }}<br>{{ visit.date }} at {{ visit.time }}{% if visit.past %} <span class="muted">(past)</span>{% endif %}{% if let Some(problem) = visit.problem %}<br><span class="badge bad">{{ problem }}</span> Please contact the buyer about this visit.{% endif %}{% if let Some(list) = visit.other_list %}<br><span class="badge">{{ list }}</span>{% endif %}{% if let Some(note) = visit.not_booked %}<br><span class="badge attention">{{ note }}</span> Please contact the buyer.{% endif %}</li>
         {% endfor %}
       </ul>
       {% endif %}
     </section>
-    <section class="panel">
+    <section class="card glass">
       <h2>Sale</h2>
       {% call ui::messages(sale.errors, false) %}{% endcall %}
       {% if let Some(sold) = sale.current %}
@@ -54,7 +53,7 @@
       <form method="post" action="/dashboard/leads/{{ lead.id }}/sale/undo" data-keep-scroll>
         <input type="hidden" name="csrf" value="{{ layout.csrf }}">
         <input type="hidden" name="sale" value="{{ sold.id }}">
-        <button class="link">Undo this sale</button>
+        <button class="button danger">Undo this sale</button>
       </form>
       {% else if sale.elsewhere %}<p>Sold, in a project that you can't see.</p>
       {% else if sale.projects.is_empty() %}<p class="muted">There is no project with unit types yet, so a sale can't be marked.</p>
@@ -64,19 +63,19 @@
         <input type="hidden" name="unit" value="{{ sale.form.unit }}">
         <input type="hidden" name="sold_on" value="{{ sale.form.sold_on }}">
         <input type="hidden" name="price_lakh" value="{{ sale.form.price_lakh }}">
-        <div class="errors" role="alert"><strong>Not saved yet. Reduce units left from {{ question.before }} to {{ question.after }}?</strong>
+        <div class="notice bad" role="alert"><strong>Not saved yet. Reduce units left from {{ question.before }} to {{ question.after }}?</strong>
           <p>{{ question.name }}.{% if question.after == 0 %} It then becomes Sold out.{% endif %} Undoing the sale gives the unit back.</p></div>
         <div class="actions">
-          <button name="reduce" value="yes">Yes, reduce it</button>
-          <button class="outline" name="reduce" value="no">No, keep {{ question.before }}</button>
-          <a class="button outline" href="/dashboard/leads/{{ lead.id }}">Cancel</a>
+          <button class="button main" name="reduce" value="yes">Yes, reduce it</button>
+          <button class="button" name="reduce" value="no">No, keep {{ question.before }}</button>
+          <a class="button danger" href="/dashboard/leads/{{ lead.id }}">Cancel</a>
         </div>
       </form>
       {% else %}
       <form class="sale" method="post" action="/dashboard/leads/{{ lead.id }}/sale" data-keep-scroll>
         <input type="hidden" name="csrf" value="{{ layout.csrf }}">
-        <label>Project and unit type
-          <select name="unit" required>
+        <label class="field">Project and unit type
+          <select class="input" name="unit" required>
             <option value="">Choose</option>
             {% for project in sale.projects %}<optgroup label="{{ project.name }}">
               {% for unit in project.units %}<option value="{{ unit.id }}"{% if sale.form.unit == unit.id.to_string() %} selected{% endif %}>{{ project.name }}: {{ unit.name }}</option>
@@ -84,28 +83,28 @@
             </optgroup>
             {% endfor %}
           </select></label>
-        <label>Date of the sale <input name="sold_on" type="date" max="{{ sale.today }}" required value="{{ sale.form.sold_on }}"></label>
-        <label>Sale price in lakh rupees <span class="hint">Optional</span> <input name="price_lakh" type="number" min="1" max="10000" step="any" value="{{ sale.form.price_lakh }}"></label>
-        <button>Mark as sold</button>
+        <label class="field">Date of the sale <input class="input" name="sold_on" type="date" max="{{ sale.today }}" required value="{{ sale.form.sold_on }}"></label>
+        <label class="field">Sale price in lakh rupees <span class="hint">Optional</span> <input class="input" name="price_lakh" type="number" min="1" max="10000" step="any" value="{{ sale.form.price_lakh }}"></label>
+        <button class="button main">Mark as sold</button>
       </form>
       {% endif %}
       {% if layout.connected %}<p class="hint sale-log">The sale is saved only here. Please also update your CRM, because this app doesn't change it there.</p>{% endif %}
       {% if !sale.undone.is_empty() %}
       <h3>Undone</h3>
-      <ul class="plain">
+      <ul class="rows">
         {% for old in sale.undone %}<li>{{ old.text }}<br><small class="muted">{{ old.marked }}. {{ old.undone }}</small></li>
         {% endfor %}
       </ul>
       {% endif %}
     </section>
-    <section class="panel">
+    <section class="card glass">
       <h2>Alerts</h2>
       {% if alerts.is_empty() %}<p class="muted">No alerts for this buyer.</p>{% else %}
       {% call ui::alert_list(alerts, layout.csrf, true) %}{% endcall %}
       {% endif %}
     </section>
   </div>
-  <section class="panel">
+  <section class="card glass">
     <h2>Chat history</h2>
     {% if messages.is_empty() %}<p class="muted">No messages yet.</p>{% else %}
     <div class="history">

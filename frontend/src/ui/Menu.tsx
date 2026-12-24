@@ -3,8 +3,9 @@ import { Button } from './Button'
 
 export type MenuItem = { label: string; onSelect: () => void }
 
-/** Up, Down, Home and End move, Escape closes, as in other menus. */
-export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
+/** Up, Down, Home and End move, Escape closes, as in other menus. `up` is for a menu at the
+ *  bottom of the screen. */
+export function Menu({ label, items, up = false }: { label: string; items: MenuItem[]; up?: boolean }) {
   const [open, setOpen] = useState(false)
   const box = useRef<HTMLDivElement>(null)
   const id = useId()
@@ -37,12 +38,12 @@ export function Menu({ label, items }: { label: string; items: MenuItem[] }) {
   }
 
   return (
-    <div ref={box} className="menu" onKeyDown={onKeyDown}>
-      <Button aria-haspopup="menu" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}>
+    <div ref={box} className={up ? 'menu up' : 'menu'} onKeyDown={onKeyDown}>
+      <Button wide aria-haspopup="menu" aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}>
         {label}
       </Button>
       {open && (
-        <div id={id} role="menu" aria-label={label} className="menu-list">
+        <div id={id} role="menu" aria-label={label} className="menu-list glass dense">
           {items.map((item) => (
             <button key={item.label} type="button" role="menuitem" tabIndex={-1}
               onClick={() => { setOpen(false); opener().focus(); item.onSelect() }}>

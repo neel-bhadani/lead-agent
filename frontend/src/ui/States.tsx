@@ -1,6 +1,5 @@
 import type { ReactNode } from 'react'
 import { Button } from './Button'
-import { ToneIcon } from './icons'
 
 export function Loading({ children = 'Loading' }: { children?: string }) {
   return (
@@ -19,7 +18,6 @@ export function Empty({ title, children, action }: { title: string; children: st
 export function ErrorState({ children, onRetry }: { children: string; onRetry?: () => void }) {
   return (
     <div className="state bad" role="alert">
-      <ToneIcon tone="bad" />
       <h2>This could not be loaded</h2>
       <p>{children}</p>
       {onRetry && <Button onClick={onRetry}>Try again</Button>}

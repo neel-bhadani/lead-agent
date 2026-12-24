@@ -16,6 +16,7 @@ export function Button({ look, wide, busy = false, children, onClick, ...rest }:
       type="button"
       {...rest}
       className={classes({ look, wide })}
+      aria-busy={busy || undefined}
       aria-disabled={busy || rest['aria-disabled'] || undefined}
       onClick={(event) => (busy ? event.preventDefault() : onClick?.(event))}
     >

@@ -5,7 +5,7 @@ import { Badge } from '../ui'
  *  A screen reader gets one sentence instead of the small parts. What has the class "extra"
  *  is left out when there is little room. */
 function Picture({ label, children }: { label: string; children: ReactNode }) {
-  return <div className="room"><div className="picture" role="img" aria-label={label}>{children}</div></div>
+  return <div className="room"><div className="picture card glass" role="img" aria-label={label}>{children}</div></div>
 }
 
 const Buyer = ({ children }: { children: string }) => <p className="bubble buyer">{children}</p>
@@ -14,13 +14,11 @@ const Assistant = ({ children }: { children: string }) => <p className="bubble">
 export function LateChat() {
   return (
     <Picture label="A chat on a Sunday evening. A buyer asks if 2 BHK flats are still available, and the AI assistant replies in the same minute.">
-      <div className="panel late">
-        <div className="chat-head"><strong>Demo Homes</strong><span>AI assistant</span></div>
-        <p className="when">Sunday, 9:40 pm</p>
-        <Buyer>Hi, do you still have 2 BHK flats?</Buyer>
-        <Assistant>Yes, in two projects. Which area do you prefer?</Assistant>
-        <div className="extra"><Buyer>Baner, if possible</Buyer></div>
-      </div>
+      <div className="chat-head"><strong>Demo Homes</strong><span>AI assistant</span></div>
+      <p className="when">Sunday, 9:40 pm</p>
+      <Buyer>Hi, do you still have 2 BHK flats?</Buyer>
+      <Assistant>Yes, in two projects. Which area do you prefer?</Assistant>
+      <div className="extra"><Buyer>Baner, if possible</Buyer></div>
     </Picture>
   )
 }
@@ -28,7 +26,7 @@ export function LateChat() {
 export function MatchAndVisit() {
   return (
     <Picture label="A project card, Demo Green Heights in Baner with a 2 BHK flat from 85 lakh rupees, and below it a booked site visit for Saturday at 4 pm.">
-      <div className="extra bubble-row"><Buyer>2 BHK in Baner under 90 lakh?</Buyer></div>
+      <div className="extra"><Buyer>2 BHK in Baner under 90 lakh?</Buyer></div>
       <div className="panel">
         <strong className="panel-title">Demo Green Heights</strong>
         <span>Baner</span>
@@ -52,17 +50,15 @@ const CAMPAIGNS = [
 export function CampaignReport() {
   return (
     <Picture label="A campaign report with demo data. For each ad it shows the leads, visits and sales.">
-      <div className="panel">
-        <div className="chat-head"><strong>Campaigns</strong><Badge>Demo data</Badge></div>
-        <div className="report">
-          <span>Ad</span><span>Leads</span><span>Visits</span><span>Sales</span>
-          {CAMPAIGNS.map(({ name, leads, visits, sales }) => [
-            <strong key={name}>{name}</strong>,
-            <span key={`${name} leads`}>{leads}</span>,
-            <span key={`${name} visits`}>{visits}</span>,
-            <span key={`${name} sales`}>{sales}</span>,
-          ])}
-        </div>
+      <div className="chat-head"><strong>Campaigns</strong><Badge>Demo data</Badge></div>
+      <div className="report-picture">
+        <span>Ad</span><span>Leads</span><span>Visits</span><span>Sales</span>
+        {CAMPAIGNS.map(({ name, leads, visits, sales }) => [
+          <strong key={name}>{name}</strong>,
+          <span key={`${name} leads`}>{leads}</span>,
+          <span key={`${name} visits`}>{visits}</span>,
+          <span key={`${name} sales`}>{sales}</span>,
+        ])}
       </div>
     </Picture>
   )
@@ -76,7 +72,7 @@ export function ConfirmVisit() {
         <strong className="panel-title">Demo Green Heights</strong>
         <span>Saturday, 4:00 pm</span>
         <Badge tone="attention">Not booked yet</Badge>
-        <div className="picture-buttons"><span>Confirm</span><span>Change</span></div>
+        <div className="picture-buttons"><span className="button main">Confirm</span><span className="button">Change</span></div>
       </div>
       <div className="panel extra">
         <span>Alert for your team</span>

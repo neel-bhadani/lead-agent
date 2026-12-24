@@ -46,7 +46,7 @@ function featureList(features) {
 
 // A project with the unit types that fit.
 function projectCard(card) {
-  const box = element("article", "card project");
+  const box = element("article", "card glass project");
   box.append(
     element("h2", "", card.name),
     element("p", "muted", card.area),
@@ -70,7 +70,7 @@ function projectCard(card) {
 
 // Only in chats from before projects had unit types.
 function propertyCard(card) {
-  const box = element("article", "card");
+  const box = element("article", "card glass");
   box.append(
     element("h2", "", card.name),
     element("p", "muted", card.area),
@@ -84,13 +84,13 @@ function propertyCard(card) {
 }
 
 function visitCard(card) {
-  const box = element("article", "card visit");
+  const box = element("article", "card glass visit");
   const unit = card.unit ? ` (${card.unit})` : "";
   const buttons = element("div", "buttons");
   buttons.append(
-    sendButton("Confirm", "", () =>
+    sendButton("Confirm", "button main", () =>
       send(`Yes, please book my visit to ${card.project_name}${unit} on ${card.date} at ${card.time}.`)),
-    sendButton("Change", "outline", () =>
+    sendButton("Change", "button", () =>
       send(`I want to change my visit to ${card.project_name}.`)),
   );
   box.append(
@@ -99,7 +99,7 @@ function visitCard(card) {
     ...(card.unit ? [element("p", "", card.unit)] : []),
     element("p", "", card.date),
     element("p", "", card.time),
-    element("p", "waiting", "Not booked yet"),
+    element("p", "waiting badge attention", "Not booked yet"),
     buttons,
   );
   return box;
@@ -160,7 +160,8 @@ function setBusy(value) {
 
 function setOnline(online) {
   statusText.textContent = online ? "Online" : "Offline";
-  statusText.classList.toggle("on", online);
+  statusText.classList.toggle("good", online);
+  statusText.classList.toggle("bad", !online);
 }
 
 // --- Talking to the server -----------------------------------------------
@@ -277,5 +278,15 @@ quick.addEventListener("click", (event) => {
 window.addEventListener("offline", () => setOnline(false));
 window.addEventListener("online", () => setOnline(true));
 window.addEventListener("resize", scrollDown); // the phone's keyboard opened
+
+// iPhones lay the keyboard over the page, so the chat must get smaller itself.
+const view = window.visualViewport;
+function fitAboveKeyboard() {
+  if (view.scale > 1.01) return; // somebody zooms
+  document.documentElement.style.setProperty("--view-height", `${view.height}px`);
+  document.documentElement.style.setProperty("--view-top", `${view.offsetTop}px`);
+}
+view?.addEventListener("resize", () => { fitAboveKeyboard(); scrollDown(); });
+view?.addEventListener("scroll", fitAboveKeyboard);
 
 loadHistory();

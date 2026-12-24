@@ -1,41 +1,38 @@
+{% import "frame.html" as frame %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}{% endblock %}: {{ layout.brand }}</title>
-  <link rel="stylesheet" href="/dashboard/brand.css">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/dashboard.css">
   <script src="/dashboard.js" defer></script>
 </head>
 <body>
-  <div class="layout">
-    <header class="menu">
-      <div class="menu-inner">
-        <div class="builder"><span class="monogram" aria-hidden="true">{{ layout.initial }}</span>{{ layout.brand }} <span class="badge{% if layout.connected %} booked{% endif %}"><span class="visually-hidden">Mode: </span>{% if layout.connected %}Connected{% else %}Built-in{% endif %}</span></div>
-        <nav aria-label="Dashboard">
-          <a href="/dashboard"{% if layout.active == "overview" %} aria-current="page"{% endif %}>Overview</a>
-          <a href="/dashboard/leads"{% if layout.active == "leads" %} aria-current="page"{% endif %}>Leads</a>
-          <a href="/dashboard/visits"{% if layout.active == "visits" %} aria-current="page"{% endif %}>Visits</a>
-          <a href="/dashboard/alerts"{% if layout.active == "alerts" %} aria-current="page"{% endif %}>Alerts{% if layout.open_alerts > 0 %} <span class="count">{{ layout.open_alerts }}<span class="visually-hidden"> open</span></span>{% endif %}</a>
-          <a href="/dashboard/projects"{% if layout.active == "projects" %} aria-current="page"{% endif %}>Projects</a>
-          <a href="/dashboard/campaigns"{% if layout.active == "campaigns" %} aria-current="page"{% endif %}>Campaigns</a>
-          {% if layout.owner %}<a href="/dashboard/connection"{% if layout.active == "connection" %} aria-current="page"{% endif %}>Connection</a>
-          <a href="/dashboard/settings"{% if layout.active == "settings" %} aria-current="page"{% endif %}>Settings</a>
-          <a href="/dashboard/users"{% if layout.active == "users" %} aria-current="page"{% endif %}>Users</a>{% endif %}
-        </nav>
-        <form method="post" action="/logout">
-          <input type="hidden" name="csrf" value="{{ layout.csrf }}">
-          <p class="who">{{ layout.user }}, <a href="/password">change password</a></p>
-          <button class="outline">Log out</button>
-        </form>
-      </div>
+  {# frontend/src/dashboard/Dashboard.tsx has the same frame, and both use its dashboard.css. #}
+  <div class="frame">
+    <a class="skip button main" href="#content">Skip to the page</a>
+    <header class="side glass">
+      <div class="builder">{% call frame::builder(layout) %}{% endcall %}</div>
+      <nav aria-label="Dashboard">{% call frame::main_links(layout) %}{% endcall %}{% call frame::more_links(layout) %}{% endcall %}</nav>
+      <details class="menu up">
+        <summary class="button wide">{{ layout.user }}</summary>
+        <div class="menu-list glass dense">{% call frame::account(layout.csrf) %}{% endcall %}</div>
+      </details>
     </header>
-    <main class="content">
-      {% if layout.switched_off %}<div class="errors" role="alert"><strong>Your chat link is switched off.</strong><p>Buyers see a message to contact you directly. Please ask the platform admin.</p></div>{% endif %}
+    <header class="phone-head glass">{% call frame::builder(layout) %}{% endcall %}</header>
+    <main id="content" tabindex="-1">
+      {% if layout.switched_off %}<div class="notice bad" role="alert"><strong>Your chat link is switched off.</strong><p>Buyers see a message to contact you directly. Please ask the platform admin.</p></div>{% endif %}
       {% block content %}{% endblock %}
     </main>
+    <nav class="bar glass dense" aria-label="Dashboard">
+      {% call frame::main_links(layout) %}{% endcall %}
+      <details class="menu up">
+        <summary class="more-button{% if !["overview", "leads", "visits", "alerts"].contains(&layout.active) %} current{% endif %}"><span class="icon more" aria-hidden="true"></span><span>More</span></summary>
+        <div class="menu-list glass dense">{% call frame::more_links(layout) %}{% endcall %}<hr><p class="muted">{{ layout.user }}</p>{% call frame::account(layout.csrf) %}{% endcall %}</div>
+      </details>
+    </nav>
   </div>
 </body>
 </html>

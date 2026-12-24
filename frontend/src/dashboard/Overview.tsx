@@ -1,7 +1,7 @@
-import { Empty, Notice } from '../ui'
+import { Card, Empty, Notice, Progress } from '../ui'
 import { useDashboard } from './context'
 import type { OverviewData } from './data'
-import { AlertList, LeadTable, otherListText, Phone, ProjectFilter, VisitState, VisitWarning } from './parts'
+import { AlertList, LeadTable, otherListText, Phone, VisitState, VisitWarning } from './parts'
 import { Link, useAddress } from './router'
 
 /** The most important things first: today's visits, open alerts and new leads. */
@@ -13,12 +13,11 @@ export function Overview({ data }: { data: OverviewData }) {
   const { today, alerts, usage } = data
   return (
     <>
-      <ProjectFilter projects={data.projects} />
       <div className="numbers">
-        <Link href={`/dashboard/visits${query}`}><strong>{today.total}</strong> Visits today</Link>
-        <Link href={`/dashboard/alerts${query}`}><strong>{alerts.total}</strong> Open alerts</Link>
-        <Link href={`/dashboard/leads${query}`}><strong>{data.new_today}</strong> New leads today</Link>
-        <Link href={`/dashboard/visits${query}`}><strong>{data.upcoming_visits}</strong> Upcoming visits</Link>
+        <Link className="glass" href={`/dashboard/visits${query}`}><strong>{today.total}</strong> Visits today</Link>
+        <Link className="glass" href={`/dashboard/alerts${query}`}><strong>{alerts.total}</strong> Open alerts</Link>
+        <Link className="glass" href={`/dashboard/leads${query}`}><strong>{data.new_today}</strong> New leads today</Link>
+        <Link className="glass" href={`/dashboard/visits${query}`}><strong>{data.upcoming_visits}</strong> Upcoming visits</Link>
       </div>
       <VisitWarning count={data.visits_to_check} link />
       {data.other_list_visits > 0 && (
@@ -37,7 +36,7 @@ export function Overview({ data }: { data: OverviewData }) {
         </Notice>
       ))}
       <div className="two">
-        <section>
+        <Card>
           <div className="section-head"><h2>Today's visits</h2><Link href={`/dashboard/visits${query}`}>See all visits</Link></div>
           {today.total === 0 ? <p className="nothing">No visits today.</p> : (
             <ul className="today">
@@ -55,22 +54,26 @@ export function Overview({ data }: { data: OverviewData }) {
             </ul>
           )}
           {today.total > today.rows.length && <p className="muted">And {today.total - today.rows.length} more today.</p>}
-        </section>
-        <section>
+        </Card>
+        <Card>
           <div className="section-head"><h2>Open alerts</h2><Link href={`/dashboard/alerts${query}`}>See all alerts</Link></div>
           {alerts.total === 0 ? <p className="nothing">Nothing needs your attention.</p> : <AlertList alerts={alerts.rows} />}
           {alerts.total > alerts.rows.length && <p className="muted">And {alerts.total - alerts.rows.length} more.</p>}
-        </section>
+        </Card>
       </div>
-      <section>
+      <Card>
         <div className="section-head"><h2>Latest leads</h2><Link href={`/dashboard/leads${query}`}>See all leads</Link></div>
         {data.leads.length === 0
           ? <Empty title="No leads yet">A lead appears here when a buyer sends their first message in the web chat.</Empty>
           : <LeadTable caption="Latest leads" leads={data.leads} />}
-      </section>
-      <p className="usage">
-        Chat link: <a href={`/c/${frame.slug}`}>/c/{frame.slug}</a>. This month: {usage.leads} of {usage.monthly_leads} new chats and {usage.ai_calls} of {usage.monthly_ai_calls} AI requests.
-      </p>
+      </Card>
+      <Card title="This month">
+        <div className="usage">
+          <Progress label="New chats" value={usage.leads} max={usage.monthly_leads} />
+          <Progress label="AI requests" value={usage.ai_calls} max={usage.monthly_ai_calls} />
+          <p>Chat link: <a href={`/c/${frame.slug}`}>/c/{frame.slug}</a></p>
+        </div>
+      </Card>
     </>
   )
 }

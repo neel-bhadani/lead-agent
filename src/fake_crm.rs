@@ -131,7 +131,10 @@ pub fn router(crm: FakeCrm) -> Router {
         .route(
             "/fake-crm.css",
             get(|| async {
-                let css = include_str!("../static/fake-crm.css");
+                let css = concat!(
+                    include_str!("../frontend/src/theme/tokens.css"),
+                    include_str!("../static/fake-crm.css")
+                );
                 ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], css)
             }),
         )

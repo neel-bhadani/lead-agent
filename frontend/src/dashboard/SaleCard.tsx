@@ -59,7 +59,7 @@ export function SaleCard({ lead, sale }: { lead: number; sale: LeadData['sale'] 
         <>
           <p><strong>Sold: {current.text}</strong></p>
           <p className="muted">{current.marked}</p>
-          <p><Button busy={busy} onClick={undo}>Undo this sale</Button></p>
+          <p><Button look="danger" busy={busy} onClick={undo}>Undo this sale</Button></p>
         </>
       ) : sale.elsewhere ? <p>Sold, in a project that you can't see.</p>
         : sale.projects.length === 0 ? <p className="muted">There is no project with unit types yet, so a sale can't be marked.</p>
@@ -94,7 +94,7 @@ export function SaleCard({ lead, sale }: { lead: number; sale: LeadData['sale'] 
         onClose={() => setQuestion(undefined)}
         buttons={question && (
           <>
-            <Button onClick={() => setQuestion(undefined)}>Cancel</Button>
+            <Button look="danger" onClick={() => setQuestion(undefined)}>Cancel</Button>
             <Button busy={busy} onClick={() => mark('no')}>No, keep {question.before}</Button>
             <Button look="main" busy={busy} onClick={() => mark('yes')}>Yes, reduce it</Button>
           </>

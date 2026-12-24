@@ -2,48 +2,50 @@
 {% import "macros.html" as ui %}
 {% block title %}Leads{% endblock %}
 {% block content %}
-<h1>Leads</h1>
+<div class="page-head card glass"><h1>Leads</h1></div>
+<section class="card glass">
 <form class="filters leads-filter" method="get" action="/dashboard/leads" role="search">
-  <label class="search">Search <input type="search" name="q" value="{{ filters.q }}" placeholder="Name, phone or area"></label>
-  <label>Project
-    <select name="project">
+  <label class="field">Search <input class="input" type="search" name="q" value="{{ filters.q }}" placeholder="Name, phone or area"></label>
+  <label class="field">Project
+    <select class="input" name="project">
       <option value="">All</option>
       {% for project in projects %}<option value="{{ project.id }}"{% if project.selected %} selected{% endif %}>{{ project.name }}</option>
       {% endfor %}
     </select>
   </label>
-  <label>Status
-    <select name="status">
+  <label class="field">Status
+    <select class="input" name="status">
       <option value="">All</option>
       {% for status in statuses %}<option value="{{ status.key() }}"{% if filters.status == status.key() %} selected{% endif %}>{{ status.label() }}</option>
       {% endfor %}
     </select>
   </label>
-  <label>Area
-    <select name="area">
+  <label class="field">Area
+    <select class="input" name="area">
       <option value="">All</option>
       {% for area in areas %}<option{% if filters.area == *area %} selected{% endif %}>{{ area }}</option>
       {% endfor %}
     </select>
   </label>
-  <label>BHK
-    <select name="bhk">
+  <label class="field">BHK
+    <select class="input" name="bhk">
       <option value="">All</option>
       {% for bhk in bhks %}<option{% if filters.bhk == *bhk %} selected{% endif %}>{{ bhk }}</option>
       {% endfor %}
     </select>
   </label>
   <div class="filter-buttons">
-    <button>Search</button>
-    {% if filters.active() %}<a class="button outline" href="/dashboard/leads">Clear</a>{% endif %}
+    <button class="button main">Search</button>
+    {% if filters.active() %}<a class="button" href="/dashboard/leads">Clear</a>{% endif %}
   </div>
 </form>
 {% if total == 0 %}
-<div class="empty"><h3>No leads yet</h3><p>A lead appears here when a buyer sends their first message in the web chat.</p></div>
+<div class="state"><h3>No leads yet</h3><p>A lead appears here when a buyer sends their first message in the web chat.</p></div>
 {% else if leads.is_empty() %}
-<div class="empty"><h3>No leads match</h3><p>Try a shorter search or clear the filters to see all {{ total }} leads.</p></div>
+<div class="state"><h3>No leads match</h3><p>Try a shorter search or clear the filters to see all {{ total }} leads.</p></div>
 {% else %}
 {% if filters.active() %}<p class="muted showing">Showing {{ leads.len() }} of {{ total }} leads</p>{% endif %}
 {% call ui::lead_table(leads) %}{% endcall %}
 {% endif %}
+</section>
 {% endblock %}

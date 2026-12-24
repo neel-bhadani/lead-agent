@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { asApiError, logOut } from '../api'
 import { browser } from '../addresses'
 import Login from '../pages/Login'
-import { Badge, Button, ErrorState, Loading, Menu, Notice, Toasts, useToast } from '../ui'
+import { Badge, Button, Card, ErrorState, Icon, Loading, Menu, Notice, Toasts, useToast, type IconName } from '../ui'
 import '../ui/ui.css'
 import { Alerts } from './Alerts'
 import { DashboardContext } from './context'
@@ -10,6 +10,7 @@ import { useData, type AlertsData, type Frame, type LeadData, type LeadsData, ty
 import './dashboard.css'
 import { Lead } from './Lead'
 import { Leads } from './Leads'
+import { ProjectFilter } from './parts'
 import { Overview } from './Overview'
 import { cameFrom, Link, useAddress, useScroll } from './router'
 import { Visits } from './Visits'
@@ -47,8 +48,8 @@ function Pages() {
   useEffect(() => { if (next) browser.open(next) }, [next])
 
   if (loggedOut || error?.status === 401) return <Login />
-  if (next) return <Loading />
-  if (!frame) return error ? <ErrorState onRetry={reload}>{error.message}</ErrorState> : <Loading />
+  if (next) return <Alone><Loading /></Alone>
+  if (!frame) return <Alone>{error ? <ErrorState onRetry={reload}>{error.message}</ErrorState> : <Loading />}</Alone>
 
   async function send<T>(request: Promise<T>) {
     try {
@@ -66,15 +67,20 @@ function Pages() {
     <DashboardContext value={{ frame, reload, send }}>
       <title>{`${missing ? 'Not found' : title}: ${frame.brand}`}</title>
       <FrameAround frame={frame} path={path!}>
-        {part.startsWith('/leads/') && <Link className="back" href={cameFrom('/dashboard/leads')}>Back to leads</Link>}
-        {/* A lead's page has its name in its own heading. */}
-        {(missing || TITLES[part] || !page) && <h1 tabIndex={-1}>{missing ? 'Not found' : title}</h1>}
+        {/* A lead's page has its own head, with the name. */}
+        {(missing || TITLES[part] || !page) && (
+          <div className="page-head card glass">
+            {part.startsWith('/leads/') && <Link className="back" href={cameFrom('/dashboard/leads')}>Back to leads</Link>}
+            <h1 tabIndex={-1}>{missing ? 'Not found' : title}</h1>
+            {!missing && part !== '/leads' && page !== undefined && <ProjectFilter projects={(page as OverviewData).projects} />}
+          </div>
+        )}
         {frame.switched_off && (
           <Notice tone="bad" title="Your chat link is switched off.">
             Buyers see a message to contact you directly. Please ask the platform admin.
           </Notice>
         )}
-        {missing ? <p>{error.message} <Link href="/dashboard/leads">See all leads</Link></p>
+        {missing ? <Card><p>{error.message} <Link href="/dashboard/leads">See all leads</Link></p></Card>
           : page ? (
             <div className="page" aria-busy={loading}>
               {error && (
@@ -91,12 +97,14 @@ function Pages() {
                 : <Lead key={part} data={page as LeadData} />}
             </div>
           )
-          : error ? <ErrorState onRetry={reload}>{error.message}</ErrorState>
-          : <Loading />}
+          : <Card>{error ? <ErrorState onRetry={reload}>{error.message}</ErrorState> : <Loading />}</Card>}
       </FrameAround>
     </DashboardContext>
   )
 }
+
+/** Before the menu is there. */
+const Alone = ({ children }: { children: ReactNode }) => <main className="alone"><Card>{children}</Card></main>
 
 /** Without a real page load, the keyboard and screen readers must be told of a new page. */
 function useFocusOnNewPage(path: string, ready: boolean) {
@@ -108,8 +116,9 @@ function useFocusOnNewPage(path: string, ready: boolean) {
   }, [path, ready])
 }
 
-/** The side menu fits next to the tables only on a wide screen. */
-const WIDE = '(min-width: 1024px)'
+/** The side menu fits next to the pages only on a wide screen. dashboard.css has the same
+ *  number for the pages made by Rust. */
+const WIDE = '(min-width: 900px)'
 function useWide() {
   const [wide, setWide] = useState(() => matchMedia(WIDE).matches)
   useEffect(() => {
@@ -121,28 +130,30 @@ function useWide() {
   return wide
 }
 
-const MENU = [
-  { href: '/dashboard', label: 'Overview' },
-  { href: '/dashboard/leads', label: 'Leads' },
-  { href: '/dashboard/visits', label: 'Visits' },
-  { href: '/dashboard/alerts', label: 'Alerts' },
-  // These open the old pages, with the same login.
-  { href: '/dashboard/projects', label: 'Projects' },
-  { href: '/dashboard/campaigns', label: 'Campaigns' },
+type Place = { href: string; label: string; icon: IconName }
+const MENU: Place[] = [
+  { href: '/dashboard', label: 'Overview', icon: 'overview' },
+  { href: '/dashboard/leads', label: 'Leads', icon: 'leads' },
+  { href: '/dashboard/visits', label: 'Visits', icon: 'visits' },
+  { href: '/dashboard/alerts', label: 'Alerts', icon: 'alerts' },
+]
+/** These open the old pages, with the same login. On a phone they are behind "More". */
+const MORE: Place[] = [
+  { href: '/dashboard/projects', label: 'Projects', icon: 'projects' },
+  { href: '/dashboard/campaigns', label: 'Campaigns', icon: 'campaigns' },
 ]
 /** Only shown to owners. Rust refuses them for everybody else. */
-const OWNER_MENU = [
-  { href: '/dashboard/connection', label: 'Connection' },
-  { href: '/dashboard/settings', label: 'Settings' },
-  { href: '/dashboard/users', label: 'Users' },
+const OWNER: Place[] = [
+  { href: '/dashboard/connection', label: 'Connection', icon: 'connection' },
+  { href: '/dashboard/settings', label: 'Settings', icon: 'settings' },
+  { href: '/dashboard/users', label: 'Users', icon: 'users' },
 ]
 
-function FrameAround({ frame, path, children }: { frame: Frame; path: string; children: React.ReactNode }) {
+/** templates/layout.html has the same frame for the pages made by Rust. */
+function FrameAround({ frame, path, children }: { frame: Frame; path: string; children: ReactNode }) {
   const wide = useWide()
-  const [open, setOpen] = useState(false)
-  const opener = useRef<HTMLDivElement>(null)
   const toast = useToast()
-  const { open_alerts: alerts } = frame
+  const more = frame.owner ? [...MORE, ...OWNER] : MORE
 
   async function leave() {
     try {
@@ -155,57 +166,81 @@ function FrameAround({ frame, path, children }: { frame: Frame; path: string; ch
       else toast('bad', error.message)
     }
   }
-  const items = frame.owner ? [...MENU, ...OWNER_MENU] : MENU
-  const active = (href: string) => path === href || (href === '/dashboard/leads' && path.startsWith('/dashboard/leads/'))
+
+  const link = ({ href, label, icon }: Place) => {
+    const active = path === href || (href === '/dashboard/leads' && path.startsWith('/dashboard/leads/'))
+    return (
+      <Link key={href} href={href} aria-current={active ? 'page' : undefined}>
+        <Icon name={icon} />
+        <span>{label}</span>
+        {label === 'Alerts' && frame.open_alerts > 0 && <> <span className="count">{frame.open_alerts}</span> <span className="visually-hidden">open</span></>}
+      </Link>
+    )
+  }
+  const builder = (
+    <>
+      <span className="brand">{frame.brand}</span>
+      <Badge tone={frame.connected ? 'good' : 'neutral'}>{frame.connected ? 'Connected' : 'Built-in'}</Badge>
+    </>
+  )
 
   return (
-    <div
-      className="frame"
-      onKeyDown={(event) => {
-        if (event.key !== 'Escape' || wide || !open) return
-        setOpen(false)
-        opener.current?.querySelector('button')?.focus()
-      }}
-    >
-      <a className="skip" href="#content">Skip to the page</a>
-      <header className="top">
-        <span className="monogram" aria-hidden="true">{frame.initial}</span>
-        <span className="who">
-          <span className="brand">{frame.brand}</span>
-          <Badge tone={frame.connected ? 'good' : 'neutral'}>{frame.connected ? 'Connected' : 'Built-in'}</Badge>
-        </span>
-        <Link className="alert-count" href="/dashboard/alerts">
-          <strong>{alerts}</strong> {alerts === 1 ? 'open alert' : 'open alerts'}
-        </Link>
-        {wide ? (
-          <Menu label={frame.user} items={[
+    <div className="frame">
+      <a className="skip button main" href="#content">Skip to the page</a>
+      {wide ? (
+        <header className="side glass">
+          <div className="builder">{builder}</div>
+          <nav aria-label="Dashboard">{[...MENU, ...more].map(link)}</nav>
+          <Menu up label={frame.user} items={[
             { label: 'Change password', onSelect: () => browser.open('/password') },
             { label: 'Log out', onSelect: leave },
           ]} />
-        ) : (
-          <div ref={opener}>
-            <Button aria-expanded={open} aria-controls="menu" onClick={() => setOpen(!open)}>Menu</Button>
-          </div>
-        )}
-      </header>
-      <div id="menu" className="side" hidden={!wide && !open}>
-        <nav aria-label="Dashboard">
-          {items.map(({ href, label }) => (
-            <Link key={href} href={href} aria-current={active(href) ? 'page' : undefined} onClick={() => setOpen(false)}>
-              {label}
-              {label === 'Alerts' && alerts > 0 && <span className="count">{alerts}<span className="visually-hidden"> open</span></span>}
-            </Link>
-          ))}
-        </nav>
-        {!wide && (
-          <div className="side-user">
-            <p>{frame.user}</p>
-            <a href="/password">Change password</a>
-            <Button onClick={leave}>Log out</Button>
-          </div>
-        )}
-      </div>
+        </header>
+      ) : <header className="phone-head glass">{builder}</header>}
       <main id="content" tabIndex={-1}>{children}</main>
+      {!wide && (
+        <nav className="bar glass dense" aria-label="Dashboard">
+          {MENU.map(link)}
+          <More>
+            {more.map(link)}
+            <hr />
+            <p className="muted">{frame.user}</p>
+            <a href="/password">Change password</a>
+            <button type="button" onClick={leave}>Log out</button>
+          </More>
+        </nav>
+      )}
+    </div>
+  )
+}
+
+/** The other pages on a phone. Escape and a touch next to it close it. */
+function More({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    const outside = (event: PointerEvent) => {
+      if (!box.current!.contains(event.target as Node)) setOpen(false)
+    }
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      setOpen(false)
+      box.current!.querySelector('button')!.focus()
+    }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('keydown', escape)
+    return () => {
+      document.removeEventListener('pointerdown', outside)
+      document.removeEventListener('keydown', escape)
+    }
+  }, [open])
+  return (
+    <div ref={box} className="menu up">
+      <button type="button" className="more-button" aria-expanded={open} aria-controls="more" onClick={() => setOpen(!open)}>
+        <Icon name="more" /><span>More</span>
+      </button>
+      {open && <div id="more" className="menu-list glass dense">{children}</div>}
     </div>
   )
 }

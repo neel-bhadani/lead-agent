@@ -9,12 +9,13 @@
   <link rel="stylesheet" href="/chat.css">
   <script src="/chat.js" defer></script>
 </head>
-<body class="chat" data-link="/c/{{ slug }}"{% if !ad.is_empty() %} data-ad="{{ ad }}"{% endif %}{% if !ad_card.is_empty() %} data-ad-card="{{ ad_card }}"{% if ad_is_new %} data-ad-is-new{% endif %}{% endif %}>
+<body data-link="/c/{{ slug }}"{% if !ad.is_empty() %} data-ad="{{ ad }}"{% endif %}{% if !ad_card.is_empty() %} data-ad-card="{{ ad_card }}"{% if ad_is_new %} data-ad-is-new{% endif %}{% endif %}>
+  <div class="chat glass">
   <header class="chat-header">
     <span class="monogram" aria-hidden="true">{{ initial }}</span>
     <div>
       <h1>{{ brand }}</h1>
-      <p>{% if !agent_name.is_empty() %}<span>{{ agent_name }}</span> {% endif %}<span class="tag">AI assistant</span> <span id="status" class="online-status" role="status">Connecting</span></p>
+      <p>{% if !agent_name.is_empty() %}<span>{{ agent_name }}</span> {% endif %}<span class="tag badge">AI assistant</span> <span id="status" class="online-status badge" role="status">Connecting</span></p>
     </div>
   </header>
 
@@ -24,9 +25,9 @@
       <p class="note">You are chatting with an AI assistant.</p>
     </div>
     <div id="quick" class="quick" hidden>
-      <button type="button" class="outline" data-text="I want to find a home">Find a home</button>
-      <button type="button" class="outline" data-text="I want to book a site visit">Book a visit</button>
-      <button type="button" class="outline" data-text="I want to talk to a person">Talk to a person</button>
+      <button type="button" class="button" data-text="I want to find a home">Find a home</button>
+      <button type="button" class="button" data-text="I want to book a site visit">Book a visit</button>
+      <button type="button" class="button" data-text="I want to talk to a person">Talk to a person</button>
     </div>
   </main>
 
@@ -34,9 +35,10 @@
 
   <form id="form">
     <label class="visually-hidden" for="text">Your message</label>
-    <textarea id="text" rows="1" maxlength="1000" placeholder="Type a message" required></textarea>
-    <button id="send">Send</button>
+    <textarea class="input" id="text" rows="1" maxlength="1000" placeholder="Type a message" required></textarea>
+    <button class="button main" id="send">Send</button>
   </form>
-  <noscript><p class="error">Please turn on JavaScript to use this chat.</p></noscript>
+  <noscript><p class="field-error">Please turn on JavaScript to use this chat.</p></noscript>
+  </div>
 </body>
 </html>

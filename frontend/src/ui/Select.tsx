@@ -8,7 +8,7 @@ export function Select({ label, ...rest }: SelectProps) {
   return (
     <div className="field">
       <label htmlFor={id}>{label}</label>
-      <select {...rest} id={id} />
+      <select {...rest} className="input" id={id} />
     </div>
   )
 }

@@ -1,7 +1,9 @@
 {% macro phone(value) %}{% if let Some(number) = value %}<a class="nowrap" href="tel:{{ number }}">{{ number }}</a>{% else %}<span class="muted">Not given</span>{% endif %}{% endmacro %}
 
+{% macro status_tone(status) %}{% if status.key() == "attention" %}attention{% else if status.key() == "sold" || status.key() == "booked" %}good{% endif %}{% endmacro %}
+
 {% macro lead_table(leads) %}
-<table class="lead-table">
+<div class="table-box"><table class="table">
   <thead><tr><th>Name</th><th>Phone</th><th>Area</th><th>BHK</th><th>Budget</th><th>Campaign</th><th>Status</th><th>Last message</th></tr></thead>
   <tbody>
     {% for lead in leads %}
@@ -9,32 +11,32 @@
       <td class="title"><a class="name" href="/dashboard/leads/{{ lead.id }}">{{ lead.name }}</a>{% if lead.demo %} <span class="badge">Demo data</span>{% endif %}</td>
       <td data-label="Phone">{% call phone(lead.phone) %}{% endcall %}</td>
       <td data-label="Area">{{ lead.area }}</td>
-      <td data-label="BHK">{{ lead.bhk }}</td>
+      <td data-label="BHK" class="extra">{{ lead.bhk }}</td>
       <td data-label="Budget" class="nowrap">{{ lead.budget }}</td>
-      <td data-label="Campaign">{{ lead.campaign }}</td>
-      <td data-label="Status"><span class="badge {{ lead.status.key() }}">{{ lead.status.label() }}</span></td>
+      <td data-label="Campaign" class="extra">{{ lead.campaign }}</td>
+      <td data-label="Status"><span class="badge {% call status_tone(lead.status) %}{% endcall %}">{{ lead.status.label() }}</span></td>
       <td data-label="Last message">{{ lead.last_message }}</td>
     </tr>
     {% endfor %}
   </tbody>
-</table>
+</table></div>
 {% endmacro %}
 
 {% macro visit_table(visits) %}
-<table>
+<div class="table-box"><table class="table">
   <thead><tr><th>Buyer</th><th>Phone</th><th>Project</th><th>Date</th><th>Time</th></tr></thead>
   <tbody>
     {% for visit in visits %}
     <tr>
       <td class="title"><a class="name" href="/dashboard/leads/{{ visit.lead_id }}">{{ visit.name }}</a></td>
       <td data-label="Phone">{% call phone(visit.phone) %}{% endcall %}</td>
-      <td data-label="Project"><span>{{ visit.project_name }}<br><small class="muted">{{ visit.unit }}</small>{% if let Some(problem) = visit.problem %} <span class="badge attention">{{ problem }}</span>{% endif %}{% if let Some(list) = visit.other_list %} <span class="badge">{{ list }}</span>{% endif %}{% if let Some(note) = visit.not_booked %} <span class="badge attention">{{ note }}</span>{% endif %}</span></td>
+      <td data-label="Project"><span>{{ visit.project_name }}<br><small class="muted">{{ visit.unit }}</small>{% if let Some(problem) = visit.problem %} <span class="badge bad">{{ problem }}</span>{% endif %}{% if let Some(list) = visit.other_list %} <span class="badge">{{ list }}</span>{% endif %}{% if let Some(note) = visit.not_booked %} <span class="badge attention">{{ note }}</span>{% endif %}</span></td>
       <td data-label="Date" class="nowrap">{{ visit.date }}</td>
       <td data-label="Time">{{ visit.time }}</td>
     </tr>
     {% endfor %}
   </tbody>
-</table>
+</table></div>
 {% endmacro %}
 
 {% macro alert_list(alerts, csrf, on_lead_page) %}
@@ -44,13 +46,13 @@
     <div>
       <h3>{{ alert.reason }}</h3>
       <p>{{ alert.summary }}</p>
-      <p class="muted">{% if !on_lead_page %}<a href="/dashboard/leads/{{ alert.lead_id }}">{{ alert.name }}</a>, {% if alert.phone.is_some() %}{% call phone(alert.phone) %}{% endcall %}{% else %}no phone yet{% endif %}. {% endif %}{{ alert.time }}{% if let Some(time) = alert.done %}. Done: {{ time }}{% endif %}</p>
+      <p class="about">{% if !on_lead_page %}<a href="/dashboard/leads/{{ alert.lead_id }}">{{ alert.name }}</a>, {% if alert.phone.is_some() %}{% call phone(alert.phone) %}{% endcall %}{% else %}no phone yet{% endif %}. {% endif %}{{ alert.time }}{% if let Some(time) = alert.done %}. Done: {{ time }}{% endif %}</p>
     </div>
     {% if alert.done.is_none() %}
     <form method="post" action="/dashboard/alerts/{{ alert.id }}/done" data-keep-scroll>
       <input type="hidden" name="csrf" value="{{ csrf }}">
       {% if on_lead_page %}<input type="hidden" name="lead" value="{{ alert.lead_id }}">{% endif %}
-      <button class="outline">Mark as done</button>
+      <button class="button">Mark as done</button>
     </form>
     {% endif %}
   </li>
@@ -60,22 +62,22 @@
 
 {% macro project_filter(action, projects) %}
 {% if projects.len() > 1 %}
-<form class="filters by-project" method="get" action="{{ action }}">
-  <label>Project
-    <select name="project">
+<form class="project-filter" method="get" action="{{ action }}">
+  <label class="field">Project
+    <select class="input" name="project">
       <option value="">All projects</option>
       {% for project in projects %}<option value="{{ project.id }}"{% if project.selected %} selected{% endif %}>{{ project.name }}</option>
       {% endfor %}
     </select></label>
-  <div class="filter-buttons"><button>Show</button></div>
+  <div class="filter-buttons"><button class="button main">Show</button></div>
 </form>
 {% endif %}
 {% endmacro %}
 
 {% macro messages(errors, saved) %}
-{% if saved %}<p class="saved" role="status">Saved</p>{% endif %}
+{% if saved %}<p class="notice good" role="status">Saved</p>{% endif %}
 {% if !errors.is_empty() %}
-<div class="errors" role="alert"><strong>Not saved. Please check:</strong>
+<div class="notice bad" role="alert"><strong>Not saved. Please check:</strong>
   <ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul>
 </div>
 {% endif %}
@@ -83,21 +85,21 @@
 
 {% macro contact_row(name, phone) %}
 <div class="pair">
-  <input name="contact_name" aria-label="Contact name" placeholder="Name" maxlength="60" value="{{ name }}">
-  <input name="contact_phone" aria-label="Contact phone" placeholder="Phone" type="tel" value="{{ phone }}">
+  <input class="input" name="contact_name" aria-label="Contact name" placeholder="Name" maxlength="60" value="{{ name }}">
+  <input class="input" name="contact_phone" aria-label="Contact phone" placeholder="Phone" type="tel" value="{{ phone }}">
 </div>
 {% endmacro %}
 
 {% macro faq_row(question, answer) %}
 <div class="pair faq">
-  <input name="faq_question" aria-label="Question" placeholder="Question" maxlength="200" value="{{ question }}">
-  <textarea name="faq_answer" aria-label="Answer" placeholder="Answer" maxlength="600">{{ answer }}</textarea>
+  <input class="input" name="faq_question" aria-label="Question" placeholder="Question" maxlength="200" value="{{ question }}">
+  <textarea class="input" name="faq_answer" aria-label="Answer" placeholder="Answer" maxlength="600">{{ answer }}</textarea>
 </div>
 {% endmacro %}
 
 {% macro visit_warning(count, link) %}
 {% if count > 0 %}
-<div class="errors" role="alert"><strong>{{ count }} upcoming {% if count == 1 %}visit is{% else %}visits are{% endif %} for something that is now sold out or hidden.</strong>
+<div class="notice bad" role="alert"><strong>{{ count }} upcoming {% if count == 1 %}visit is{% else %}visits are{% endif %} for something that is now sold out or hidden.</strong>
   <p>Please contact the buyer.{% if link %} <a href="/dashboard/visits">See the visits</a>{% endif %}</p>
 </div>
 {% endif %}
@@ -108,7 +110,7 @@
 {% endmacro %}
 
 {% macro starting_password(new) %}
-<div class="saved" role="status">
+<div class="notice good" role="status">
   <p>Starting password for {{ new.email }}: <code>{{ new.password }}</code></p>
   <p class="hint">It is shown only now. Give it to them in a safe way. They must choose their own password when they log in.</p>
 </div>

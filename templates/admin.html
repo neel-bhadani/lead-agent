@@ -2,23 +2,26 @@
 {% import "macros.html" as ui %}
 {% block title %}Builders{% endblock %}
 {% block content %}
-<h1>Builders</h1>
+<div class="page-head card glass"><h1>Builders</h1></div>
 {% call ui::messages(errors, false) %}{% endcall %}
+<section class="card glass">
 <div class="provider">
   <p><span class="muted">AI provider</span> <strong>{{ ai.provider.name() }}</strong></p>
   <p><span class="muted">Model</span> <strong>{{ ai.model }}</strong></p>
   <p><span class="muted">Backup model</span> <strong>{% if let Some(model) = ai.fallback_model %}{{ model }}{% else %}None{% endif %}</strong></p>
   <p><span class="muted">Estimated AI cost this month</span> <strong>{{ cost }}</strong></p>
 </div>
-<p class="hint usage">The cost is an estimate from the counted tokens, with prices checked on {{ prices_checked }}.{% if ai.is_gemini() %} It uses the prices of Google's paid plan. On the free plan you pay nothing.{% endif %} The provider's bill is what counts.</p>
-<table>
+<p class="hint">The cost is an estimate from the counted tokens, with prices checked on {{ prices_checked }}.{% if ai.is_gemini() %} It uses the prices of Google's paid plan. On the free plan you pay nothing.{% endif %} The provider's bill is what counts.</p>
+</section>
+<section class="card glass">
+<div class="table-box"><table class="table">
   <thead><tr><th>Name</th><th>Chat link</th><th>Status</th><th>Leads</th><th>Booked visits</th><th>New chats this month</th><th>AI requests this month</th><th>Estimated AI cost</th></tr></thead>
   <tbody>
     {% for row in rows %}
     <tr>
       <td class="title"><a class="name" href="/admin/builders/{{ row.builder.id }}">{{ row.builder.name }}</a></td>
       <td data-label="Chat link"><a href="/c/{{ row.builder.slug }}">/c/{{ row.builder.slug }}</a></td>
-      <td data-label="Status"><span class="badge{% if row.builder.active %} booked{% endif %}">{% if row.builder.active %}On{% else %}Off{% endif %}</span></td>
+      <td data-label="Status"><span class="badge{% if row.builder.active %} good{% endif %}">{% if row.builder.active %}On{% else %}Off{% endif %}</span></td>
       <td data-label="Leads">{{ row.leads }}</td>
       <td data-label="Booked visits">{{ row.visits }}</td>
       <td data-label="New chats this month">{{ row.usage.leads }} of {{ row.usage.monthly_leads }}{% if row.usage.leads * 5 >= row.usage.monthly_leads * 4 %} <span class="badge attention">Limit</span>{% endif %}</td>
@@ -27,17 +30,18 @@
     </tr>
     {% endfor %}
   </tbody>
-</table>
-<h2>Add a builder</h2>
+</table></div>
+</section>
 <form class="edit" method="post" action="/admin">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <fieldset>
+  <fieldset class="card glass">
+    <legend>Add a builder</legend>
     <div class="fields">
-      <label>Builder's name <input name="name" maxlength="60" required value="{{ name }}"></label>
+      <label>Builder's name <input class="input" name="name" maxlength="60" required value="{{ name }}"></label>
       <label>Chat link <span class="hint">Small letters, numbers and -. It can't be changed later.</span>
-        <input name="slug" maxlength="40" pattern="[a-z0-9\-]+" autocapitalize="none" spellcheck="false" placeholder="their-name" required value="{{ slug }}"></label>
+        <input class="input" name="slug" maxlength="40" pattern="[a-z0-9\-]+" autocapitalize="none" spellcheck="false" placeholder="their-name" required value="{{ slug }}"></label>
     </div>
   </fieldset>
-  <div class="actions"><button>Add builder</button></div>
+  <div class="actions"><button class="button main">Add builder</button></div>
 </form>
 {% endblock %}

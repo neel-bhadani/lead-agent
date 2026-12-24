@@ -1,5 +1,4 @@
 import { createContext, useCallback, useContext, useRef, useState, type ReactNode } from 'react'
-import { ToneIcon } from './icons'
 
 type Tone = 'good' | 'bad'
 type Toast = { id: number; tone: Tone; text: string }
@@ -23,9 +22,8 @@ export function Toasts({ children }: { children: ReactNode }) {
       <div className="toasts" role="status">
         {toasts.map(({ id, tone, text }) => (
           <div key={id} className={`toast ${tone}`}>
-            <ToneIcon tone={tone} />
             <p>{text}</p>
-            <button type="button" onClick={() => close(id)}>Close</button>
+            <button type="button" className="link" onClick={() => close(id)}>Close</button>
           </div>
         ))}
       </div>

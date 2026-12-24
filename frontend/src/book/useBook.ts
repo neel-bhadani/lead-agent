@@ -4,8 +4,8 @@ import { useLessMotion } from '../motion'
 /** Turns the pages of the book. The address has the page, such as /#how-it-works, so links
  *  and the browser's Back button work. */
 
-/** A little longer than the page-turn in book.css. */
-export const TURN_MS = 440
+/** A little longer than the page change in book.css. */
+export const TURN_MS = 180
 /** Wheel events closer together than this are one movement, with its slow end. */
 const WHEEL_PAUSE_MS = 180
 const SWIPE_PX = 48
@@ -33,14 +33,20 @@ export function useBook(ids: readonly string[], book: RefObject<HTMLElement | nu
   const lessMotion = useLessMotion()
   /** False until React works. Until then book.css finds the page from the address. */
   const [ready, setReady] = useState(false)
+  /** A direct link to a page opens it at once, without a page change from the cover. */
+  const settled = useRef(false)
   const [shown, setShown] = useState(page)
   const [turn, setTurn] = useState<Turn>()
 
   if (page !== shown) {
     setShown(page)
-    setTurn(ready && !lessMotion ? { from: shown, forward: page > shown } : undefined)
+    setTurn(settled.current && !lessMotion ? { from: shown, forward: page > shown } : undefined)
   }
-  useEffect(() => setReady(true), [])
+  useEffect(() => {
+    setReady(true)
+    const timer = setTimeout(() => { settled.current = true })
+    return () => clearTimeout(timer)
+  }, [])
   useEffect(() => {
     if (!turn) return
     const timer = setTimeout(setTurn, TURN_MS, undefined)

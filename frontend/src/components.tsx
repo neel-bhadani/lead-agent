@@ -1,7 +1,8 @@
 /** All basic components on one page, for developers. Not part of the build. */
 import { StrictMode, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Badge, Button, Card, Dialog, Empty, ErrorState, Input, Loading, Menu, Table, Toasts, useToast } from './ui'
+import { Badge, Button, Card, Checkbox, Dialog, Empty, ErrorState, Input, Loading, Menu, Notice, Progress, Select, Switch, Table, Tabs, Toasts, useToast } from './ui'
+import './theme/fonts.css'
 import './theme/tokens.css'
 import './theme/base.css'
 import './ui/ui.css'
@@ -23,7 +24,8 @@ function Components() {
       <Card title="Buttons">
         <div style={buttons}>
           <Button look="main">Save</Button>
-          <Button>Cancel</Button>
+          <Button>Edit</Button>
+          <Button disabled>Not now</Button>
           <Button look="danger" onClick={() => setOpen(true)}>Switch off</Button>
           <Button look="main" busy>Saving</Button>
           <Menu label="More" items={[
@@ -38,6 +40,16 @@ function Components() {
           <Input label="Mobile number" defaultValue="98" error="Please type a 10-digit mobile number." />
         </div>
       </Card>
+      <Card title="Choices">
+        <div style={{ display: 'grid', gap: 16 }}>
+          <Select label="Area"><option>Baner</option><option>Wakad</option></Select>
+          <Checkbox label="Buyers can search" defaultChecked />
+          <Switch label="In use" />
+          <Tabs label="Alerts" tabs={[{ href: '#open', label: 'Open', count: 3, current: true }, { href: '#done', label: 'Done', count: 8, current: false }]} />
+          <Progress label="New chats" value={40} max={200} />
+        </div>
+      </Card>
+      <Notice title="1 upcoming visit is for something that is sold out.">Please contact the buyer.</Notice>
       <Card>
         <Table caption="Leads" rows={[...ROWS]} rowKey={(row) => row.name} columns={[
           { label: 'Name', cell: (row) => row.name },

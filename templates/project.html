@@ -2,28 +2,28 @@
 {% import "macros.html" as ui %}
 {% block title %}{{ name }}{% endblock %}
 {% block content %}
-<a class="back" href="/dashboard/projects">Back to projects</a>
-<div class="head">
+<div class="page-head card glass"><a class="back" href="/dashboard/projects">Back to projects</a>
   <div class="lead-head"><h1>{{ name }}</h1>{% for badge in badges %}<span class="badge">{{ badge }}</span>{% endfor %}</div>
-  {% if can_edit %}<div class="head-links"><a class="button outline" href="/dashboard/projects/{{ id }}/edit">Edit details</a></div>{% endif %}
-</div>
-{% if saved %}<p class="saved" role="status">Saved</p>{% endif %}
+  {% if can_edit %}<div class="head-links"><a class="button" href="/dashboard/projects/{{ id }}/edit">Edit details</a></div>{% endif %}
 {% if !layout.owner %}<p class="hint">Only an owner can change a project.</p>
 {% else if layout.connected %}<p class="hint">Copied from your CRM. Please change it there.</p>{% endif %}
-<section class="panel">
+</div>
+{% if saved %}<p class="notice good" role="status">Saved</p>{% endif %}
+<section class="card glass">
   <h2>Details</h2>
-  <dl>
+  <dl class="details">
     {% for (label, value) in details %}<dt>{{ label }}</dt><dd>{{ value }}</dd>
     {% endfor %}
   </dl>
   {% if let Some(text) = description %}<p class="description">{{ text }}</p>{% endif %}
 </section>
-<div class="section-head"><h2>Unit types</h2>{% if can_edit && !units.is_empty() %}<a class="button" href="/dashboard/projects/{{ id }}/units/new">Add unit type</a>{% endif %}</div>
+<section class="card glass">
+<div class="section-head"><h2>Unit types</h2>{% if can_edit && !units.is_empty() %}<a class="button main" href="/dashboard/projects/{{ id }}/units/new">Add unit type</a>{% endif %}</div>
 {% if units.is_empty() %}
-<div class="empty"><h3>No unit types yet</h3><p>Buyers see this project only when it has a unit type that is available, such as a 2 BHK flat or a shop.</p>
-  {% if can_edit %}<p><a class="button" href="/dashboard/projects/{{ id }}/units/new">Add unit type</a></p>{% endif %}</div>
+<div class="state"><h3>No unit types yet</h3><p>Buyers see this project only when it has a unit type that is available, such as a 2 BHK flat or a shop.</p>
+  {% if can_edit %}<p><a class="button main" href="/dashboard/projects/{{ id }}/units/new">Add unit type</a></p>{% endif %}</div>
 {% else %}
-<table>
+<div class="table-box"><table class="table">
   <thead><tr><th>Unit type</th><th>Status</th><th>Size</th><th>Price</th><th>Units left</th><th>Features</th>{% if can_edit %}<th>Change</th>{% endif %}</tr></thead>
   <tbody>
     {% for unit in units %}
@@ -38,21 +38,28 @@
     </tr>
     {% endfor %}
   </tbody>
-</table>
+</table></div>
 {% endif %}
+</section>
+<section class="card glass">
 <div class="section-head"><h2>Leads</h2>{% if total_leads > 0 %}<a href="/dashboard/leads?project={{ id }}">See all {{ total_leads }}</a>{% endif %}</div>
 {% if leads.is_empty() %}<p class="muted">No buyer has asked about this project yet.</p>{% else %}
 {% call ui::lead_table(leads) %}{% endcall %}
 {% endif %}
+</section>
+<section class="card glass">
 <h2>Visits</h2>
 {% if visits.is_empty() %}<p class="muted">No visits yet.</p>{% else %}
 {% call ui::visit_table(visits) %}{% endcall %}
 {% endif %}
+</section>
+<section class="card glass">
 <h2>Sales</h2>
 {% if sales.is_empty() %}<p class="muted">No sales yet. Mark a sale on the page of a lead.</p>{% else %}
-<ul class="plain">
+<ul class="rows">
   {% for sale in sales %}<li><a href="/dashboard/leads/{{ sale.lead_id }}">{{ sale.lead }}</a>: {{ sale.text }}<br><small class="muted">{{ sale.marked }}</small></li>
   {% endfor %}
 </ul>
 {% endif %}
+</section>
 {% endblock %}

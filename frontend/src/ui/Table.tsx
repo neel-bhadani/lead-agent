@@ -7,6 +7,8 @@ export type Column<Row> = {
   number?: boolean
   /** The name of the row. On a phone it is the heading of the card. */
   title?: boolean
+  /** Left out on a phone. The page of the row has it too. */
+  extra?: boolean
 }
 
 type TableProps<Row> = {
@@ -31,8 +33,8 @@ export function Table<Row>({ caption, columns, rows, rowKey }: TableProps<Row>) 
       <tbody role="rowgroup">
         {rows.map((row) => (
           <tr key={rowKey(row)} role="row">
-            {columns.map(({ label, cell, number, title }) => (
-              <td key={label} role="cell" data-label={label} className={title ? 'title' : number ? 'number' : undefined}>{cell(row)}</td>
+            {columns.map(({ label, cell, number, title, extra }) => (
+              <td key={label} role="cell" data-label={label} className={title ? 'title' : number ? 'number' : extra ? 'extra' : undefined}>{cell(row)}</td>
             ))}
           </tr>
         ))}

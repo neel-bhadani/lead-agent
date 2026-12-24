@@ -2,39 +2,42 @@
 {% import "macros.html" as ui %}
 {% block title %}Custom features{% endblock %}
 {% block content %}
-<a class="back" href="/dashboard/projects">Back to projects</a>
-<h1>Custom features</h1>
-<p class="hint">Extra details of a unit type, such as parking or facing.</p>
+<div class="page-head card glass"><a class="back" href="/dashboard/projects">Back to projects</a><h1>Custom features</h1>
+<p class="hint">Extra details of a unit type, such as parking or facing.</p></div>
 {% call ui::messages(errors, saved) %}{% endcall %}
+<section class="card glass">
 <h2>Add a feature</h2>
 <div class="feature-list">
   <form class="feature-row" method="post" action="/dashboard/projects/features">
-    <input type="text" name="name" aria-label="Feature name" placeholder="For example: Lift" maxlength="40" required>
-    <select name="kind" aria-label="Type">
+    <input class="input" type="text" name="name" aria-label="Feature name" placeholder="For example: Lift" maxlength="40" required>
+    <select class="input" name="kind" aria-label="Type">
       {% for kind in kinds %}<option value="{{ kind.key() }}">{{ kind.label() }}</option>
       {% endfor %}
     </select>
     <label class="check"><input type="checkbox" name="searchable" value="yes" checked> Buyers can search</label>
-    <button>Add</button>
+    <button class="button main">Add</button>
     <input type="hidden" name="csrf" value="{{ layout.csrf }}">
   </form>
 </div>
+</section>
+<section class="card glass">
 <h2>Your features</h2>
 <p class="hint">Clear "In use" to switch a feature off. Buyers and the assistant don't see it then. Its values are kept and come back when you switch it on again.</p>
 {% if fields.is_empty() %}
-<div class="empty"><h3>No features yet</h3><p>Add details that matter to your buyers, such as parking or a garden.</p></div>
+<div class="state"><h3>No features yet</h3><p>Add details that matter to your buyers, such as parking or a garden.</p></div>
 {% else %}
 <div class="feature-list">
   {% for field in fields %}
   <form class="feature-row saved-feature" method="post" action="/dashboard/projects/features/{{ field.id }}" data-keep-scroll>
-    <input type="text" name="name" aria-label="Feature name" maxlength="40" required value="{{ field.name }}">
+    <input class="input" type="text" name="name" aria-label="Feature name" maxlength="40" required value="{{ field.name }}">
     <span class="muted">{{ field.kind.label() }}</span>
     <label class="check"><input type="checkbox" name="searchable" value="yes"{% if field.searchable %} checked{% endif %}> Buyers can search</label>
     <label class="check"><input type="checkbox" name="active" value="yes"{% if field.active %} checked{% endif %}> In use</label>
-    <button class="outline">Save</button>
+    <button class="button">Save</button>
     <input type="hidden" name="csrf" value="{{ layout.csrf }}">
   </form>
   {% endfor %}
 </div>
 {% endif %}
+</section>
 {% endblock %}

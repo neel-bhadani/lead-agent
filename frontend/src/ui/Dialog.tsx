@@ -20,7 +20,7 @@ export function Dialog({ open, title, onClose, children, buttons }: DialogProps)
     if (!open && dialog.open) dialog.close()
   }, [open])
   return (
-    <dialog ref={ref} className="dialog" aria-labelledby={id} onClose={onClose}>
+    <dialog ref={ref} className="dialog glass dense" aria-labelledby={id} onClose={onClose}>
       <h2 id={id}>{title}</h2>
       {children}
       <div className="dialog-buttons">{buttons}</div>

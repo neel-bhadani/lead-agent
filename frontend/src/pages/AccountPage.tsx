@@ -1,17 +1,16 @@
 import type { ReactNode } from 'react'
-import { Sky } from '../sky/Sky'
-import { ToneIcon } from '../ui/icons'
 import '../ui/ui.css'
 import './account.css'
 
-/** The frame of the login and password pages: one card in front of a still sky. */
+/** The frame of the login and password pages: one glass card in the middle. */
 export function AccountPage({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div className="account">
       <title>{title}</title>
-      <Sky still />
-      <a className="account-name" href="/">Property assistant</a>
-      <main className="card">{children}</main>
+      <main className="card glass">
+        <a className="account-name" href="/">Property assistant</a>
+        {children}
+      </main>
     </div>
   )
 }
@@ -20,7 +19,7 @@ export function AccountPage({ title, children }: { title: string; children: Reac
 export function FormError({ children }: { children: string }) {
   return (
     <div role="alert">
-      {children && <p className="field-error"><ToneIcon tone="bad" />{children}</p>}
+      {children && <p className="field-error">{children}</p>}
     </div>
   )
 }

@@ -15,8 +15,11 @@ use crate::web::{App, WebModel};
 use std::sync::Arc;
 
 pub const FOLDER: &str = "frontend/dist";
-/// Vite puts a hash of the content in each file name, so a file never changes.
+/// Vite puts a hash of the content in each script and stylesheet, so a file never changes.
 const KEEP_FOREVER: HeaderValue = HeaderValue::from_static("public, max-age=31536000, immutable");
+/// The fonts, the sky and the icons keep their names, because the pages made by Rust use them
+/// too. So browsers ask again after a day.
+const KEEP_FOR_A_DAY: HeaderValue = HeaderValue::from_static("public, max-age=86400");
 
 struct Asset {
     kind: &'static str,
@@ -117,7 +120,13 @@ pub async fn asset<M: WebModel>(
     };
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(asset.kind));
-    headers.insert(header::CACHE_CONTROL, KEEP_FOREVER);
+    let has_hash = matches!(name.rsplit_once('.'), Some((_, "js" | "css")));
+    let keep = if has_hash {
+        KEEP_FOREVER
+    } else {
+        KEEP_FOR_A_DAY
+    };
+    headers.insert(header::CACHE_CONTROL, keep);
     headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
     response
 }
